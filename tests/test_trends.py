@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for power_estimator.core.trends (Open-Meteo, LTS merge, dual-axis SVG)."""
+"""Unit tests for wattology.core.trends (Open-Meteo, LTS merge, dual-axis SVG)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import datetime as dt
 import unittest
 from zoneinfo import ZoneInfo
 
-import power_estimator as pe
+import wattology as pe
 
 
 class TestLongTermTrends(unittest.TestCase):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for power_estimator.ha_integration."""
+"""Unit tests for wattology.ha_integration."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import datetime as dt
 import unittest
 import numpy as np
 
-import power_estimator as pnf
+import wattology as pnf
 
 
 class TestHAIntegration(unittest.TestCase):
@@ -399,7 +399,7 @@ class TestHAIntegration(unittest.TestCase):
         cfg_single = pnf.build_power_dashboard_config({"total_sensor": "sensor.grid_power", "phase_sensors": []})
         self.assertEqual(len(cfg_single["views"][0]["sections"]), 2)
 
-    def test_remove_room_sensors_from_ha_only_deletes_power_estimator_helpers(self) -> None:
+    def test_remove_room_sensors_from_ha_only_deletes_wattology_helpers(self) -> None:
         calls: list[tuple[str, str]] = []
 
         class _FakeClient:

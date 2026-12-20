@@ -56,7 +56,7 @@ def fetch_open_meteo_monthly_temps(
         "timezone": time_zone or "UTC",
     })
     url = f"{OPEN_METEO_ARCHIVE_URL}?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "ha-power-estimator/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "wattology/0.1"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))

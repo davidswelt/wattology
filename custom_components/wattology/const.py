@@ -1,8 +1,8 @@
-"""Constants for the Power Estimator Home Assistant integration."""
+"""Constants for the Wattology Home Assistant integration."""
 
 from __future__ import annotations
 
-DOMAIN = "power_estimator"
+DOMAIN = "wattology"
 PLATFORMS: tuple[str, ...] = ("sensor", "button", "image")
 
 STORAGE_VERSION = 1

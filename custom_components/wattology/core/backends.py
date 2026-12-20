@@ -119,7 +119,7 @@ class HAInterface(ABC):
 
 
 class ModelStore(ABC):
-    """Abstract persistence layer for fitted power-estimator models."""
+    """Abstract persistence layer for fitted wattology models."""
 
     @abstractmethod
     def load(self) -> dict[str, Any] | None:
@@ -497,7 +497,7 @@ class PowerEstimator:
             return model
         loaded = self.store.load()
         if loaded is None:
-            raise FileNotFoundError("No saved power-estimator model found in store.")
+            raise FileNotFoundError("No saved wattology model found in store.")
         return loaded
 
     def estimate_current_rooms(

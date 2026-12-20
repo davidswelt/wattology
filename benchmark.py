@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hybrid household power-disaggregation benchmark (real AMPds2 background + simulated devices).
 
-Evaluates how accurately `power_estimator` recovers ground-truth device wattages
+Evaluates how accurately `wattology` recovers ground-truth device wattages
 and phase/circuit assignments across:
   - Household sizes: e.g. 40 (small), 80 (medium), 150 (large) controllable devices
   - History spans:   1, 3, 7, 14 days
@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-import power_estimator as pe
+import wattology as pe
 
 DEFAULT_AMPDS2_CSV: str | None = os.environ.get("AMPDS2_CSV") or None
 

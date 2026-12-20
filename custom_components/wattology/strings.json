@@ -2,19 +2,19 @@
   "config": {
     "step": {
       "user": {
-        "title": "Power Estimator (Zero-Config Setup)",
-        "description": "Power Estimator automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
+        "title": "Wattology (Zero-Config Setup)",
+        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
         "data": {}
       }
     },
     "abort": {
-      "already_configured": "Power Estimator is already configured."
+      "already_configured": "Wattology is already configured."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Power Estimator Options",
+        "title": "Wattology Options",
         "description": "Leave Total/Phase sensors as 'auto' for automatic physics-based meter detection.",
         "data": {
           "total_sensor": "Whole-house total power sensor ('auto' to detect)",

@@ -1,4 +1,4 @@
-"""Module entry point for `python3 -m power_estimator`."""
+"""Module entry point for `python3 -m wattology`."""
 
 from __future__ import annotations
 

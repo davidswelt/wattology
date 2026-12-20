@@ -1,4 +1,4 @@
-"""Anonymized Diagnostics export for Power Estimator (HA Download Diagnostics button).
+"""Anonymized Diagnostics export for Wattology (HA Download Diagnostics button).
 
 Strips all personal entity IDs, room/area names, and GPS coordinates while
 preserving meter topology verification metrics, dataset stats, fit R²/MAE,
@@ -14,7 +14,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
-from .coordinator import PowerEstimatorCoordinator
+from .coordinator import WattologyCoordinator
 
 
 def _anon_id(raw: str) -> str:
@@ -25,7 +25,7 @@ def _anon_id(raw: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def build_anonymized_diagnostics(coordinator: PowerEstimatorCoordinator) -> dict[str, Any]:
+def build_anonymized_diagnostics(coordinator: WattologyCoordinator) -> dict[str, Any]:
     """Build a privacy-safe diagnostic payload with zero personal names or coordinates."""
     model = coordinator.model or {}
     topo = model.get("meter_topology") or {}
@@ -75,6 +75,6 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant,
     entry: ConfigEntry,
 ) -> dict[str, Any]:
-    """Return anonymized diagnostics for the Power Estimator config entry."""
-    coordinator: PowerEstimatorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Return anonymized diagnostics for the Wattology config entry."""
+    coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
     return build_anonymized_diagnostics(coordinator)

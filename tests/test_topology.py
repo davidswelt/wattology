@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for power_estimator.topology."""
+"""Unit tests for wattology.topology."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import datetime as dt
 import unittest
 import numpy as np
 
-import power_estimator as pnf
+import wattology as pnf
 
 
 class TestPowerTopology(unittest.TestCase):

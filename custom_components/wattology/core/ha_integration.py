@@ -548,7 +548,7 @@ def remove_room_sensors_from_ha(
     """Delete UI Template sensor helpers previously created by `--apply-ha`.
 
     Matches `domain=template` config entries whose `title` matches either the
-    exact titles from `model` (if supplied) or the standard Power Estimator
+    exact titles from `model` (if supplied) or the standard Wattology
     naming convention (`* Estimated Power`, `House Baseline Power`,
     `Estimated Total Power`, `Unaccounted Power`). Never touches unrelated
     user Template helpers.
@@ -628,7 +628,7 @@ def build_power_dashboard_config(
         })
     whole_house_cards.append({
         "type": "picture-entity",
-        "entity": "image.power_estimator_long_term_energy",
+        "entity": "image.wattology_long_term_energy",
         "show_name": False,
         "show_state": False,
         "grid_options": {"columns": "full"},

@@ -1,4 +1,4 @@
-"""Zero-config ConfigFlow and optional OptionsFlow for Power Estimator."""
+"""Zero-config ConfigFlow and optional OptionsFlow for Wattology."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from .core.topology import discover_power_meter_topology
 from .ha_native import snapshot_ha_context
 
 
-class PowerEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Zero-config setup flow: auto-detects meter topology and starts on a single click."""
 
     VERSION = 1
@@ -44,7 +44,7 @@ class PowerEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             # Zero-conf entry: all sensor/topology settings stay `"auto"` so
             # the coordinator continuously verifies topology from recorder history.
-            return self.async_create_entry(title="Power Estimator", data={})
+            return self.async_create_entry(title="Wattology", data={})
 
         # Preview what topology looks like right now (non-blocking, safe on cold start)
         detected_summary = "Automatic detection (will verify from recorder history on startup)"
@@ -71,10 +71,10 @@ class PowerEstimatorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_get_options_flow(
         config_entry: config_entries.ConfigEntry,
     ) -> config_entries.OptionsFlow:
-        return PowerEstimatorOptionsFlow()
+        return WattologyOptionsFlow()
 
 
-class PowerEstimatorOptionsFlow(config_entries.OptionsFlow):
+class WattologyOptionsFlow(config_entries.OptionsFlow):
     """Optional advanced settings (all pre-filled with zero-conf defaults)."""
 
     async def async_step_init(

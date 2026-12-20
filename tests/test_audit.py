@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for power_estimator.audit (location/rate inference, energy audit, AI coach prompt)."""
+"""Unit tests for wattology.audit (location/rate inference, energy audit, AI coach prompt)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import datetime as dt
 import unittest
 from zoneinfo import ZoneInfo
 
-import power_estimator as pe
+import wattology as pe
 
 
 class TestEnergyAudit(unittest.TestCase):

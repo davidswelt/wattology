@@ -87,7 +87,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--remove-ha",
         action="store_true",
-        help="Delete all Power Estimator Template sensor helpers previously created by --apply-ha from Home Assistant (leaves unrelated helpers untouched).",
+        help="Delete all Wattology Template sensor helpers previously created by --apply-ha from Home Assistant (leaves unrelated helpers untouched).",
     )
     p.add_argument(
         "--show-rooms",
@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.remove_ha:
         rem_res = estimator.remove_sensors()
         print(
-            f"Removed {len(rem_res['removed'])} Power Estimator Template helper(s) from Home Assistant"
+            f"Removed {len(rem_res['removed'])} Wattology Template helper(s) from Home Assistant"
             + (f": {', '.join(rem_res['removed'])}" if rem_res["removed"] else ".")
         )
         return 0

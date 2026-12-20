@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the Home Assistant custom_components/power_estimator integration.
+"""Unit tests for the Home Assistant custom_components/wattology integration.
 
 Uses lightweight in-memory `homeassistant` and `voluptuous` stubs so the full
 zero-conf ConfigFlow, Coordinator, live SensorEntity, ButtonEntity, and
@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-COMP_DIR = REPO_ROOT / "custom_components" / "power_estimator"
+COMP_DIR = REPO_ROOT / "custom_components" / "wattology"
 
 
 def _install_ha_stubs() -> None:
@@ -209,11 +209,11 @@ class _FakeStore:
 class TestHAComponent(unittest.TestCase):
     def test_hacs_manifest_and_translations_valid(self) -> None:
         hacs = json.loads((REPO_ROOT / "hacs.json").read_text(encoding="utf-8"))
-        self.assertEqual(hacs["name"], "Power Estimator")
+        self.assertEqual(hacs["name"], "Wattology")
         self.assertTrue(hacs["render_readme"])
 
         manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["domain"], "power_estimator")
+        self.assertEqual(manifest["domain"], "wattology")
         self.assertTrue(manifest["config_flow"])
         self.assertIn("recorder", manifest["dependencies"])
         self.assertTrue(any(r.startswith("numpy") for r in manifest["requirements"]))
@@ -226,13 +226,13 @@ class TestHAComponent(unittest.TestCase):
 
     def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
         _install_ha_stubs()
-        from custom_components.power_estimator.config_flow import PowerEstimatorConfigFlow
-        from custom_components.power_estimator.coordinator import PowerEstimatorCoordinator
-        from custom_components.power_estimator.diagnostics import build_anonymized_diagnostics
-        from custom_components.power_estimator.image import LongTermEnergyImageEntity
-        from custom_components.power_estimator.sensor import (
+        from custom_components.wattology.config_flow import WattologyConfigFlow
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.diagnostics import build_anonymized_diagnostics
+        from custom_components.wattology.image import LongTermEnergyImageEntity
+        from custom_components.wattology.sensor import (
             AggregatePowerSensor,
-            PowerEstimatorStatusSensor,
+            WattologyStatusSensor,
             RoomEstimatedPowerSensor,
         )
 
@@ -284,7 +284,7 @@ class TestHAComponent(unittest.TestCase):
 
         async def _run() -> None:
             # 1. Zero-conf ConfigFlow: empty form -> 1-click Submit creates entry with data={}
-            flow = PowerEstimatorConfigFlow()
+            flow = WattologyConfigFlow()
             flow.hass = hass
             form = await flow.async_step_user(None)
             self.assertEqual(form["type"], "form")
@@ -296,7 +296,7 @@ class TestHAComponent(unittest.TestCase):
             # 2. Cold-start safety: empty history -> status='warming_up' without raising
             entry = types.SimpleNamespace(entry_id="entry_1", data={}, options={})
             store = _FakeStore()
-            coord_cold = PowerEstimatorCoordinator(
+            coord_cold = WattologyCoordinator(
                 hass, entry, store=store, history_fn=lambda _h, _s, _e, _ids: {}
             )
             self.assertFalse(await coord_cold.async_load_persisted())
@@ -311,7 +311,7 @@ class TestHAComponent(unittest.TestCase):
                     for m in (1, 2, 3, 4)
                 ]
             }
-            coord = PowerEstimatorCoordinator(
+            coord = WattologyCoordinator(
                 hass,
                 entry,
                 store=store,
@@ -333,12 +333,12 @@ class TestHAComponent(unittest.TestCase):
             self.assertEqual(len(img_e.extra_state_attributes["months"]), 4)
 
             # 4. Instant persisted boot on restart (no refit needed!)
-            coord_boot = PowerEstimatorCoordinator(hass, entry, store=store)
+            coord_boot = WattologyCoordinator(hass, entry, store=store)
             self.assertTrue(await coord_boot.async_load_persisted())
             self.assertEqual(coord_boot.status, "ready")
 
             # 5. Live SensorEntities compute accurate Wattages from hass.states
-            status_s = PowerEstimatorStatusSensor(coord_boot, entry.entry_id)
+            status_s = WattologyStatusSensor(coord_boot, entry.entry_id)
             self.assertEqual(status_s.native_value, "ready")
             self.assertEqual(status_s.extra_state_attributes["topology"], "3-phase")
 

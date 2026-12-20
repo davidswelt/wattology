@@ -1,4 +1,4 @@
-"""Native Home Assistant SensorEntity platform for Power Estimator.
+"""Native Home Assistant SensorEntity platform for Wattology.
 
 Provides real-time live Wattage sensors (`SensorDeviceClass.POWER`,
 `SensorStateClass.MEASUREMENT`) for every discovered room plus House Baseline,
@@ -24,15 +24,15 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import PowerEstimatorCoordinator
+from .coordinator import WattologyCoordinator
 from .core.model import slugify_area
 
 
 def _device_info(entry_id: str) -> DeviceInfo:
     return DeviceInfo(
         identifiers={(DOMAIN, entry_id)},
-        name="Power Estimator",
-        manufacturer="Power Estimator",
+        name="Wattology",
+        manufacturer="Wattology",
         model="Passive NNLS Disaggregator",
     )
 
@@ -55,12 +55,12 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Power Estimator sensors and dynamically add room sensors as they are learned."""
-    coordinator: PowerEstimatorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up Wattology sensors and dynamically add room sensors as they are learned."""
+    coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     known_areas: set[str] = set()
     initial_entities: list[SensorEntity] = [
-        PowerEstimatorStatusSensor(coordinator, entry.entry_id),
+        WattologyStatusSensor(coordinator, entry.entry_id),
         AggregatePowerSensor(coordinator, entry.entry_id, "baseline_w", "House Baseline Power", "house_baseline_power"),
         AggregatePowerSensor(coordinator, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power"),
         AggregatePowerSensor(coordinator, entry.entry_id, "unaccounted_w", "Unaccounted Power", "unaccounted_power"),
@@ -85,7 +85,7 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(_on_coordinator_update))
 
 
-class _LivePowerSensorBase(CoordinatorEntity[PowerEstimatorCoordinator], SensorEntity):
+class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity):
     """Base class for live Wattage sensors that recompute on tracked HA state changes."""
 
     _attr_device_class = SensorDeviceClass.POWER
@@ -93,7 +93,7 @@ class _LivePowerSensorBase(CoordinatorEntity[PowerEstimatorCoordinator], SensorE
     _attr_native_unit_of_measurement = UnitOfPower.WATT
     _attr_suggested_display_precision = 0
 
-    def __init__(self, coordinator: PowerEstimatorCoordinator, entry_id: str) -> None:
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         super().__init__(coordinator)
         self._entry_id = entry_id
         self._attr_device_info = _device_info(entry_id)
@@ -137,7 +137,7 @@ class _LivePowerSensorBase(CoordinatorEntity[PowerEstimatorCoordinator], SensorE
 class RoomEstimatedPowerSensor(_LivePowerSensorBase):
     """Live estimated power (W) for a single Home Assistant area/room."""
 
-    def __init__(self, coordinator: PowerEstimatorCoordinator, entry_id: str, area: str) -> None:
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str, area: str) -> None:
         super().__init__(coordinator, entry_id)
         self._area = area
         slug = slugify_area(area)
@@ -172,7 +172,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
 
     def __init__(
         self,
-        coordinator: PowerEstimatorCoordinator,
+        coordinator: WattologyCoordinator,
         entry_id: str,
         field_key: str,
         name: str,
@@ -192,15 +192,15 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         return round(float(val), 1) if val is not None else None
 
 
-class PowerEstimatorStatusSensor(CoordinatorEntity[PowerEstimatorCoordinator], SensorEntity):
+class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntity):
     """Diagnostic status sensor reporting detected meter topology, fit quality, and cold-start state."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, coordinator: PowerEstimatorCoordinator, entry_id: str) -> None:
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_status"
-        self._attr_name = "Power Estimator Status"
+        self._attr_name = "Wattology Status"
         self._attr_device_info = _device_info(entry_id)
 
     @property

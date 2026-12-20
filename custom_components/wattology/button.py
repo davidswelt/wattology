@@ -1,4 +1,4 @@
-"""Button entities for manual Power Estimator model refit and energy audit."""
+"""Button entities for manual Wattology model refit and energy audit."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import PowerEstimatorCoordinator
+from .coordinator import WattologyCoordinator
 
 
 def _device_info(entry_id: str) -> DeviceInfo:
     return DeviceInfo(
         identifiers={(DOMAIN, entry_id)},
-        name="Power Estimator",
-        manufacturer="Power Estimator",
+        name="Wattology",
+        manufacturer="Wattology",
         model="Passive NNLS Disaggregator",
     )
 
@@ -27,8 +27,8 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Power Estimator action buttons."""
-    coordinator: PowerEstimatorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up Wattology action buttons."""
+    coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([
         RefitModelButton(coordinator, entry.entry_id),
         RunEnergyAuditButton(coordinator, entry.entry_id),
@@ -40,7 +40,7 @@ class RefitModelButton(ButtonEntity):
 
     _attr_entity_category = EntityCategory.CONFIG
 
-    def __init__(self, coordinator: PowerEstimatorCoordinator, entry_id: str) -> None:
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_refit_model"
         self._attr_name = "Refit Power Model Now"
@@ -55,7 +55,7 @@ class RunEnergyAuditButton(ButtonEntity):
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
-    def __init__(self, coordinator: PowerEstimatorCoordinator, entry_id: str) -> None:
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_run_energy_audit"
         self._attr_name = "Run Energy Audit"

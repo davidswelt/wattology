@@ -1,4 +1,4 @@
-"""Power Estimator Home Assistant integration entry point (zero-conf startup)."""
+"""Wattology Home Assistant integration entry point (zero-conf startup)."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Power Estimator from a config entry with instant persisted boot."""
-    from .coordinator import PowerEstimatorCoordinator
+    """Set up Wattology from a config entry with instant persisted boot."""
+    from .coordinator import WattologyCoordinator
 
-    coordinator = PowerEstimatorCoordinator(hass, entry)
+    coordinator = WattologyCoordinator(hass, entry)
 
     # 1. Load persisted model immediately so sensors have values at boot without waiting.
     has_saved = await coordinator.async_load_persisted()
@@ -38,7 +38,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload a Power Estimator config entry."""
+    """Unload a Wattology config entry."""
     unload_ok = await hass.config_entries.async_unload_entry_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
@@ -46,5 +46,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload Power Estimator when options change."""
+    """Reload Wattology when options change."""
     await hass.config_entries.async_reload(entry.entry_id)

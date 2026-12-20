@@ -13,7 +13,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import PowerEstimatorCoordinator
+from .coordinator import WattologyCoordinator
 from .core.trends import render_long_term_energy_svg
 
 
@@ -22,12 +22,12 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the Power Estimator long-term energy chart image entity."""
-    coordinator: PowerEstimatorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up the Wattology long-term energy chart image entity."""
+    coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([LongTermEnergyImageEntity(hass, coordinator, entry.entry_id)])
 
 
-class LongTermEnergyImageEntity(CoordinatorEntity[PowerEstimatorCoordinator], ImageEntity):
+class LongTermEnergyImageEntity(CoordinatorEntity[WattologyCoordinator], ImageEntity):
     """Serves a self-contained dual-axis SVG chart (Monthly kWh + smooth Outside Temp)."""
 
     _attr_content_type = "image/svg+xml"
@@ -35,17 +35,17 @@ class LongTermEnergyImageEntity(CoordinatorEntity[PowerEstimatorCoordinator], Im
     def __init__(
         self,
         hass: HomeAssistant,
-        coordinator: PowerEstimatorCoordinator,
+        coordinator: WattologyCoordinator,
         entry_id: str,
     ) -> None:
         CoordinatorEntity.__init__(self, coordinator)
         ImageEntity.__init__(self, hass)
         self._attr_unique_id = f"{entry_id}_long_term_energy_chart"
-        self._attr_name = "Power Estimator Long-Term Energy"
+        self._attr_name = "Wattology Long-Term Energy"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry_id)},
-            name="Power Estimator",
-            manufacturer="Power Estimator",
+            name="Wattology",
+            manufacturer="Wattology",
             model="Passive NNLS Disaggregator",
         )
         self._attr_image_last_updated = coordinator.long_term_updated_at or dt.datetime.now(dt.timezone.utc)

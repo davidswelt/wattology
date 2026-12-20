@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for power_estimator.backends (HAInterface, ModelStore, PowerEstimator)."""
+"""Unit tests for wattology.backends (HAInterface, ModelStore, PowerEstimator)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-import power_estimator as pe
+import wattology as pe
 
 
 class FakeHAInterface(pe.HAInterface):
@@ -71,7 +71,7 @@ class TestBackends(unittest.TestCase):
             self.assertTrue(p.exists())
             self.assertEqual(js.load(), sample)
 
-    def test_power_estimator_end_to_end_with_fake_backend(self) -> None:
+    def test_wattology_end_to_end_with_fake_backend(self) -> None:
         rng = np.random.default_rng(7)
         n = 240
         t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)

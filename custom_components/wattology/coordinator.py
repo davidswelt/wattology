@@ -1,4 +1,4 @@
-"""DataUpdateCoordinator for Power Estimator: persisted startup, background refits, and cold-start safety."""
+"""DataUpdateCoordinator for Wattology: persisted startup, background refits, and cold-start safety."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from .ha_native import (
 _LOGGER = logging.getLogger(__name__)
 
 
-class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Manages periodic background NNLS fitting, `.storage` persistence, and live inference."""
 
     def __init__(
@@ -104,7 +104,7 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             saved = await self._store.async_load()
         except Exception as exc:
-            _LOGGER.warning("Could not load persisted Power Estimator model: %s", exc)
+            _LOGGER.warning("Could not load persisted Wattology model: %s", exc)
             return False
         if isinstance(saved, dict) and "features" in saved:
             self.model = saved
@@ -171,12 +171,12 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Cold-start or sparse history: keep existing model (if any) and retry cleanly
             self.last_error = str(exc)
             self.status = "ready" if self.model is not None else "warming_up"
-            _LOGGER.info("Power Estimator waiting for more history: %s", exc)
+            _LOGGER.info("Wattology waiting for more history: %s", exc)
             return self._build_payload()
         except Exception as exc:
             self.last_error = str(exc)
             self.status = "error" if self.model is None else "ready"
-            _LOGGER.warning("Power Estimator refit failed: %s", exc)
+            _LOGGER.warning("Wattology refit failed: %s", exc)
             return self._build_payload()
 
         self.model = new_model
@@ -185,7 +185,7 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             await self._store.async_save(new_model)
         except Exception as exc:
-            _LOGGER.warning("Failed to persist Power Estimator model: %s", exc)
+            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
 
         # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
         try:
@@ -219,7 +219,7 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(self._build_payload())
             return self.last_audit
         except Exception as exc:
-            _LOGGER.warning("Power Estimator energy audit failed: %s", exc)
+            _LOGGER.warning("Wattology energy audit failed: %s", exc)
             return None
 
     def get_tracked_entity_ids(self) -> set[str]:

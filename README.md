@@ -1,4 +1,4 @@
-# Home Assistant Power Estimator
+# Wattology
 
 Passive whole-house power disaggregation, room-level power estimation, and energy auditing for Home Assistant—installable as a **zero-config HACS custom integration** or runnable directly from the **terminal CLI**.
 
@@ -6,23 +6,23 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 
 1. In Home Assistant, open **HACS → Integrations → ⋮ → Custom repositories**, add this repository URL as an **Integration**, and click **Download**.
 2. Restart Home Assistant.
-3. Go to **Settings → Devices & Services → Add Integration → Power Estimator** and click **Submit**.
+3. Go to **Settings → Devices & Services → Add Integration → Wattology** and click **Submit**.
 
 **Zero-config startup:**
 - Automatically detects your meter topology (`single`, `2-phase` split-phase, `3-phase`, or `per-circuit` full/partial panel) from recorder history and `device_registry`.
-- Creates native live `SensorEntity` power sensors (`W`, `measurement`) for every discovered room, `House Baseline Power`, `Estimated Total Power`, `Unaccounted Power`, and a diagnostic `Power Estimator Status` sensor—plus **Refit Power Model Now** and **Run Energy Audit** buttons.
+- Creates native live `SensorEntity` power sensors (`W`, `measurement`) for every discovered room, `House Baseline Power`, `Estimated Total Power`, `Unaccounted Power`, and a diagnostic `Wattology Status` sensor—plus **Refit Power Model Now** and **Run Energy Audit** buttons.
 - Persists the learned model in HA `.storage` so room sensors work immediately after restarts, handles brand-new/cold-start HA installs gracefully (`warming_up`), and includes anonymized **Download Diagnostics**.
 
 ## Project Layout
 
 ```text
-power_estimator/
+wattology/
 ├── hacs.json                                   # HACS repository metadata
 ├── cli.py                                      # Single terminal entry point
 ├── benchmark.py                                # Hybrid multi-day / multi-household simulation benchmark
 ├── README.md
 ├── custom_components/
-│   └── power_estimator/                        # Installable HA integration (HACS root)
+│   └── wattology/                        # Installable HA integration (HACS root)
 │       ├── manifest.json                       # Integration metadata (numpy, recorder, config_flow)
 │       ├── const.py                            # Domain & zero-conf defaults
 │       ├── __init__.py                         # Persisted instant boot + background refit setup
@@ -40,7 +40,7 @@ power_estimator/
 │           ├── backends.py                     # Abstract HAInterface, ModelStore, RestHAInterface, PowerEstimator
 │           ├── ha_integration.py               # REST client, Template helper sync, dashboard builder
 │           └── cli.py                          # CLI entry point
-├── power_estimator/                            # Compatibility shim re-exporting core (zero duplication)
+├── wattology/                            # Compatibility shim re-exporting core (zero duplication)
 └── tests/
     ├── test_model.py
     ├── test_topology.py
@@ -59,7 +59,7 @@ export HA_URL="http://homeassistant.local:8123"
 export HA_TOKEN="your_long_lived_access_token"
 ```
 
-Run from inside `power_estimator/` using either `python3 cli.py` or `python3 -m power_estimator`:
+Run from inside `wattology/` using either `python3 cli.py` or `python3 -m wattology`:
 
 ```bash
 # 1. Fit the model (auto-detects meter topology from history + device_id)
@@ -82,7 +82,7 @@ python3 cli.py --regression delta --hours 168 --half-life-hours 0 --apply-ha
 
 ## Running Tests
 
-From inside `power_estimator/`:
+From inside `wattology/`:
 
 ```bash
 python3 -m unittest discover -s tests -v
