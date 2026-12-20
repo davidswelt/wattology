@@ -171,10 +171,10 @@ def build_wattology_dashboard_config(
         },
     ])
     wh_cards.append({
-        "type": "power-sources-graph",
-        "title": "Today's Power Profile",
-        "show_legend": True,
-        "grid_options": {"columns": "full", "rows": 5},
+        "type": "energy-date-selection",
+        "collection_key": "energy_wattology",
+        "disable_compare": True,
+        "grid_options": {"columns": "full"},
     })
     graph_entities: list[dict[str, str]] = []
     if total_sensor:
@@ -182,8 +182,13 @@ def build_wattology_dashboard_config(
     graph_entities.append({"entity": est_total, "name": "Estimated Total"})
     graph_entities.append({"entity": unaccounted, "name": "Unaccounted"})
     wh_cards.append({
-        "type": "history-graph",
-        "hours_to_show": 24,
+        "type": "statistics-graph",
+        "title": "Power Profile",
+        "chart_type": "line",
+        "period": "5minute",
+        "stat_types": ["mean"],
+        "energy_date_selection": True,
+        "collection_key": "energy_wattology",
         "entities": graph_entities,
         "grid_options": {"columns": "full", "rows": 5},
     })
@@ -226,8 +231,12 @@ def build_wattology_dashboard_config(
             })
             phase_graph.append({"entity": ps, "name": lbl})
         phase_cards.append({
-            "type": "history-graph",
-            "hours_to_show": 24,
+            "type": "statistics-graph",
+            "chart_type": "line",
+            "period": "5minute",
+            "stat_types": ["mean"],
+            "energy_date_selection": True,
+            "collection_key": "energy_wattology",
             "entities": phase_graph,
             "grid_options": {"columns": "full", "rows": 5},
         })
