@@ -1,12 +1,16 @@
-"""DataUpdateCoordinator for Wattology: persisted startup, background refits, and cold-start safety."""
+"""DataUpdateCoordinator for Wattology: persisted startup, background refits, live cache, and cold-start safety."""
 
 from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Any
+from typing import Any, Callable
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
@@ -44,7 +48,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """Manages periodic background NNLS fitting, `.storage` persistence, and live inference."""
+    """Manages periodic background NNLS fitting, `.storage` persistence, and cached live inference."""
 
     def __init__(
         self,
@@ -69,6 +73,15 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.status: str = "initializing"
         self.last_error: str | None = None
 
+        # Centralized live-state tracking & cache (1 listener instead of N per sensor)
+        self._live_rooms_cache: dict[str, Any] | None = None
+        self._live_listeners: list[Callable[[dict[str, Any] | None], None]] = []
+        self._energy_reset_listeners: list[Callable[[], None]] = []
+        self._unsub_state_listener: Any = None
+        self._unsub_energy_timer: Any = None
+        self._tracked_ids: set[str] = set()
+        self.show_ac_phases: bool = False
+
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
             hass,
@@ -86,6 +99,18 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if key in data:
             return data[key]
         return default
+
+    async def _async_run_recorder_job(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run DB-touching work on HA's recorder executor when available (avoids frame warnings)."""
+        try:
+            from homeassistant.components.recorder import get_instance
+
+            rec = get_instance(self.hass)
+            if rec is not None and hasattr(rec, "async_add_executor_job"):
+                return await rec.async_add_executor_job(func, *args)
+        except Exception:
+            pass
+        return await self.hass.async_add_executor_job(func, *args)
 
     def build_fit_config(self) -> FitConfig:
         """Build a `FitConfig` from zero-conf defaults + any user options."""
@@ -109,6 +134,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if isinstance(saved, dict) and "features" in saved:
             self.model = saved
             self.status = "ready"
+            self._refresh_live_subscription()
             self.data = self._build_payload()
             return True
         self.status = "warming_up"
@@ -155,7 +181,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return trend, svg
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Run a non-blocking background refit in HA's executor thread."""
+        """Run a non-blocking background refit in HA's recorder executor thread."""
         snapshot = snapshot_ha_context(self.hass)
         cfg = self.build_fit_config()
 
@@ -166,7 +192,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return est.fit(cfg)
 
         try:
-            new_model = await self.hass.async_add_executor_job(_fit_sync)
+            new_model = await self._async_run_recorder_job(_fit_sync)
         except ValueError as exc:
             # Cold-start or sparse history: keep existing model (if any) and retry cleanly
             self.last_error = str(exc)
@@ -182,6 +208,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.model = new_model
         self.status = "ready"
         self.last_error = None
+        self._live_rooms_cache = None
+        self._refresh_live_subscription()
         try:
             await self._store.async_save(new_model)
         except Exception as exc:
@@ -190,7 +218,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
         try:
             tot_s = str(new_model.get("total_sensor") or "")
-            lt = await self.hass.async_add_executor_job(self._compute_long_term_sync, snapshot, tot_s)
+            lt = await self._async_run_recorder_job(self._compute_long_term_sync, snapshot, tot_s)
             if lt is not None:
                 self.long_term_trend, self.long_term_svg = lt
                 self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
@@ -200,7 +228,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._build_payload()
 
     async def async_run_audit(self) -> dict[str, Any] | None:
-        """Run a deterministic energy audit in the executor thread."""
+        """Run a deterministic energy audit in the recorder executor thread."""
         if self.model is None:
             return None
         snapshot = snapshot_ha_context(self.hass)
@@ -215,12 +243,89 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return est.run_audit(model=self.model, hours=hours, kwh_rate=kwh_rate, use_ai=False)
 
         try:
-            self.last_audit = await self.hass.async_add_executor_job(_audit_sync)
+            self.last_audit = await self._async_run_recorder_job(_audit_sync)
             self.async_set_updated_data(self._build_payload())
             return self.last_audit
         except Exception as exc:
             _LOGGER.warning("Wattology energy audit failed: %s", exc)
             return None
+
+    # ------------------------------------------------------------------
+    # Centralized live state tracking, caching, and cumulative energy hooks
+    # ------------------------------------------------------------------
+    def async_add_live_listener(
+        self, listener: Callable[[dict[str, Any] | None], None]
+    ) -> Callable[[], None]:
+        """Subscribe a live power/energy sensor to centralized state ticks."""
+        self._live_listeners.append(listener)
+        self._refresh_live_subscription()
+
+        @callback
+        def _unsub() -> None:
+            if listener in self._live_listeners:
+                self._live_listeners.remove(listener)
+
+        return _unsub
+
+    def async_add_energy_reset_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe a cumulative kWh sensor to Reset Cumulative Energy events."""
+        self._energy_reset_listeners.append(listener)
+
+        @callback
+        def _unsub() -> None:
+            if listener in self._energy_reset_listeners:
+                self._energy_reset_listeners.remove(listener)
+
+        return _unsub
+
+    @callback
+    def async_reset_cumulative_energy(self) -> None:
+        """Reset all native Wattology cumulative kWh sensors to 0.0."""
+        for listener in list(self._energy_reset_listeners):
+            listener()
+
+    @callback
+    def async_shutdown_listeners(self) -> None:
+        """Clean up centralized state and timer listeners on unload."""
+        if self._unsub_state_listener is not None:
+            self._unsub_state_listener()
+            self._unsub_state_listener = None
+        if self._unsub_energy_timer is not None:
+            self._unsub_energy_timer()
+            self._unsub_energy_timer = None
+        self._tracked_ids.clear()
+
+    @callback
+    def _refresh_live_subscription(self) -> None:
+        if self.hass is None:
+            return
+        new_ids = self.get_tracked_entity_ids()
+        if new_ids != self._tracked_ids or self._unsub_state_listener is None:
+            if self._unsub_state_listener is not None:
+                self._unsub_state_listener()
+                self._unsub_state_listener = None
+            self._tracked_ids = set(new_ids)
+            if new_ids:
+                try:
+                    self._unsub_state_listener = async_track_state_change_event(
+                        self.hass, sorted(new_ids), self._on_live_tick
+                    )
+                except Exception:
+                    pass
+        if self._unsub_energy_timer is None and self.model is not None:
+            try:
+                self._unsub_energy_timer = async_track_time_interval(
+                    self.hass, self._on_live_tick, dt.timedelta(seconds=60)
+                )
+            except Exception:
+                pass
+
+    @callback
+    def _on_live_tick(self, _event_or_now: Any = None) -> None:
+        self._live_rooms_cache = None
+        live = self.compute_live_rooms(force=True)
+        for listener in list(self._live_listeners):
+            listener(live)
 
     def get_tracked_entity_ids(self) -> set[str]:
         """Return all entity_ids whose live state changes affect room power estimates."""
@@ -239,12 +344,26 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tracked.add(str(m))
         return tracked
 
-    def compute_live_rooms(self) -> dict[str, Any] | None:
-        """Compute current live room power (W) directly from `hass.states` in memory."""
+    def compute_live_rooms(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Compute current live room power (W) using O(|tracked|) `hass.states.get()` with caching."""
         if not self.model:
             return None
-        states_by_id = {
-            str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else "")): state_obj_to_dict(s)
-            for s in self.hass.states.async_all()
-        }
-        return estimate_current_room_power(self.model, states_by_id)
+        if not force and self._live_rooms_cache is not None:
+            return self._live_rooms_cache
+
+        tracked = self.get_tracked_entity_ids()
+        states_by_id: dict[str, dict[str, Any]] = {}
+        get_fn = getattr(self.hass.states, "get", None)
+        if callable(get_fn) and tracked:
+            for eid in tracked:
+                st = get_fn(eid)
+                if st is not None:
+                    states_by_id[eid] = state_obj_to_dict(st)
+        else:
+            for s in self.hass.states.async_all():
+                eid = str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else ""))
+                if not tracked or eid in tracked:
+                    states_by_id[eid] = state_obj_to_dict(s)
+
+        self._live_rooms_cache = estimate_current_room_power(self.model, states_by_id)
+        return self._live_rooms_cache

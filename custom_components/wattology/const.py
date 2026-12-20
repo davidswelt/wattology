@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 DOMAIN = "wattology"
-PLATFORMS: tuple[str, ...] = ("sensor", "button", "image")
+PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
+
+DASHBOARD_URL_PATH = "wattology"
+DASHBOARD_TITLE = "Wattology"
+DASHBOARD_ICON = "mdi:flash"
 
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_model"

@@ -1,26 +1,30 @@
 """Native Home Assistant SensorEntity platform for Wattology.
 
 Provides real-time live Wattage sensors (`SensorDeviceClass.POWER`,
-`SensorStateClass.MEASUREMENT`) for every discovered room plus House Baseline,
-Estimated Total, Unaccounted Power, and a diagnostic Status sensor—with zero
-YAML or Jinja2 templates required.
+`SensorStateClass.MEASUREMENT`) AND native cumulative Energy sensors
+(`SensorDeviceClass.ENERGY`, `SensorStateClass.TOTAL_INCREASING`, kWh,
+trapezoidal integration with state restore across restarts) for every
+discovered room plus House Baseline, Estimated Total, Unaccounted Power,
+and a diagnostic Status sensor—with zero external helpers required.
 """
 
 from __future__ import annotations
 
+import datetime as dt
+import time
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfPower
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
@@ -55,7 +59,7 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Wattology sensors and dynamically add room sensors as they are learned."""
+    """Set up Wattology power & cumulative energy sensors and dynamically add rooms as learned."""
     coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     known_areas: set[str] = set()
@@ -64,11 +68,13 @@ async def async_setup_entry(
         AggregatePowerSensor(coordinator, entry.entry_id, "baseline_w", "House Baseline Power", "house_baseline_power"),
         AggregatePowerSensor(coordinator, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power"),
         AggregatePowerSensor(coordinator, entry.entry_id, "unaccounted_w", "Unaccounted Power", "unaccounted_power"),
+        CumulativeEnergySensor(coordinator, entry.entry_id, area=None),
     ]
 
     for area in _discover_model_areas(coordinator.model):
         known_areas.add(area)
         initial_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
+        initial_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
 
     async_add_entities(initial_entities)
 
@@ -79,6 +85,7 @@ async def async_setup_entry(
             if area not in known_areas:
                 known_areas.add(area)
                 new_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
+                new_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -86,7 +93,7 @@ async def async_setup_entry(
 
 
 class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity):
-    """Base class for live Wattage sensors that recompute on tracked HA state changes."""
+    """Base class for live Wattage sensors driven by the coordinator's single live cache."""
 
     _attr_device_class = SensorDeviceClass.POWER
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -97,40 +104,24 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
         super().__init__(coordinator)
         self._entry_id = entry_id
         self._attr_device_info = _device_info(entry_id)
-        self._unsub_state_listener: Any = None
-        self._tracked_ids: set[str] = set()
+        self._unsub_live: Any = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self._refresh_state_subscription()
+        self._unsub_live = self.coordinator.async_add_live_listener(self._on_live_update)
 
     async def async_will_remove_from_hass(self) -> None:
-        if self._unsub_state_listener is not None:
-            self._unsub_state_listener()
-            self._unsub_state_listener = None
+        if self._unsub_live is not None:
+            self._unsub_live()
+            self._unsub_live = None
         await super().async_will_remove_from_hass()
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._refresh_state_subscription()
         self.async_write_ha_state()
 
     @callback
-    def _refresh_state_subscription(self) -> None:
-        new_ids = self.coordinator.get_tracked_entity_ids()
-        if new_ids == self._tracked_ids and self._unsub_state_listener is not None:
-            return
-        if self._unsub_state_listener is not None:
-            self._unsub_state_listener()
-            self._unsub_state_listener = None
-        self._tracked_ids = set(new_ids)
-        if new_ids and self.hass is not None:
-            self._unsub_state_listener = async_track_state_change_event(
-                self.hass, sorted(new_ids), self._on_tracked_state_change
-            )
-
-    @callback
-    def _on_tracked_state_change(self, _event: Any) -> None:
+    def _on_live_update(self, _live: dict[str, Any] | None) -> None:
         self.async_write_ha_state()
 
 
@@ -164,7 +155,12 @@ class RoomEstimatedPowerSensor(_LivePowerSensorBase):
             for f in (model.get("features") or [])
             if str(f.get("area") or "Unassigned") == self._area and float(f.get("watts_total") or 0.0) >= 1.0
         ]
-        return {"area": self._area, "learned_devices": devices}
+        return {
+            "wattology_role": "room_power",
+            "area": self._area,
+            "area_slug": slugify_area(self._area),
+            "learned_devices": devices,
+        }
 
 
 class AggregatePowerSensor(_LivePowerSensorBase):
@@ -180,6 +176,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
     ) -> None:
         super().__init__(coordinator, entry_id)
         self._field_key = field_key
+        self._uid_suffix = uid_suffix
         self._attr_unique_id = f"{entry_id}_{uid_suffix}"
         self._attr_name = name
 
@@ -190,6 +187,130 @@ class AggregatePowerSensor(_LivePowerSensorBase):
             return None
         val = live.get(self._field_key)
         return round(float(val), 1) if val is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"wattology_role": self._uid_suffix}
+
+
+class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSensor):
+    """Native trapezoidal-integrated cumulative Energy (kWh) sensor for a room or House Baseline.
+
+    Persists across Home Assistant restarts via `RestoreSensor` and resets cleanly to
+    0.0 kWh when the Wattology `Reset Cumulative Energy` button is pressed—no external
+    Riemann-sum or utility_meter helpers required.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 3
+
+    def __init__(
+        self,
+        coordinator: WattologyCoordinator,
+        entry_id: str,
+        *,
+        area: str | None,
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry_id = entry_id
+        self._area = area
+        self._attr_device_info = _device_info(entry_id)
+        if area is None:
+            self._attr_unique_id = f"{entry_id}_house_baseline_energy"
+            self._attr_name = "House Baseline Energy"
+        else:
+            slug = slugify_area(area)
+            self._attr_unique_id = f"{entry_id}_room_{slug}_estimated_energy"
+            self._attr_name = f"{area} Estimated Energy"
+
+        self._energy_kwh: float = 0.0
+        self._last_power_w: float | None = None
+        self._last_ts: float | None = None
+        self._last_reset: dt.datetime | None = None
+        self._unsub_live: Any = None
+        self._unsub_reset: Any = None
+
+    def _extract_power_w(self, live: dict[str, Any] | None) -> float | None:
+        if not live:
+            return None
+        if self._area is None:
+            val = live.get("baseline_w")
+            return max(0.0, float(val)) if val is not None else None
+        return max(0.0, float((live.get("rooms") or {}).get(self._area, 0.0)))
+
+    def integrate_sample(self, power_w: float | None, now_monotonic: float | None = None) -> float:
+        """Integrate a live power sample (W) using the trapezoidal rule into kWh."""
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if power_w is None:
+            return round(self._energy_kwh, 4)
+        w = max(0.0, float(power_w))
+        if self._last_ts is not None and self._last_power_w is not None:
+            dt_s = now - self._last_ts
+            # Guard against huge jumps or clock glitches (cap single integration step at 1h)
+            if 0.0 < dt_s <= 3600.0:
+                self._energy_kwh += 0.5 * (self._last_power_w + w) * dt_s / 3_600_000.0
+        self._last_power_w = w
+        self._last_ts = now
+        return round(self._energy_kwh, 4)
+
+    @callback
+    def reset_energy(self) -> None:
+        """Reset accumulated kWh back to 0.0."""
+        self._energy_kwh = 0.0
+        self._last_ts = time.monotonic()
+        self._last_reset = dt.datetime.now(dt.timezone.utc)
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_data = await self.async_get_last_sensor_data()
+        if last_data is not None and last_data.native_value is not None:
+            try:
+                self._energy_kwh = max(0.0, float(last_data.native_value))
+            except (TypeError, ValueError):
+                pass
+        # Seed initial power sample so integration begins immediately
+        self.integrate_sample(self._extract_power_w(self.coordinator.compute_live_rooms()))
+        self._unsub_live = self.coordinator.async_add_live_listener(self._on_live_update)
+        self._unsub_reset = self.coordinator.async_add_energy_reset_listener(self.reset_energy)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._unsub_live is not None:
+            self._unsub_live()
+            self._unsub_live = None
+        if self._unsub_reset is not None:
+            self._unsub_reset()
+            self._unsub_reset = None
+        await super().async_will_remove_from_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self.integrate_sample(self._extract_power_w(self.coordinator.compute_live_rooms()))
+        self.async_write_ha_state()
+
+    @callback
+    def _on_live_update(self, live: dict[str, Any] | None) -> None:
+        self.integrate_sample(self._extract_power_w(live))
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> float:
+        return round(self._energy_kwh, 4)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        attrs: dict[str, Any] = {
+            "wattology_role": "baseline_energy" if self._area is None else "room_energy",
+        }
+        if self._area is not None:
+            attrs["area"] = self._area
+            attrs["area_slug"] = slugify_area(self._area)
+        if self._last_reset is not None:
+            attrs["last_reset"] = self._last_reset.isoformat()
+        return attrs
 
 
 class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntity):
@@ -214,6 +335,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         fit = model.get("fit") or {}
         tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
         attrs: dict[str, Any] = {
+            "wattology_role": "status",
             "last_error": self.coordinator.last_error,
             "topology": topo.get("topology"),
             "topology_description": topo.get("description"),
@@ -225,6 +347,15 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
             "test_mae_w": tot_m.get("mae_w"),
         }
         if self.coordinator.last_audit:
-            attrs["audit_findings_count"] = len(self.coordinator.last_audit.get("findings") or [])
+            findings = self.coordinator.last_audit.get("findings") or []
+            attrs["audit_findings_count"] = len(findings)
             attrs["audit_monthly_kwh"] = (self.coordinator.last_audit.get("summary") or {}).get("total_kwh_month")
+            attrs["audit_top_findings"] = [
+                {
+                    "title": f.get("title"),
+                    "savings_kwh_month": f.get("savings_kwh_month"),
+                    "savings_cost_month": f.get("savings_cost_month"),
+                }
+                for f in findings[:5]
+            ]
         return attrs

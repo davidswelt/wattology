@@ -48,6 +48,7 @@ def _install_ha_stubs() -> None:
     const = _mod("homeassistant.const")
     const.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
     const.UnitOfPower = types.SimpleNamespace(WATT="W")
+    const.UnitOfEnergy = types.SimpleNamespace(KILO_WATT_HOUR="kWh")
 
     ce = _mod("homeassistant.config_entries")
     ce.ConfigEntry = object
@@ -85,8 +86,10 @@ def _install_ha_stubs() -> None:
 
     _mod("homeassistant.components")
     sensor_mod = _mod("homeassistant.components.sensor")
-    sensor_mod.SensorDeviceClass = types.SimpleNamespace(POWER="power")
-    sensor_mod.SensorStateClass = types.SimpleNamespace(MEASUREMENT="measurement")
+    sensor_mod.SensorDeviceClass = types.SimpleNamespace(POWER="power", ENERGY="energy")
+    sensor_mod.SensorStateClass = types.SimpleNamespace(
+        MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing"
+    )
 
     class _FakeSensorEntity:
         def __init__(self) -> None:
@@ -102,10 +105,23 @@ def _install_ha_stubs() -> None:
         def async_write_ha_state(self) -> None:
             self.written += 1
 
+    class _FakeRestoreSensor(_FakeSensorEntity):
+        async def async_get_last_sensor_data(self) -> Any:
+            return None
+
     sensor_mod.SensorEntity = _FakeSensorEntity
+    sensor_mod.RestoreSensor = _FakeRestoreSensor
 
     btn_mod = _mod("homeassistant.components.button")
     btn_mod.ButtonEntity = object
+
+    sw_mod = _mod("homeassistant.components.switch")
+
+    class _FakeSwitchEntity:
+        def async_write_ha_state(self) -> None:
+            self.written = getattr(self, "written", 0) + 1
+
+    sw_mod.SwitchEntity = _FakeSwitchEntity
 
     img_mod = _mod("homeassistant.components.image")
 
@@ -122,6 +138,7 @@ def _install_ha_stubs() -> None:
     ep_mod.AddEntitiesCallback = Any
     ev_mod = _mod("homeassistant.helpers.event")
     ev_mod.async_track_state_change_event = lambda hass, eids, cb: (lambda: None)
+    ev_mod.async_track_time_interval = lambda hass, cb, interval: (lambda: None)
 
     uc_mod = _mod("homeassistant.helpers.update_coordinator")
 
@@ -228,13 +245,16 @@ class TestHAComponent(unittest.TestCase):
         _install_ha_stubs()
         from custom_components.wattology.config_flow import WattologyConfigFlow
         from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.dashboard import build_wattology_dashboard_config
         from custom_components.wattology.diagnostics import build_anonymized_diagnostics
         from custom_components.wattology.image import LongTermEnergyImageEntity
         from custom_components.wattology.sensor import (
             AggregatePowerSensor,
-            WattologyStatusSensor,
+            CumulativeEnergySensor,
             RoomEstimatedPowerSensor,
+            WattologyStatusSensor,
         )
+        from custom_components.wattology.switch import ShowACPhasesSwitch
 
         # Synthetic 3-phase house with 2 lights
         rng = np.random.default_rng(11)
@@ -347,7 +367,49 @@ class TestHAComponent(unittest.TestCase):
             tot_s = AggregatePowerSensor(coord_boot, entry.entry_id, "estimated_total_w", "Est Total", "est_tot")
             self.assertAlmostEqual(tot_s.native_value, 230.0, delta=6.0)
 
-            # 6. Anonymized diagnostics redact all entity names & GPS coordinates
+            # 6. Native CumulativeEnergySensor integrates trapezoidally and resets to 0
+            en_s = CumulativeEnergySensor(coord_boot, entry.entry_id, area="Unassigned")
+            en_s.integrate_sample(1000.0, now_monotonic=100.0)
+            en_s.integrate_sample(1000.0, now_monotonic=1900.0)  # 0.5h at 1000 W = 0.5 kWh
+            self.assertAlmostEqual(en_s.native_value, 0.5, places=3)
+            en_s.reset_energy()
+            self.assertEqual(en_s.native_value, 0.0)
+
+            # 7. ShowACPhasesSwitch toggles dashboard visibility state
+            sw = ShowACPhasesSwitch(coord_boot, entry.entry_id)
+            self.assertFalse(sw.is_on)
+            await sw.async_turn_on()
+            self.assertTrue(sw.is_on)
+            await sw.async_turn_off()
+            self.assertFalse(sw.is_on)
+
+            # 8. Auto-generated Wattology dashboard includes all 5 sections + Long-Term SVG
+            dash = build_wattology_dashboard_config(
+                entities={
+                    "estimated_total": "sensor.wattology_estimated_total_power",
+                    "baseline_power": "sensor.wattology_house_baseline_power",
+                    "baseline_energy": "sensor.wattology_house_baseline_energy",
+                    "unaccounted": "sensor.wattology_unaccounted_power",
+                    "status": "sensor.wattology_status",
+                    "long_term_image": "image.wattology_long_term_energy",
+                    "reset_energy": "button.wattology_reset_cumulative_energy",
+                    "refit_model": "button.wattology_refit_power_model_now",
+                    "run_audit": "button.wattology_run_energy_audit",
+                    "show_phases": "switch.wattology_show_ac_phases",
+                },
+                model=coord_boot.model,
+            )
+            sections = dash["views"][0]["sections"]
+            headings = [s["cards"][0]["heading"] for s in sections]
+            self.assertEqual(
+                headings,
+                ["Whole House", "AC Phases", "Rooms", "Metered Devices", "Long-Term Analysis"],
+            )
+            lt_cards = sections[-1]["cards"]
+            self.assertEqual(lt_cards[1]["type"], "picture-entity")
+            self.assertEqual(lt_cards[1]["entity"], "image.wattology_long_term_energy")
+
+            # 9. Anonymized diagnostics redact all entity names & GPS coordinates
             diag = build_anonymized_diagnostics(coord_boot)
             diag_str = json.dumps(diag)
             self.assertEqual(diag["topology"]["type"], "3-phase")

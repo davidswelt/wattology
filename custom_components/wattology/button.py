@@ -1,4 +1,4 @@
-"""Button entities for manual Wattology model refit and energy audit."""
+"""Button entities for Wattology: Refit Model, Run Audit, Reset Energy, and Sync Dashboard."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ async def async_setup_entry(
     async_add_entities([
         RefitModelButton(coordinator, entry.entry_id),
         RunEnergyAuditButton(coordinator, entry.entry_id),
+        ResetEnergyTotalsButton(coordinator, entry.entry_id),
+        SyncDashboardButton(hass, coordinator, entry.entry_id),
     ])
 
 
@@ -39,6 +41,7 @@ class RefitModelButton(ButtonEntity):
     """Trigger an immediate background refit of the NNLS power model."""
 
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:refresh"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -54,6 +57,7 @@ class RunEnergyAuditButton(ButtonEntity):
     """Trigger an immediate deterministic energy audit."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:clipboard-pulse-outline"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -63,3 +67,45 @@ class RunEnergyAuditButton(ButtonEntity):
 
     async def async_press(self) -> None:
         await self._coordinator.async_run_audit()
+
+
+class ResetEnergyTotalsButton(ButtonEntity):
+    """Reset all native Wattology cumulative room & baseline kWh sensors to 0."""
+
+    _attr_icon = "mdi:restart"
+
+    def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
+        self._coordinator = coordinator
+        self._attr_unique_id = f"{entry_id}_reset_energy_totals"
+        self._attr_name = "Reset Cumulative Energy"
+        self._attr_device_info = _device_info(entry_id)
+
+    async def async_press(self) -> None:
+        self._coordinator.async_reset_cumulative_energy()
+
+
+class SyncDashboardButton(ButtonEntity):
+    """Create or refresh the auto-generated Wattology Lovelace dashboard."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:view-dashboard-edit-outline"
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        coordinator: WattologyCoordinator,
+        entry_id: str,
+    ) -> None:
+        self._hass = hass
+        self._coordinator = coordinator
+        self._entry_id = entry_id
+        self._attr_unique_id = f"{entry_id}_sync_dashboard"
+        self._attr_name = "Create or Refresh Dashboard"
+        self._attr_device_info = _device_info(entry_id)
+
+    async def async_press(self) -> None:
+        from .dashboard import async_ensure_wattology_dashboard
+
+        await async_ensure_wattology_dashboard(
+            self._hass, self._coordinator, self._entry_id, force_update=True
+        )

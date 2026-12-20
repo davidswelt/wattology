@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .const import DOMAIN, PLATFORMS
 
@@ -17,6 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Wattology from a config entry with instant persisted boot."""
     from .coordinator import WattologyCoordinator
+    from .dashboard import async_ensure_wattology_dashboard
 
     coordinator = WattologyCoordinator(hass, entry)
 
@@ -33,12 +34,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
+    # 3. Auto-create the sidebar Wattology dashboard once entities are registered (non-fatal).
+    hass.async_create_task(
+        async_ensure_wattology_dashboard(hass, coordinator, entry.entry_id, force_update=False)
+    )
+
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Wattology config entry."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        coordinator.async_shutdown_listeners()
     unload_ok = await hass.config_entries.async_unload_entry_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
