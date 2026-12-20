@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "power_estimator"
-PLATFORMS: tuple[str, ...] = ("sensor", "button")
+PLATFORMS: tuple[str, ...] = ("sensor", "button", "image")
 
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_model"

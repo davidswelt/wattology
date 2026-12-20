@@ -65,6 +65,11 @@ from .topology import (
     discover_power_meter_topology,
     extract_leaf_light_groups,
 )
+from .trends import (
+    build_long_term_trend,
+    fetch_open_meteo_monthly_temps,
+    render_long_term_energy_svg,
+)
 
 __all__ = [
     "DEFAULT_HA_URL",
@@ -87,6 +92,7 @@ __all__ = [
     "attach_group_priors",
     "build_event_dataset",
     "build_features",
+    "build_long_term_trend",
     "build_metered_consumers_summary",
     "build_power_dashboard_config",
     "build_priors_map",
@@ -106,6 +112,7 @@ __all__ = [
     "fetch_ai_task_priors",
     "fetch_history_chunked",
     "fetch_linked_automation_groups",
+    "fetch_open_meteo_monthly_temps",
     "fit_nnls_model",
     "format_feature_load_line",
     "format_history_span_warning",
@@ -114,6 +121,7 @@ __all__ = [
     "make_kfold_block_splits",
     "regression_metrics",
     "remove_room_sensors_from_ha",
+    "render_long_term_energy_svg",
     "slugify_area",
     "solve_nnls",
     "suggest_active_learning_toggles",

@@ -626,6 +626,13 @@ def build_power_dashboard_config(
             ],
             "grid_options": {"columns": "full"},
         })
+    whole_house_cards.append({
+        "type": "picture-entity",
+        "entity": "image.power_estimator_long_term_energy",
+        "show_name": False,
+        "show_state": False,
+        "grid_options": {"columns": "full"},
+    })
 
     sections: list[dict[str, Any]] = [
         {"type": "grid", "column_span": 2, "cards": whole_house_cards},

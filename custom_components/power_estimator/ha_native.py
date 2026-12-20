@@ -70,12 +70,15 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
     cfg = getattr(hass, "config", None)
     ha_config: dict[str, Any] = {}
     if cfg is not None:
+        units = getattr(cfg, "units", None)
+        temp_unit = getattr(units, "temperature_unit", "") if units is not None else ""
         ha_config = {
             "time_zone": getattr(cfg, "time_zone", "UTC"),
             "country": getattr(cfg, "country", ""),
             "currency": getattr(cfg, "currency", ""),
             "latitude": getattr(cfg, "latitude", None),
             "longitude": getattr(cfg, "longitude", None),
+            "unit_system": {"temperature": str(temp_unit)} if temp_unit else {},
         }
 
     return {
@@ -161,3 +164,71 @@ def create_ha_store(hass: Any, entry_id: str) -> Any:
     from homeassistant.helpers.storage import Store
 
     return Store(hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry_id}")
+
+
+def find_companion_energy_sensor(
+    states: list[dict[str, Any]],
+    total_power_sensor: str,
+    device_map: dict[str, str],
+) -> str | None:
+    """Find a cumulative kWh energy sensor paired with `total_power_sensor` (same device_id or stem)."""
+    if not total_power_sensor:
+        return None
+    target_dev = device_map.get(total_power_sensor, "")
+    stem = total_power_sensor
+    for suf in ("_power", "_watts", "_watt"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+
+    same_dev_cands: list[str] = []
+    stem_cands: list[str] = []
+    for st in states:
+        eid = str(st.get("entity_id") or "")
+        if not eid.startswith("sensor."):
+            continue
+        attrs = st.get("attributes") or {}
+        dc = str(attrs.get("device_class") or "").lower()
+        uom = str(attrs.get("unit_of_measurement") or "").strip()
+        if dc != "energy" and uom not in ("kWh", "Wh", "MWh"):
+            continue
+        # Skip per-phase/per-channel energy sensors when looking for the whole-house total
+        low = eid.lower()
+        if any(low.endswith(s) for s in ("_a", "_b", "_c", "_l1", "_l2", "_l3")):
+            continue
+        if target_dev and device_map.get(eid, "") == target_dev:
+            same_dev_cands.append(eid)
+        elif eid == f"{stem}_energy" or eid.startswith(f"{stem}_energy"):
+            stem_cands.append(eid)
+
+    if same_dev_cands:
+        same_dev_cands.sort(key=len)
+        return same_dev_cands[0]
+    if stem_cands:
+        stem_cands.sort(key=len)
+        return stem_cands[0]
+    return None
+
+
+def fetch_monthly_long_term_stats(
+    hass: Any,
+    statistic_ids: list[str],
+    start: dt.datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Query Home Assistant's recorder Long-Term Statistics by month (run inside executor)."""
+    ids = [s for s in statistic_ids if s and not s.startswith("virtual:")]
+    if not ids:
+        return {}
+    start_dt = start or dt.datetime(2018, 1, 1, tzinfo=dt.timezone.utc)
+    from homeassistant.components.recorder import statistics as rec_stats
+
+    res = rec_stats.statistics_during_period(
+        hass,
+        start_dt,
+        None,
+        statistic_ids=set(ids),
+        period="month",
+        units=None,
+        types={"mean", "min", "max", "change"},
+    )
+    return {str(k): list(v) for k, v in (res or {}).items()}

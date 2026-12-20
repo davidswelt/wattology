@@ -29,10 +29,13 @@ from .const import (
 )
 from .core.backends import FitConfig, PowerEstimator
 from .core.model import estimate_current_room_power
+from .core.trends import build_long_term_trend, render_long_term_energy_svg
 from .ha_native import (
     BufferedModelStore,
     NativeHAInterface,
     create_ha_store,
+    fetch_monthly_long_term_stats,
+    find_companion_energy_sensor,
     snapshot_ha_context,
     state_obj_to_dict,
 )
@@ -50,12 +53,19 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         store: Any | None = None,
         history_fn: Any | None = None,
+        stats_fn: Any | None = None,
+        fetch_temps: bool = True,
     ) -> None:
         self.entry = entry
         self._store = store or create_ha_store(hass, entry.entry_id)
         self._history_fn = history_fn
+        self._stats_fn = stats_fn
+        self._fetch_temps = fetch_temps
         self.model: dict[str, Any] | None = None
         self.last_audit: dict[str, Any] | None = None
+        self.long_term_trend: dict[str, Any] | None = None
+        self.long_term_svg: bytes | None = None
+        self.long_term_updated_at: dt.datetime | None = None
         self.status: str = "initializing"
         self.last_error: str | None = None
 
@@ -111,7 +121,38 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_error": self.last_error,
             "model": self.model,
             "audit": self.last_audit,
+            "long_term_trend": self.long_term_trend,
         }
+
+    def _compute_long_term_sync(
+        self,
+        snapshot: dict[str, Any],
+        total_sensor: str,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        if not total_sensor:
+            return None
+        energy_sensor = find_companion_energy_sensor(
+            snapshot.get("states") or [],
+            total_sensor,
+            snapshot.get("device_map") or {},
+        )
+        stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
+        if self._stats_fn is not None:
+            stats_map = self._stats_fn(self.hass, stat_ids)
+        else:
+            stats_map = fetch_monthly_long_term_stats(self.hass, stat_ids)
+        power_rows = stats_map.get(total_sensor) or []
+        energy_rows = stats_map.get(energy_sensor) if energy_sensor else None
+        if not power_rows and not energy_rows:
+            return None
+        trend = build_long_term_trend(
+            power_rows,
+            energy_rows,
+            ha_config=snapshot.get("ha_config"),
+            fetch_temps=self._fetch_temps,
+        )
+        svg = render_long_term_energy_svg(trend)
+        return trend, svg
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Run a non-blocking background refit in HA's executor thread."""
@@ -145,6 +186,17 @@ class PowerEstimatorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._store.async_save(new_model)
         except Exception as exc:
             _LOGGER.warning("Failed to persist Power Estimator model: %s", exc)
+
+        # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
+        try:
+            tot_s = str(new_model.get("total_sensor") or "")
+            lt = await self.hass.async_add_executor_job(self._compute_long_term_sync, snapshot, tot_s)
+            if lt is not None:
+                self.long_term_trend, self.long_term_svg = lt
+                self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+        except Exception as exc:
+            _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
+
         return self._build_payload()
 
     async def async_run_audit(self) -> dict[str, Any] | None:

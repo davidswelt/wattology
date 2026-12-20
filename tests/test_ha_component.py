@@ -107,6 +107,14 @@ def _install_ha_stubs() -> None:
     btn_mod = _mod("homeassistant.components.button")
     btn_mod.ButtonEntity = object
 
+    img_mod = _mod("homeassistant.components.image")
+
+    class _FakeImageEntity:
+        def __init__(self, hass: Any = None) -> None:
+            self.hass = hass
+
+    img_mod.ImageEntity = _FakeImageEntity
+
     _mod("homeassistant.helpers")
     dr_mod = _mod("homeassistant.helpers.device_registry")
     dr_mod.DeviceInfo = lambda **kw: kw
@@ -221,6 +229,7 @@ class TestHAComponent(unittest.TestCase):
         from custom_components.power_estimator.config_flow import PowerEstimatorConfigFlow
         from custom_components.power_estimator.coordinator import PowerEstimatorCoordinator
         from custom_components.power_estimator.diagnostics import build_anonymized_diagnostics
+        from custom_components.power_estimator.image import LongTermEnergyImageEntity
         from custom_components.power_estimator.sensor import (
             AggregatePowerSensor,
             PowerEstimatorStatusSensor,
@@ -295,17 +304,33 @@ class TestHAComponent(unittest.TestCase):
             self.assertEqual(coord_cold.status, "warming_up")
             self.assertIsNone(coord_cold.model)
 
-            # 3. Full background refit + persistence to `.storage`
+            # 3. Full background refit + persistence to `.storage` + long-term SVG chart
+            fake_stats = {
+                "sensor.power_clamp_meter_power": [
+                    {"start": dt.datetime(2026, m, 1, tzinfo=dt.timezone.utc).timestamp() * 1000.0, "mean": 450.0 + m * 30.0}
+                    for m in (1, 2, 3, 4)
+                ]
+            }
             coord = PowerEstimatorCoordinator(
                 hass,
                 entry,
                 store=store,
                 history_fn=lambda _h, _s, _e, ids: {i: hist_db.get(i, []) for i in ids},
+                stats_fn=lambda _h, _ids: fake_stats,
+                fetch_temps=False,
             )
             await coord.async_refresh()
             self.assertEqual(coord.status, "ready")
             self.assertIsNotNone(coord.model)
             self.assertIsNotNone(store.saved)
+            self.assertIsNotNone(coord.long_term_svg)
+
+            img_e = LongTermEnergyImageEntity(hass, coord, entry.entry_id)
+            svg_bytes = await img_e.async_image()
+            self.assertIsNotNone(svg_bytes)
+            assert svg_bytes is not None
+            self.assertIn(b"<svg ", svg_bytes)
+            self.assertEqual(len(img_e.extra_state_attributes["months"]), 4)
 
             # 4. Instant persisted boot on restart (no refit needed!)
             coord_boot = PowerEstimatorCoordinator(hass, entry, store=store)
