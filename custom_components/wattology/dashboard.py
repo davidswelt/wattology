@@ -459,6 +459,7 @@ def build_wattology_dashboard_config(
                         "entity": audit_btn,
                         "name": "Run AI Audit",
                         "icon": "mdi:creation",
+                        "show_name": True,
                         "show_state": False,
                         "show_icon": True,
                         "tap_action": {
