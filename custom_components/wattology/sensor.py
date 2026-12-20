@@ -329,6 +329,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         if self.hass is not None and not getattr(self.hass, "is_running", True):
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 
+            @callback
             def _on_started(_event: object) -> None:
                 self.async_write_ha_state()
 

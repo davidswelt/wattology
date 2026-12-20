@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -70,6 +70,7 @@ class RunEnergyAuditButton(ButtonEntity):
         if self.hass is not None and not getattr(self.hass, "is_running", True):
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 
+            @callback
             def _on_started(_event: object) -> None:
                 self.async_write_ha_state()
 

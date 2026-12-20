@@ -32,7 +32,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await coordinator.async_refresh()
         else:
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+            from homeassistant.core import callback
 
+            @callback
             def _on_ha_started(_event: object) -> None:
                 hass.async_create_task(coordinator.async_request_refresh())
 
