@@ -414,9 +414,9 @@ class TestHAComponent(unittest.TestCase):
             headings = [s["cards"][0]["heading"] for s in sections]
             self.assertEqual(
                 headings,
-                ["Whole House", "AC Phases", "Rooms", "Metered Devices", "Long-Term Analysis"],
+                ["Whole House", "AC Phases", "Rooms", "Metered Devices", "Long-Term Analysis", "AI Energy Audit"],
             )
-            lt_cards = sections[-1]["cards"]
+            lt_cards = sections[-2]["cards"]
             self.assertEqual(lt_cards[1]["type"], "picture-entity")
             self.assertEqual(lt_cards[1]["entity"], "image.wattology_long_term_energy")
 

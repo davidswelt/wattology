@@ -260,7 +260,7 @@ def build_wattology_dashboard_config(
         "  {% set e_state = states(e_id) -%}\n"
         "  {% if is_number(e_state) -%}\n"
         "    {% set ns.sum_e = ns.sum_e + (e_state | float(0)) -%}\n"
-        "    {% set e_str = (e_state | float(0) | round(3) | string) ~ '\u00a0kWh\u00a0[↗](/history?entity_id=' ~ e_id ~ ')' -%}\n"
+        "    {% set e_str = ('%.2f' | format(e_state | float(0))) ~ '\u00a0kWh\u00a0[↗](/history?entity_id=' ~ e_id ~ ')' -%}\n"
         "  {% else -%}\n"
         "    {% set e_str = '—' -%}\n"
         "  {% endif -%}\n"
@@ -284,13 +284,13 @@ def build_wattology_dashboard_config(
         "{% set ns.sum_p = ns.sum_p + b_p -%}\n"
         "{% if is_number(b_e) -%}\n"
         "  {% set ns.sum_e = ns.sum_e + (b_e | float(0)) -%}\n"
-        f"  {{% set b_e_str = (b_e | float(0) | round(3) | string) ~ '\u00a0kWh\u00a0[↗](/history?entity_id={base_energy})' -%}}\n"
+        f"  {{% set b_e_str = ('%.2f' | format(b_e | float(0))) ~ '\u00a0kWh\u00a0[↗](/history?entity_id={base_energy})' -%}}\n"
         "{% else -%}\n"
         "  {% set b_e_str = '—' -%}\n"
         "{% endif -%}\n"
         f"{{% set b_p_str = (b_p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id={base_power})' -%}}\n"
         "| Baseline | {{ b_p_str }} | {{ b_e_str }} |\n"
-        f"| **Total** | **{{{{ ns.sum_p | round(0) | int }}}}\u00a0W**\u00a0[↗](/history?entity_id={est_total}) | **{{{{ ns.sum_e | round(3) }}}}\u00a0kWh** |\n\n"
+        f"| **Total** | **{{{{ ns.sum_p | round(0) | int }}}}\u00a0W**\u00a0[↗](/history?entity_id={est_total}) | **{{{{ '%.2f' | format(ns.sum_e) }}}}\u00a0kWh** |\n\n"
         f"{{% set st = states['{status_id}'] -%}}\n"
         "{% if st is not none -%}\n"
         "{% if st.state == 'learning' -%}\n"
@@ -378,7 +378,7 @@ def build_wattology_dashboard_config(
         "  {% set e_state = states(e_id) if e_id else 'unknown' -%}\n"
         "  {% set p_str = (p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id=' ~ s.entity_id ~ ')' -%}\n"
         "  {% set e_val = (e_state | float(0)) if is_number(e_state) else none -%}\n"
-        "  {% set e_fmt = (e_val | round(1) if e_val >= 10 else e_val | round(3)) if e_val is not none else '' -%}\n"
+        "  {% set e_fmt = (('%.1f' | format(e_val)) if e_val >= 10 else ('%.2f' | format(e_val))) if e_val is not none else '' -%}\n"
         "  {% set e_str = ((e_fmt | string) ~ '\u00a0kWh\u00a0[↗](/history?entity_id=' ~ e_id ~ ')') if e_val is not none else '—' -%}\n"
         "  {% set label = s.name | replace(' Power', '') -%}\n"
         "  {% set ns.rows = ns.rows + [(p, label, p_str, e_str)] -%}\n"
@@ -408,7 +408,6 @@ def build_wattology_dashboard_config(
     # ------------------------------------------------------------------
     lt_summary_md = (
         f"{{% set img = states['{lt_image}'] -%}}\n"
-        f"{{% set st = states['{status_id}'] -%}}\n"
         "{% if img is not none and img.attributes.get('total_kwh') is not none -%}\n"
         "{% set pk = img.attributes.get('peak_month') -%}\n"
         "{% set lo = img.attributes.get('low_month') -%}\n"
@@ -417,33 +416,6 @@ def build_wattology_dashboard_config(
         "{% if lo %} · **Low:** {{ lo.label if lo is mapping else lo }}{% if lo is mapping and lo.kwh is defined %} ({{ lo.kwh | round(0) | int }} kWh){% endif %}{% endif %}\n"
         "{% else -%}\n"
         "_Waiting for long-term statistics from Home Assistant recorder..._\n"
-        "{% endif -%}\n"
-        "{% if st is not none -%}\n"
-        "{% if st.attributes.get('audit_running') -%}\n"
-        "\n_⏳ Running AI energy audit..._\n"
-        "{% else -%}\n"
-        "{% set ai_rep = st.attributes.get('audit_ai_report') -%}\n"
-        "{% set findings = st.attributes.get('audit_top_findings') or [] -%}\n"
-        "{% set sym = st.attributes.get('audit_currency_symbol') or '$' -%}\n"
-        "{% set aud_upd = st.attributes.get('audit_updated_at') -%}\n"
-        "{% set aud_str = as_timestamp(aud_upd) | timestamp_custom('%b %-d, %-I:%M %p') if aud_upd else '' -%}\n"
-        "{% if ai_rep -%}\n"
-        "\n{{ ai_rep }}\n"
-        "{% if aud_str %}\n_AI Audit · {{ aud_str }}_{% endif %}\n"
-        "{% elif findings -%}\n"
-        "\n**Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
-        "{% for f in findings -%}\n"
-        "- {{ f.summary }}"
-        "{% if f.potential_savings_year %} (**~{{ sym }}{{ f.potential_savings_year | round(0) | int }}/yr**{% if f.potential_kwh_year %}, {{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr{% endif %}){% elif f.potential_kwh_year %} (~{{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr){% endif %}\n"
-        "{% endfor -%}\n"
-        "{% elif aud_upd -%}\n"
-        "\n**AI Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
-        "{% elif st.attributes.get('ai_task_available') -%}\n"
-        "\n_Press **Run AI Audit** above to analyze recent consumption for potential savings._\n"
-        "{% else -%}\n"
-        "\n_Configure an AI Task integration (e.g. Google AI or OpenAI) in Home Assistant to enable **Run AI Audit**._\n"
-        "{% endif -%}\n"
-        "{% endif -%}\n"
         "{% endif -%}"
     )
     sections.append({
@@ -453,22 +425,6 @@ def build_wattology_dashboard_config(
                 "type": "heading",
                 "heading": "Long-Term Analysis",
                 "heading_style": "title",
-                "badges": [
-                    {
-                        "type": "entity",
-                        "entity": audit_btn,
-                        "name": "Run AI Audit",
-                        "icon": "mdi:creation",
-                        "show_name": True,
-                        "show_state": False,
-                        "show_icon": True,
-                        "tap_action": {
-                            "action": "perform-action",
-                            "perform_action": "button.press",
-                            "target": {"entity_id": audit_btn},
-                        },
-                    },
-                ],
             },
             {
                 "type": "picture-entity",
@@ -481,6 +437,75 @@ def build_wattology_dashboard_config(
             {
                 "type": "markdown",
                 "content": lt_summary_md,
+                "grid_options": {"columns": "full"},
+            },
+        ],
+    })
+
+    # ------------------------------------------------------------------
+    # 6. AI Energy Audit (sibling section so recommendations sit beside chart)
+    # ------------------------------------------------------------------
+    audit_md = (
+        f"{{% set st = states['{status_id}'] -%}}\n"
+        "{% if st is not none -%}\n"
+        "{% if st.attributes.get('audit_running') -%}\n"
+        "_⏳ Running AI energy audit..._\n"
+        "{% else -%}\n"
+        "{% set ai_rep = st.attributes.get('audit_ai_report') -%}\n"
+        "{% set findings = st.attributes.get('audit_top_findings') or [] -%}\n"
+        "{% set sym = st.attributes.get('audit_currency_symbol') or '$' -%}\n"
+        "{% set aud_upd = st.attributes.get('audit_updated_at') -%}\n"
+        "{% set aud_str = as_timestamp(aud_upd) | timestamp_custom('%b %-d, %-I:%M %p') if aud_upd else '' -%}\n"
+        "{% if ai_rep -%}\n"
+        "{{ ai_rep }}\n"
+        "{% if aud_str %}\n_AI Audit · {{ aud_str }}_{% endif %}\n"
+        "{% elif findings -%}\n"
+        "**Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
+        "{% for f in findings -%}\n"
+        "- {{ f.summary }}"
+        "{% if f.potential_savings_year %} (**~{{ sym }}{{ f.potential_savings_year | round(0) | int }}/yr**{% if f.potential_kwh_year %}, {{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr{% endif %}){% elif f.potential_kwh_year %} (~{{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr){% endif %}\n"
+        "{% endfor -%}\n"
+        "{% elif aud_upd -%}\n"
+        "**AI Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
+        "{% elif st.attributes.get('ai_task_available') -%}\n"
+        "_Press **Run AI Audit** above to analyze recent consumption for potential savings._\n"
+        "{% else -%}\n"
+        "_Configure an AI Task integration (e.g. Google AI or OpenAI) in Home Assistant to enable **Run AI Audit**._\n"
+        "{% endif -%}\n"
+        "{% endif -%}\n"
+        "{% endif -%}"
+    )
+    sections.append({
+        "type": "grid",
+        "column_span": 2,
+        "cards": [
+            {
+                "type": "heading",
+                "heading": "AI Energy Audit",
+                "heading_style": "title",
+                "badges": [
+                    {
+                        "type": "button",
+                        "text": "Run AI Audit",
+                        "icon": "mdi:creation",
+                        "visibility": [
+                            {
+                                "condition": "state",
+                                "entity": audit_btn,
+                                "state_not": "unavailable",
+                            }
+                        ],
+                        "tap_action": {
+                            "action": "perform-action",
+                            "perform_action": "button.press",
+                            "target": {"entity_id": audit_btn},
+                        },
+                    },
+                ],
+            },
+            {
+                "type": "markdown",
+                "content": audit_md,
                 "grid_options": {"columns": "full"},
             },
         ],
