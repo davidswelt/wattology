@@ -5,7 +5,7 @@ from __future__ import annotations
 DOMAIN = "wattology"
 PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
 
-DASHBOARD_URL_PATH = "wattology"
+DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
 DASHBOARD_ICON = "mdi:flash"
 

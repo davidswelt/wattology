@@ -244,6 +244,7 @@ class TestHAComponent(unittest.TestCase):
     def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
         _install_ha_stubs()
         from custom_components.wattology.config_flow import WattologyConfigFlow
+        from custom_components.wattology.const import DASHBOARD_URL_PATH
         from custom_components.wattology.coordinator import WattologyCoordinator
         from custom_components.wattology.dashboard import build_wattology_dashboard_config
         from custom_components.wattology.diagnostics import build_anonymized_diagnostics
@@ -384,6 +385,7 @@ class TestHAComponent(unittest.TestCase):
             self.assertFalse(sw.is_on)
 
             # 8. Auto-generated Wattology dashboard includes all 5 sections + Long-Term SVG
+            self.assertIn("-", DASHBOARD_URL_PATH)
             dash = build_wattology_dashboard_config(
                 entities={
                     "estimated_total": "sensor.wattology_estimated_total_power",
