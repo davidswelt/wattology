@@ -1,0 +1,910 @@
+#!/usr/bin/env python3
+"""Unit tests for power_estimator.model."""
+
+from __future__ import annotations
+
+import datetime as dt
+import unittest
+import numpy as np
+
+import power_estimator as pnf
+
+
+class TestPowerModel(unittest.TestCase):
+    def test_event_dataset_excludes_transients_and_scales_brightness(self) -> None:
+        hist = {
+            "sensor.tot": [
+                {"state": "100", "last_updated": "2026-12-18T12:00:00+00:00"},
+                {"state": "120", "last_updated": "2026-12-18T12:00:15+00:00"},  # +5s after toggle -> dropped
+                {"state": "150", "last_updated": "2026-12-18T12:00:25+00:00"},  # +15s after toggle -> kept
+            ],
+            "sensor.a": [
+                {"state": "40", "last_updated": "2026-12-18T12:00:00+00:00"},
+                {"state": "60", "last_updated": "2026-12-18T12:00:15+00:00"},
+                {"state": "90", "last_updated": "2026-12-18T12:00:25+00:00"},
+            ],
+            "sensor.b": [
+                {"state": "60", "last_updated": "2026-12-18T12:00:00+00:00"},
+            ],
+            "light.dim": [
+                {"state": "off", "last_updated": "2026-12-18T11:59:00+00:00"},
+                {"state": "on", "attributes": {"brightness": 127.5}, "last_updated": "2026-12-18T12:00:10+00:00"},
+            ],
+        }
+        t, X, y_ph, y_tot, stats, m_pow = pnf.build_event_dataset(
+            hist, ["light.dim"], "sensor.tot", ["sensor.a", "sensor.b"], guard_seconds=10.0
+        )
+        self.assertEqual(m_pow, {})
+        self.assertEqual(stats["raw_meter_events"], 3)
+        self.assertEqual(stats["dropped_transient"], 1)
+        self.assertEqual(stats["kept_rows"], 2)
+        self.assertAlmostEqual(X[0, 0], 0.0)
+        self.assertAlmostEqual(X[1, 0], 0.5, places=3)
+        self.assertEqual(list(y_tot), [100.0, 150.0])
+        self.assertEqual(list(y_ph["sensor.a"]), [40.0, 90.0])
+
+    def test_build_features_clusters_colinear_and_drops_constant(self) -> None:
+        rng = np.random.default_rng(0)
+        a = rng.integers(0, 2, size=100).astype(float)
+        b = a.copy()  # perfectly colinear with a
+        c = rng.integers(0, 2, size=100).astype(float)
+        d = np.zeros(100)  # constant -> unobserved
+        X = np.column_stack([a, b, c, d])
+        area_map = {"light.a": "Gym", "light.b": "Gym", "light.c": "Kitchen", "light.d": "Bedroom"}
+        Xf, groups, unobserved = pnf.build_features(
+            X, ["light.a", "light.b", "light.c", "light.d"], area_map, mode="group", colinearity_threshold=0.95
+        )
+        self.assertEqual(unobserved, ["light.d"])
+        self.assertEqual(Xf.shape[1], 2)
+        grp_sizes = sorted(len(g.members) for g in groups)
+        self.assertEqual(grp_sizes, [1, 2])
+        colin = [g for g in groups if g.is_colinear_group][0]
+        self.assertEqual(colin.members, ["light.a", "light.b"])
+        self.assertEqual(colin.area, "Gym")
+
+    def test_fit_nnls_recovers_3phase_weights(self) -> None:
+        rng = np.random.default_rng(7)
+        n = 500
+        X = np.column_stack([
+            rng.integers(0, 2, size=n),  # dev0: 45W on B
+            rng.uniform(0, 1, size=n),   # dev1: 60W on A
+            rng.integers(0, 2, size=n),  # dev2: 30W on B, 30W on C
+        ])
+        y_a = 100.0 + 60.0 * X[:, 1] + rng.normal(0, 0.5, n)
+        y_b = 200.0 + 45.0 * X[:, 0] + 300.0 * X[:, 2] + rng.normal(0, 0.5, n)
+        y_c = 150.0 + 300.0 * X[:, 2] + rng.normal(0, 0.5, n)
+        y_tot = y_a + y_b + y_c
+
+        groups = [
+            pnf.FeatureGroup("light.dev0", ["light.dev0"], "Gym"),
+            pnf.FeatureGroup("light.dev1", ["light.dev1"], "Kitchen"),
+            pnf.FeatureGroup("switch.dev2", ["switch.dev2"], "Bedroom"),
+        ]
+        fit = pnf.fit_nnls_model(
+            X, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"], ridge=0.01
+        )
+        self.assertAlmostEqual(groups[0].watts_total, 45.0, delta=1.5)
+        self.assertEqual(groups[0].dominant_phases, ["B"])
+        self.assertAlmostEqual(groups[1].watts_total, 60.0, delta=1.5)
+        self.assertEqual(groups[1].dominant_phases, ["A"])
+        self.assertAlmostEqual(groups[2].watts_total, 600.0, delta=2.0)
+        self.assertEqual(groups[2].dominant_phases, ["B", "C"])
+        self.assertGreater(fit["total_metrics_sum_of_phases"]["test"]["r2"], 0.99)
+
+    def test_fit_nnls_separates_two_phase_metered_oven(self) -> None:
+        rng = np.random.default_rng(11)
+        n = 400
+        # 1 binary light (40W on B) + 1 metered 2-phase oven (0..2000W split 50/50 on B & C)
+        X = rng.integers(0, 2, size=(n, 1)).astype(float)
+        oven = rng.choice([0.0, 800.0, 1600.0, 2000.0], size=n)
+        y_a = 100.0 + rng.normal(0, 0.5, n)
+        y_b = 150.0 + 40.0 * X[:, 0] + 0.5 * oven + rng.normal(0, 0.5, n)
+        y_c = 120.0 + 0.5 * oven + rng.normal(0, 0.5, n)
+        y_tot = y_a + y_b + y_c
+
+        groups = [pnf.FeatureGroup("light.kitchen", ["light.kitchen"], "Kitchen")]
+        fit = pnf.fit_nnls_model(
+            X, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, metered_power={"sensor.oven": oven},
+        )
+        self.assertAlmostEqual(groups[0].watts_total, 40.0, delta=1.5)
+        self.assertEqual(groups[0].dominant_phases, ["B"])
+        splits = fit["metered_phase_splits"]["sensor.oven"]
+        self.assertAlmostEqual(splits["a"], 0.0, delta=0.02)
+        self.assertAlmostEqual(splits["b"], 0.5, delta=0.02)
+        self.assertAlmostEqual(splits["c"], 0.5, delta=0.02)
+        self.assertGreater(fit["total_metrics_sum_of_phases"]["test"]["r2"], 0.999)
+
+    def test_delta_nnls_ignores_baseline_drift_and_clamps_metered(self) -> None:
+        # Simulate a daytime timer light (30W on B only) with a slow +200W background wave
+        # on BOTH Phase A and Phase B that correlates with daytime!
+        n = 600
+        t = np.arange(n, dtype=float) * 10.0  # every 10s
+        grow = np.zeros(n)
+        # Toggle grow_light cleanly several times
+        for start, end in [(40, 120), (200, 300), (380, 480)]:
+            grow[start:end] = 1.0
+        bg_wave_a = 100.0 + 150.0 * np.sin(np.pi * t / (n * 10.0))
+        bg_wave_b = 120.0 + 100.0 * np.sin(np.pi * t / (n * 10.0))
+        y_a = bg_wave_a
+        y_b = bg_wave_b + 30.0 * grow
+        y_c = np.full(n, 150.0)
+        y_tot = y_a + y_b + y_c
+
+        # Include a flat standby plug (std ~ 0.3W) -> must be skipped
+        standby_plug = 3.3 + 0.3 * np.sin(t / 50.0)
+
+        groups = [pnf.FeatureGroup("switch.grow_light", ["switch.grow_light"], "Living Room")]
+        fit = pnf.fit_nnls_model(
+            grow.reshape(-1, 1), groups,
+            {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, test_fraction=0.1,
+            metered_power={"sensor.standby": standby_plug},
+            min_metered_std=5.0,
+            regression="delta",
+            timestamps=t,
+        )
+        self.assertEqual(fit["regression"], "delta")
+        self.assertIn("sensor.standby", fit["skipped_low_var_metered"])
+        self.assertAlmostEqual(groups[0].watts_by_phase["a"], 0.0, delta=2.0)
+        self.assertAlmostEqual(groups[0].watts_by_phase["b"], 30.0, delta=2.0)
+        self.assertEqual(groups[0].dominant_phases, ["B"])
+
+    def test_suggest_active_learning_toggles_prioritizes_cross_area(self) -> None:
+        model = {
+            "member_areas": {
+                "light.cleaning_supply_cabinet": "Hallway",
+                "light.kitchen_counter_1": "Kitchen",
+                "light.shop_lights_1_cold": "Kitchen",
+                "light.gym_a": "Gym",
+                "light.gym_b": "Gym",
+            },
+            "features": [
+                {
+                    "name": "group:cleaning+kitchen",
+                    "members": [
+                        "light.cleaning_supply_cabinet",
+                        "light.kitchen_counter_1",
+                        "light.shop_lights_1_cold",
+                    ],
+                    "watts_total": 405.2,
+                    "mean_activation": 0.038,
+                },
+                {
+                    "name": "group:gym",
+                    "members": ["light.gym_a", "light.gym_b"],
+                    "watts_total": 160.0,
+                    "mean_activation": 0.40,
+                },
+            ],
+        }
+        sug = pnf.suggest_active_learning_toggles(model)
+        # First suggestion MUST be the minority-area member from the cross-area group!
+        self.assertEqual(sug[0]["entity_id"], "light.cleaning_supply_cabinet")
+        self.assertEqual(sug[0]["priority"], 1)
+        self.assertEqual(sug[0]["area"], "Hallway")
+        # Low-activation group also gets flagged as P2
+        p2 = [s for s in sug if s["priority"] == 2]
+        self.assertEqual(len(p2), 1)
+        # Same-area gym group appears as P3
+        p3 = [s for s in sug if s["priority"] == 3 and s["area"] == "Gym"]
+        self.assertEqual(len(p3), 1)
+
+    def test_build_features_delta_splits_after_single_independent_toggle(self) -> None:
+        # Two lights are ON together for 500 level rows (level |r| > 0.99),
+        # with just ONE independent toggle of light.cleaning at the end.
+        n = 600
+        t = np.arange(n, dtype=float) * 10.0
+        kitchen = np.zeros(n)
+        kitchen[100:500] = 1.0
+        cleaning = kitchen.copy()
+        cleaning[560:565] = 1.0  # single short active-learning toggle
+        X = np.column_stack([kitchen, cleaning])
+        area_map = {"light.kitchen": "Kitchen", "light.cleaning": "Hallway"}
+
+        # On raw level rows they stay merged (correlation > 0.95)
+        _, groups_lvl, _ = pnf.build_features(
+            X, ["light.kitchen", "light.cleaning"], area_map,
+            mode="group", colinearity_threshold=0.95, cluster_on="level",
+        )
+        self.assertEqual(len(groups_lvl), 1)
+
+        # On transition matrix dX, the single independent toggle splits them!
+        _, groups_dx, _ = pnf.build_features(
+            X, ["light.kitchen", "light.cleaning"], area_map,
+            mode="group", colinearity_threshold=0.95,
+            timestamps=t, cluster_on="delta",
+        )
+        self.assertEqual(len(groups_dx), 2)
+
+    def test_robust_huber_nnls_resists_outlier_spikes(self) -> None:
+        rng = np.random.default_rng(3)
+        n = 20
+        dX = np.ones((n, 1))
+        y = 40.0 + rng.normal(0, 1.0, size=n)
+        # Two huge confounded appliance spikes during toggles
+        y[0] += 500.0
+        y[1] += 450.0
+        w_l2 = pnf.solve_nnls(dX, y, ridge=0.0, has_intercept=False, robust=False)
+        w_huber = pnf.solve_nnls(dX, y, ridge=0.0, has_intercept=False, robust=True)
+        self.assertGreater(w_l2[0], 80.0)
+        self.assertAlmostEqual(w_huber[0], 40.0, delta=6.0)
+
+    def test_mixed_binary_dimmer_group_uses_max_not_mean(self) -> None:
+        sw = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
+        dim = sw * 0.20  # same fixture permanently fixed at 20% (never varies)
+        X = np.column_stack([sw, dim])
+        Xf, groups, _ = pnf.build_features(
+            X, ["light.pendants", "light.pendants_dim"], {"light.pendants": "Kitchen", "light.pendants_dim": "Kitchen"},
+            mode="group", colinearity_threshold=0.95,
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].brightness_members, [])
+        np.testing.assert_allclose(Xf[:, 0], sw)
+
+    def test_mixed_binary_and_varying_dimmer_group_preserves_brightness_and_yaml(self) -> None:
+        # Companion binary switch (0/1) paired with two varying dimmers (dimmed to 0.2, 0.6, 1.0)
+        sw = np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0])
+        dim1 = np.array([0.0, 0.0, 0.2, 0.6, 1.0, 0.4, 0.0, 0.0])  # last row: switch-only fallback
+        dim2 = np.array([0.0, 0.0, 0.2, 0.8, 1.0, 0.4, 0.0, 0.0])
+        X = np.column_stack([sw, dim1, dim2])
+        eids = ["switch.living_relay", "light.dining_pendant", "light.chandelier"]
+        areas = {e: "Living Room" for e in eids}
+        Xf, groups, _ = pnf.build_features(
+            X, eids, areas, mode="group", linked_groups=[eids],
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].brightness_members, ["light.chandelier", "light.dining_pendant"])
+        # Brightness preserved on rows 2..5 (mean of dim1 & dim2), fallback to switch (1.0) on row 7
+        np.testing.assert_allclose(Xf[:, 0], [0.0, 0.0, 0.2, 0.7, 1.0, 0.4, 0.0, 1.0])
+
+        # Generated YAML preserves dimmer average and binary fallback (not max-clamping to 1.0)
+        model = {
+            "total_sensor": "sensor.tot",
+            "baseline_total": 100.0,
+            "baseline_by_phase": {"a": 100.0},
+            "features": [{
+                "name": groups[0].name,
+                "members": groups[0].members,
+                "brightness_members": groups[0].brightness_members,
+                "area": "Living Room",
+                "watts_total": 250.0,
+            }],
+        }
+        yml = pnf.generate_room_yaml(model)
+        self.assertIn("{% set g0 =", yml)
+        self.assertIn("light.chandelier", yml)
+        self.assertIn("light.dining_pendant", yml)
+        self.assertIn("g0 if g0 > 0 else ([", yml)
+        self.assertIn("switch.living_relay", yml)
+
+    def test_detect_momentary_power_triggers_and_blackout(self) -> None:
+        base_ts = 1766000000.0
+        import datetime as dt
+        def iso(offset_s: float) -> str:
+            return dt.datetime.fromtimestamp(base_ts + offset_s, tz=dt.timezone.utc).isoformat()
+
+        # Quiet 400W house, then +1100W coffee heater after coffee trigger pulse at t=60s
+        meter_rows = []
+        for s in range(0, 240, 10):
+            p = 1500.0 if 70 <= s <= 180 else 400.0
+            meter_rows.append({"state": str(p), "last_updated": iso(s)})
+
+        hist = {
+            "sensor.tot": meter_rows,
+            # Real momentary high-power trigger (2s pulse, +1100W jump)
+            "light.coffee_trigger": [
+                {"state": "off", "last_updated": iso(0)},
+                {"state": "on", "last_updated": iso(60)},
+                {"state": "off", "last_updated": iso(62)},
+            ],
+            # Harmless pulse (2s pulse, no power jump)
+            "light.harmless_pulse": [
+                {"state": "off", "last_updated": iso(0)},
+                {"state": "on", "last_updated": iso(20)},
+                {"state": "off", "last_updated": iso(22)},
+            ],
+            # Normal long-running light (not momentary)
+            "light.normal_light": [
+                {"state": "off", "last_updated": iso(0)},
+                {"state": "on", "last_updated": iso(50)},
+                {"state": "off", "last_updated": iso(200)},
+            ],
+        }
+        detected, windows = pnf.detect_momentary_power_triggers(
+            hist,
+            ["light.coffee_trigger", "light.harmless_pulse", "light.normal_light"],
+            "sensor.tot",
+            blackout_seconds=120.0,
+        )
+        self.assertEqual([d["entity_id"] for d in detected], ["light.coffee_trigger"])
+        self.assertGreaterEqual(detected[0]["median_power_jump_w"], 1000.0)
+        self.assertEqual(len(windows), 1)
+
+        _, _, _, _, stats, _ = pnf.build_event_dataset(
+            hist, ["light.normal_light"], "sensor.tot", [],
+            guard_seconds=0.0, blackout_windows=windows,
+        )
+        self.assertGreater(stats["dropped_blackout"], 0)
+
+    def test_single_phase_sparsity_prunes_spillover_but_keeps_2phase(self) -> None:
+        rng = np.random.default_rng(19)
+        n = 300
+        # dev0: single-phase light on A (30W) with deliberate spillover on B (8W) & C (7W)
+        # dev1: balanced 240V 2-phase AC (400W on B, 380W on C -> 780W >= 500W)
+        # dev2: small device (<500W) with balanced noise (20W on B, 17W on C) -> forced single-phase!
+        X = np.column_stack([
+            rng.integers(0, 2, size=n),
+            rng.integers(0, 2, size=n),
+            rng.integers(0, 2, size=n),
+        ]).astype(float)
+        y_a = 100.0 + 30.0 * X[:, 0]
+        y_b = 100.0 + 8.0 * X[:, 0] + 400.0 * X[:, 1] + 20.0 * X[:, 2]
+        y_c = 100.0 + 7.0 * X[:, 0] + 380.0 * X[:, 1] + 17.0 * X[:, 2]
+        y_tot = y_a + y_b + y_c
+        groups = [
+            pnf.FeatureGroup("light.cleaning", ["light.cleaning"], "Hallway"),
+            pnf.FeatureGroup("switch.ac_big", ["switch.ac_big"], "Living Room"),
+            pnf.FeatureGroup("switch.small_load", ["switch.small_load"], "Gym"),
+        ]
+        pnf.fit_nnls_model(X, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"], ridge=0.0)
+        # Single-phase light pruned to A only (~30W)
+        self.assertEqual(groups[0].dominant_phases, ["A"])
+        self.assertAlmostEqual(groups[0].watts_total, 30.0, delta=0.5)
+        self.assertEqual(groups[0].watts_by_phase["b"], 0.0)
+        self.assertEqual(groups[0].watts_by_phase["c"], 0.0)
+        # Large (>=500W) balanced 2-phase AC kept on both B and C
+        self.assertEqual(groups[1].dominant_phases, ["B", "C"])
+        self.assertAlmostEqual(groups[1].watts_total, 780.0, delta=2.0)
+        # Small (<500W) single device snapped to its strongest phase B
+        self.assertEqual(groups[2].dominant_phases, ["B"])
+        self.assertAlmostEqual(groups[2].watts_total, 20.0, delta=0.5)
+        self.assertEqual(groups[2].watts_by_phase["c"], 0.0)
+
+    def test_local_priors_and_plausibility_flag(self) -> None:
+        self.assertEqual(pnf.estimate_local_prior("light.hall_bulb")["prior_w"], 9.0)
+        self.assertEqual(pnf.estimate_local_prior("light.gym_ikea_light")["prior_w"], 20.0)
+        self.assertEqual(pnf.estimate_local_prior("switch.grow_light")["prior_w"], 45.0)
+        self.assertEqual(pnf.estimate_local_prior("switch.guest_room_air_conditioner")["prior_w"], 900.0)
+        self.assertEqual(pnf.estimate_local_prior("light.unknown_lamp")["prior_w"], 20.0)
+        self.assertEqual(pnf.estimate_local_prior("light.hall_bulb")["source"], "local_heuristic")
+
+        # Plausibility check flags a bulb estimated far above its prior upper bound
+        model = {
+            "member_areas": {"light.gym_ikea_light": "Gym"},
+            "features": [{
+                "name": "light.gym_ikea_light",
+                "members": ["light.gym_ikea_light"],
+                "watts_total": 106.0,
+                "mean_activation": 0.25,
+                "prior_w": 9.0,
+                "prior_low_w": 4.0,
+                "prior_high_w": 18.0,
+            }],
+        }
+        sug = pnf.suggest_active_learning_toggles(model)
+        self.assertEqual(len(sug), 1)
+        self.assertEqual(sug[0]["entity_id"], "light.gym_ikea_light")
+        self.assertIn("exceeds prior upper bound", sug[0]["reason"])
+
+    def test_exponential_recency_weighting_favors_recent_data(self) -> None:
+        # 14 days ago -> weight 0.25 with half_life=168h (7 days)
+        ts = np.array([0.0, 168.0 * 3600.0, 336.0 * 3600.0])
+        w = pnf.compute_recency_weights(ts, half_life_hours=168.0)
+        assert w is not None
+        np.testing.assert_allclose(w, [0.25, 0.5, 1.0])
+        self.assertIsNone(pnf.compute_recency_weights(ts, half_life_hours=0.0))
+
+        # Bulb swapped from 60W (old, 7 days ago) to 10W (recent, today)
+        dX = np.ones((20, 1))
+        y = np.concatenate([np.full(10, 60.0), np.full(10, 10.0)])
+        old_t = np.linspace(0.0, 3600.0, 10)
+        new_t = np.linspace(7 * 24 * 3600.0, 7 * 24 * 3600.0 + 3600.0, 10)
+        sw = pnf.compute_recency_weights(np.concatenate([old_t, new_t]), half_life_hours=24.0)
+        w_uniform = pnf.solve_nnls(dX, y, ridge=0.0, has_intercept=False)
+        w_recent = pnf.solve_nnls(dX, y, ridge=0.0, has_intercept=False, sample_weights=sw)
+        self.assertAlmostEqual(w_uniform[0], 35.0, delta=0.5)
+        self.assertAlmostEqual(w_recent[0], 10.0, delta=1.0)
+
+    def test_short_15s_toggles_do_not_bleed_across_transitions(self) -> None:
+        # Simulate an 8s meter with 3 short 16s ON/OFF toggles of a 145W light on Phase C
+        t = np.arange(0, 240, 8, dtype=float)
+        x = np.zeros_like(t)
+        for s_on, s_off in [(40, 56), (104, 120), (168, 184)]:
+            x[(t >= s_on) & (t < s_off)] = 1.0
+        y_a = np.full_like(t, 100.0)
+        y_b = np.full_like(t, 120.0)
+        y_c = 500.0 + 145.0 * x
+        y_tot = y_a + y_b + y_c
+
+        dX, dph, dtot, _ = pnf.build_transition_dataset(
+            t, x.reshape(-1, 1), {"a": y_a, "b": y_b, "c": y_c}, y_tot, {}, ["a", "b", "c"],
+            look_window_s=45.0,
+        )
+        # Every single ON (+1) and OFF (-1) transition must recover the full ±145W step!
+        self.assertEqual(len(dtot), 6)
+        for i in range(len(dtot)):
+            expected = 145.0 * dX[i, 0]
+            self.assertAlmostEqual(dph["c"][i], expected, delta=0.1)
+            self.assertAlmostEqual(dph["a"][i], 0.0, delta=0.1)
+
+    def test_final_refit_uses_solo_transition_in_validation_fold(self) -> None:
+        # 100 samples (8s each); test_fraction=0.2 holds out block 3 (indices 60..79).
+        # Dev0 (145W on C) and Dev1 (0W) toggle together in train, while the ONLY solo
+        # toggle of Dev1 sits at index 65..70 (inside the held-out block)!
+        n = 100
+        t = np.arange(n, dtype=float) * 8.0
+        dev0 = np.zeros(n)
+        dev1 = np.zeros(n)
+        for s_on, s_off in [(10, 20), (30, 40), (85, 92)]:
+            dev0[s_on:s_off] = 1.0
+            dev1[s_on:s_off] = 1.0
+        dev1[65:70] = 1.0  # solo toggle inside test_mask!
+        X = np.column_stack([dev0, dev1])
+        y_c = 500.0 + 145.0 * dev0
+        y_a = np.full(n, 100.0)
+        y_b = np.full(n, 100.0)
+        y_tot = y_a + y_b + y_c
+
+        groups = [
+            pnf.FeatureGroup("light.shop", ["light.shop"], "Kitchen"),
+            pnf.FeatureGroup("light.counter", ["light.counter"], "Kitchen"),
+        ]
+        pnf.fit_nnls_model(
+            X, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, test_fraction=0.2, regression="delta", timestamps=t,
+        )
+        # Final 100% refit must assign ~145W to light.shop and ~0W to light.counter
+        self.assertAlmostEqual(groups[0].watts_total, 145.0, delta=2.0)
+        self.assertAlmostEqual(groups[1].watts_total, 0.0, delta=2.0)
+
+    def test_make_block_split_and_transition_dataset_endpoints_and_empty_returns(self) -> None:
+        # Block split preserves exact 60..79 for n=100, tf=0.2 and honors tf=0.5, embargo, and bounds
+        tr20, te20 = pnf.make_block_split(100, test_fraction=0.2)
+        self.assertEqual(list(np.where(te20)[0]), list(range(60, 80)))
+        tr50, te50 = pnf.make_block_split(100, test_fraction=0.5)
+        self.assertEqual(int(np.sum(te50)), 50)
+        self.assertEqual(int(np.sum(tr50)), 50)
+        t = np.arange(100, dtype=float) * 10.0
+        tr_emb, te_emb = pnf.make_block_split(100, test_fraction=0.2, timestamps=t, embargo_seconds=30.0)
+        self.assertEqual(int(np.sum(te_emb)), 20)
+        self.assertEqual(int(np.sum(tr_emb)), 74)  # 3 rows dropped on each side
+        # Seeded splits are reproducible per seed and move the contiguous block across seeds
+        tr_s1, te_s1 = pnf.make_block_split(100, test_fraction=0.2, seed=7)
+        tr_s1b, te_s1b = pnf.make_block_split(100, test_fraction=0.2, seed=7)
+        np.testing.assert_array_equal(te_s1, te_s1b)
+        np.testing.assert_array_equal(tr_s1, tr_s1b)
+        self.assertEqual(int(np.sum(te_s1)), 20)
+        blocks = {tuple(np.where(pnf.make_block_split(100, test_fraction=0.2, seed=s)[1])[0]) for s in range(10)}
+        self.assertGreater(len(blocks), 3)
+        with self.assertRaises(ValueError):
+            pnf.make_block_split(100, test_fraction=1.0)
+
+        # K-fold blocked splits partition 0..n-1 exactly once with embargo enforcement
+        folds = pnf.make_kfold_block_splits(100, n_folds=5, timestamps=t, embargo_seconds=20.0)
+        self.assertEqual(len(folds), 5)
+        covered = np.zeros(100, dtype=int)
+        for f_idx, (tr_f, te_f) in enumerate(folds):
+            self.assertEqual(int(np.sum(te_f)), 20)
+            self.assertFalse(np.any(tr_f & te_f))
+            covered += te_f.astype(int)
+            # Interior folds drop 2 rows on each side (76 train), edge folds drop 2 rows on one side (78 train)
+            expected_tr = 78 if f_idx in (0, 4) else 76
+            self.assertEqual(int(np.sum(tr_f)), expected_tr)
+        np.testing.assert_array_equal(covered, np.ones(100, dtype=int))
+        with self.assertRaises(ValueError):
+            pnf.make_kfold_block_splits(100, n_folds=1)
+        with self.assertRaises(ValueError):
+            pnf.make_kfold_block_splits(8, n_folds=5)
+
+        # build_transition_dataset early returns always respect return_timestamps & return_endpoints
+        res5 = pnf.build_transition_dataset(
+            np.arange(10, dtype=float), np.zeros((10, 0)), {"a": np.zeros(10)},
+            np.zeros(10), {}, ["a"], return_timestamps=True,
+        )
+        self.assertEqual(len(res5), 5)
+        res7 = pnf.build_transition_dataset(
+            np.arange(2, dtype=float), np.zeros((2, 2)), {"a": np.zeros(2)},
+            np.zeros(2), {}, ["a"], return_timestamps=True, return_endpoints=True,
+        )
+        self.assertEqual(len(res7), 7)
+        self.assertEqual(res7[5].shape, (0, 2))
+        self.assertEqual(res7[6].shape, (0, 2))
+
+        # Non-empty transition endpoints satisfy X_post - X_pre == dX
+        x = np.zeros((60, 2))
+        x[20:40, 0] = 1.0
+        x[30:50, 1] = 1.0
+        dX, _, _, _, dt_arr, X_pre, X_post = pnf.build_transition_dataset(
+            np.arange(60, dtype=float) * 10.0, x, {"a": np.zeros(60)},
+            np.zeros(60), {}, ["a"], return_timestamps=True, return_endpoints=True,
+        )
+        self.assertGreater(len(dt_arr), 0)
+        np.testing.assert_allclose(X_post - X_pre, dX)
+
+    def test_summarize_history_span_and_warning(self) -> None:
+        t0 = 1766000000.0
+        # Full 96h of 100h requested -> not truncated
+        ts_full = np.array([t0, t0 + 96.0 * 3600.0])
+        span_full = pnf.summarize_history_span(ts_full, requested_hours=100.0)
+        self.assertFalse(span_full["truncated"])
+        self.assertAlmostEqual(span_full["actual_hours"], 96.0, places=2)
+        self.assertIsNone(pnf.format_history_span_warning(span_full))
+
+        # Only 54h available when 400h requested -> truncated warning emitted
+        ts_short = np.array([t0, t0 + 54.0 * 3600.0])
+        span_short = pnf.summarize_history_span(ts_short, requested_hours=400.0)
+        self.assertTrue(span_short["truncated"])
+        self.assertAlmostEqual(span_short["actual_hours"], 54.0, places=2)
+        warn = pnf.format_history_span_warning(span_short)
+        assert warn is not None
+        self.assertIn("54.0h", warn)
+        self.assertIn("400.0h", warn)
+        self.assertIn("purge_keep_days", warn)
+
+        # Empty timestamps
+        span_empty = pnf.summarize_history_span(np.zeros(0), requested_hours=24.0)
+        self.assertTrue(span_empty["truncated"])
+        self.assertEqual(span_empty["actual_hours"], 0.0)
+        self.assertIsNone(span_empty["start_utc"])
+
+    def test_upper_tail_100w_recovers_full_brightness_and_rejects_spikes_and_noise(self) -> None:
+        # Direct unit check: rejects giant microwave spike while recovering 100% wattage
+        r_with_spike = np.array([60.0, 80.0, 120.0, 195.0, 200.0, 202.0, 198.0, 100.0, 150.0, 1400.0])
+        est_spike, info_spike = pnf.estimate_upper_tail_100w(r_with_spike, w_init=150.0, bg_noise_sigma=6.0)
+        self.assertAlmostEqual(est_spike, 200.0, delta=6.0)
+        self.assertEqual(info_spike["trimmed"], 1)
+
+        # Direct unit check: noise gate protects constant-brightness dimmable light on noisy phase
+        rng = np.random.default_rng(12)
+        r_const_noisy = 40.0 + rng.normal(0.0, 12.0, size=25)
+        est_const, info_const = pnf.estimate_upper_tail_100w(r_const_noisy, w_init=40.0, bg_noise_sigma=12.0)
+        self.assertEqual(est_const, 40.0)
+        self.assertEqual(info_const["reason"], "within_noise")
+
+        # End-to-end delta-mode fit:
+        # - light.chandelier (unrecorded dimmer, 400W at 100% on Phase C): toggles at varying
+        #   dim levels [30%, 40%, 60%, 100%, 100%, 50%, 100%, 35%], while history only has 0/1.
+        # - light.const_dim (unrecorded dimmer, always 40W on Phase B, never dimmed).
+        # - light.hall (binary onoff, 80W on Phase A).
+        n = 1200
+        t = np.arange(n, dtype=float) * 8.0
+        chan_bin = np.zeros(n)
+        chan_true_w = np.zeros(n)
+        dim_levels = [0.30, 0.40, 0.60, 1.0, 1.0, 0.50, 1.0, 0.35]
+        for idx, frac in enumerate(dim_levels):
+            s = 30 + idx * 140
+            chan_bin[s : s + 50] = 1.0
+            chan_true_w[s : s + 50] = 400.0 * frac
+
+        const_dim = np.zeros(n)
+        for s in range(95, 1120, 140):
+            const_dim[s : s + 30] = 1.0
+
+        hall = np.zeros(n)
+        for s in range(125, 1150, 140):
+            hall[s : s + 25] = 1.0
+
+        noise_a = rng.normal(0.0, 2.0, size=n)
+        noise_b = rng.normal(0.0, 2.0, size=n)
+        noise_c = rng.normal(0.0, 2.0, size=n)
+        y_a = 100.0 + 80.0 * hall + noise_a
+        y_b = 120.0 + 40.0 * const_dim + noise_b
+        y_c = 150.0 + chan_true_w + noise_c
+        y_tot = y_a + y_b + y_c
+
+        X_bin = np.column_stack([chan_bin, const_dim, hall])
+        eids = ["light.chandelier", "light.const_dim", "light.hall"]
+        areas = {"light.chandelier": "Living Room", "light.const_dim": "Gym", "light.hall": "Hallway"}
+        Xf, groups, _ = pnf.build_features(
+            X_bin, eids, areas, mode="group", timestamps=t, cluster_on="delta",
+            dimmable_ids={"light.chandelier", "light.const_dim"},
+        )
+        pnf.fit_nnls_model(
+            Xf, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, regression="delta", timestamps=t, dimmer_upper_sigma=1.0,
+        )
+        g_by_name = {g.name: g for g in groups}
+        # Chandelier recovers ~400W (100% brightness), with lower observed average recorded
+        self.assertAlmostEqual(g_by_name["light.chandelier"].watts_total, 400.0, delta=15.0)
+        self.assertEqual(g_by_name["light.chandelier"].dominant_phases, ["C"])
+        self.assertEqual(g_by_name["light.chandelier"].watts_by_phase["a"], 0.0)
+        self.assertEqual(g_by_name["light.chandelier"].watts_by_phase["b"], 0.0)
+        self.assertIsNotNone(g_by_name["light.chandelier"].watts_avg_observed)
+        assert g_by_name["light.chandelier"].watts_avg_observed is not None
+        self.assertLess(g_by_name["light.chandelier"].watts_avg_observed, 340.0)
+        # Constant-brightness dimmable light stays ~40W (not inflated)
+        self.assertAlmostEqual(g_by_name["light.const_dim"].watts_total, 40.0, delta=3.0)
+        self.assertIsNone(g_by_name["light.const_dim"].watts_avg_observed)
+        # Non-dimmable binary light stays ~80W
+        self.assertAlmostEqual(g_by_name["light.hall"].watts_total, 80.0, delta=3.0)
+
+        # Level mode also recovers ~400W for the dimmed chandelier
+        _, groups_lvl, _ = pnf.build_features(
+            X_bin, eids, areas, mode="group",
+            dimmable_ids={"light.chandelier", "light.const_dim"},
+        )
+        pnf.fit_nnls_model(
+            X_bin, groups_lvl, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, regression="level", timestamps=t, dimmer_upper_sigma=1.0,
+        )
+        gl_by_name = {g.name: g for g in groups_lvl}
+        self.assertAlmostEqual(gl_by_name["light.chandelier"].watts_total, 400.0, delta=15.0)
+        self.assertIsNotNone(gl_by_name["light.chandelier"].watts_avg_observed)
+
+        # Setting dimmer_upper_sigma=0 disables upper-tail scaling
+        _, groups_off, _ = pnf.build_features(
+            X_bin, eids, areas, mode="group", timestamps=t, cluster_on="delta",
+            dimmable_ids={"light.chandelier", "light.const_dim"},
+        )
+        pnf.fit_nnls_model(
+            Xf, groups_off, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, regression="delta", timestamps=t, dimmer_upper_sigma=0.0,
+        )
+        go_by_name = {g.name: g for g in groups_off}
+        self.assertIsNone(go_by_name["light.chandelier"].watts_avg_observed)
+        self.assertLess(go_by_name["light.chandelier"].watts_total, 340.0)
+
+    def test_estimate_current_room_power(self) -> None:
+        model = {
+            "total_sensor": "sensor.tot",
+            "baseline_total": 180.0,
+            "baseline_by_phase": {"a": 30.0, "b": 40.0, "c": 130.0},
+            "metered_consumers": [
+                {"entity_id": "sensor.fridge_watts", "area": "Kitchen"},
+                {"entity_id": "sensor.oven_kw", "area": "Kitchen"},
+            ],
+            "features": [
+                {
+                    "name": "light.pendant",
+                    "members": ["light.pendant"],
+                    "brightness_members": ["light.pendant"],
+                    "area": "Kitchen",
+                    "watts_total": 100.0,
+                },
+                {
+                    "name": "group:chandeliers",
+                    "members": ["light.ch1", "light.ch2", "switch.ch_relay"],
+                    "brightness_members": ["light.ch1", "light.ch2"],
+                    "area": "Living Room",
+                    "watts_total": 400.0,
+                },
+                {
+                    "name": "group:fallback",
+                    "members": ["light.fb_dim", "switch.fb_relay"],
+                    "brightness_members": ["light.fb_dim"],
+                    "area": "Gym",
+                    "watts_total": 80.0,
+                },
+                {
+                    "name": "light.hall",
+                    "members": ["light.hall"],
+                    "brightness_members": [],
+                    "area": "Hallway",
+                    "watts_total": 50.0,
+                },
+            ],
+        }
+        states = {
+            "sensor.tot": {"state": "650", "attributes": {"unit_of_measurement": "W"}},
+            "sensor.fridge_watts": {"state": "55.0", "attributes": {"unit_of_measurement": "W"}},
+            "sensor.oven_kw": {"state": "0.1", "attributes": {"unit_of_measurement": "kW"}},
+            "light.pendant": {"state": "on", "attributes": {"brightness": 127.5}},  # 50% -> 50W
+            "light.ch1": {"state": "on", "attributes": {"brightness": 255}},        # 100%
+            "light.ch2": {"state": "on", "attributes": {"brightness": 127.5}},      # 50% -> avg 75% -> 300W
+            "switch.ch_relay": {"state": "on"},
+            "light.fb_dim": {"state": "off"},
+            "switch.fb_relay": {"state": "on"},                                     # fallback -> 80W
+            "light.hall": {"state": "off"},                                         # 0W
+        }
+        res = pnf.estimate_current_room_power(model, states)
+        self.assertAlmostEqual(res["rooms"]["Kitchen"], 205.0, places=1)      # 55 + 100 + 50
+        self.assertAlmostEqual(res["rooms"]["Living Room"], 300.0, places=1)  # 400 * 0.75
+        self.assertAlmostEqual(res["rooms"]["Gym"], 80.0, places=1)           # binary fallback
+        self.assertAlmostEqual(res["rooms"]["Hallway"], 0.0, places=1)
+        self.assertAlmostEqual(res["baseline_w"], 200.0, places=1)            # 30 + 40 + 130
+        self.assertAlmostEqual(res["estimated_total_w"], 785.0, places=1)     # 200 + 205 + 300 + 80
+        self.assertAlmostEqual(res["actual_total_w"], 650.0, places=1)
+        self.assertAlmostEqual(res["unaccounted_w"], -135.0, places=1)
+
+        # Custom gamma=0.5 applies sqrt(0.5) to light.pendant (~70.7W)
+        res_g = pnf.estimate_current_room_power(model, states, dimmer_gamma=0.5)
+        self.assertAlmostEqual(res_g["rooms"]["Kitchen"], 225.7, delta=0.2)
+
+    def test_per_circuit_monitor_prunes_to_1_or_2_breakers_and_labels_cleanly(self) -> None:
+        self.assertEqual(pnf._channel_short_label("sensor.power_clamp_meter_power_a"), "A")
+        self.assertEqual(pnf._channel_short_label("a"), "A")
+        self.assertEqual(pnf._channel_short_label("sensor.panel_kitchen_lights_power"), "panel_kitchen_lights")
+        self.assertEqual(pnf._channel_short_label("sensor.panel_ac_leg1_watts"), "panel_ac_leg1")
+
+        # Simulate a 6-breaker panel with:
+        # - 120V light on circuit 2 (60W + spillover on other circuits)
+        # - 240V AC on circuits 4 & 5 (450W + 450W + spillover on circuits 0, 1, 2, 3)
+        rng = np.random.default_rng(31)
+        n = 300
+        circuits = [f"sensor.panel_c{i}_power" for i in range(6)]
+        X = rng.integers(0, 2, size=(n, 2)).astype(float)
+        y_ph = {}
+        for i, c in enumerate(circuits):
+            base = 50.0 + rng.normal(0, 0.5, n)
+            if i == 2:
+                base += 60.0 * X[:, 0] + 150.0 * X[:, 1]  # spillover from AC onto c2
+            elif i == 4:
+                base += 450.0 * X[:, 1] + 5.0 * X[:, 0]
+            elif i == 5:
+                base += 450.0 * X[:, 1]
+            elif i == 0:
+                base += 140.0 * X[:, 1]  # extra spillover onto c0
+            y_ph[c] = base
+        y_tot = sum(y_ph.values())
+        groups = [
+            pnf.FeatureGroup("light.kitchen", ["light.kitchen"], "Kitchen"),
+            pnf.FeatureGroup("switch.ac_240v", ["switch.ac_240v"], "Living Room"),
+        ]
+        pnf.fit_nnls_model(X, groups, y_ph, y_tot, circuits, ridge=0.0)
+        # 120V light snapped strictly to circuit 2 (post-pruning refit absorbs tiny sample
+        # correlation with the synthetic 150W AC spillover injected onto c2)
+        self.assertEqual(groups[0].dominant_phases, ["panel_c2"])
+        self.assertAlmostEqual(groups[0].watts_total, 60.0, delta=4.0)
+        # 240V AC capped to top 2 paired breakers (c4 and c5), zeroing spillover on c0 and c2
+        self.assertEqual(groups[1].dominant_phases, ["panel_c4", "panel_c5"])
+        self.assertAlmostEqual(groups[1].watts_total, 900.0, delta=3.0)
+        self.assertEqual(groups[1].watts_by_phase["sensor.panel_c0_power"], 0.0)
+        self.assertEqual(groups[1].watts_by_phase["sensor.panel_c2_power"], 0.0)
+
+    def test_plateau_noise_weighting_downweights_noisy_transitions(self) -> None:
+        rng = np.random.default_rng(99)
+        n = 600
+        t = np.arange(n, dtype=float) * 10.0
+        x = np.zeros((n, 1), dtype=float)
+        y_a = np.full(n, 100.0, dtype=float)
+        # 4 noisy transitions (biased +60W with heavy plateau jitter) and 4 clean quiet transitions (exact 80W)
+        for k in range(4):
+            s = 30 + k * 60
+            x[s : s + 30, 0] = 1.0
+            y_a[s - 20 : s + 40] += rng.normal(0.0, 50.0, 60)
+            y_a[s : s + 30] += 140.0  # confounded +60W bias during noisy plateau
+        for k in range(4):
+            s = 300 + k * 60
+            x[s : s + 30, 0] = 1.0
+            y_a[s : s + 30] += 80.0
+        _, _, _, _, nph, ntot = pnf.build_transition_dataset(
+            t, x, {"a": y_a}, y_a, {}, ["a"], return_noise=True
+        )
+        # Noisy half has dramatically larger plateau variance than clean half
+        self.assertGreater(float(np.median(nph["a"][:8])), 10.0 * max(1.0, float(np.median(nph["a"][8:]))))
+        groups = [pnf.FeatureGroup("light.lamp", ["light.lamp"], "Living Room")]
+        pnf.fit_nnls_model(x, groups, {"a": y_a}, y_a, ["a"], ridge=0.01, regression="delta", timestamps=t)
+        self.assertAlmostEqual(groups[0].watts_total, 80.0, delta=8.0)
+
+    def test_delta_metered_routing_resists_drift_and_snaps_single_phase(self) -> None:
+        rng = np.random.default_rng(7)
+        n = 500
+        t = np.arange(n, dtype=float) * 10.0
+        # 120V metered dishwasher cycling on phase B only, while phase A has correlated slow drift
+        m_dish = np.zeros(n, dtype=float)
+        for s in range(40, 440, 80):
+            m_dish[s : s + 30] = 900.0
+        drift_a = 200.0 + 150.0 * np.sin(np.linspace(0, 4 * np.pi, n)) + 0.15 * m_dish.mean()
+        y_a = drift_a + rng.normal(0.0, 2.0, n)
+        y_b = 50.0 + m_dish + rng.normal(0.0, 2.0, n)
+        y_c = 80.0 + rng.normal(0.0, 2.0, n)
+        y_tot = y_a + y_b + y_c
+        x = (rng.random((n, 1)) < 0.3).astype(float)
+        y_c = y_c + 60.0 * x[:, 0]
+        y_tot = y_a + y_b + y_c
+        groups = [pnf.FeatureGroup("light.hall", ["light.hall"], "Hallway")]
+        res = pnf.fit_nnls_model(
+            x, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, regression="delta", timestamps=t,
+            metered_power={"sensor.dishwasher_power": m_dish},
+        )
+        splits = res["metered_phase_splits"]["sensor.dishwasher_power"]
+        self.assertEqual(splits["a"], 0.0)
+        self.assertAlmostEqual(splits["b"], 1.0, delta=0.05)
+        self.assertEqual(splits["c"], 0.0)
+
+    def test_tukey_biweight_eliminates_coincident_unmonitored_appliance_pull(self) -> None:
+        # 20 transitions of a 60W kitchen light; 4 of them (20%) coincide with an
+        # unmonitored 1200W microwave turning on at the exact same moment.
+        dX = np.ones((20, 1), dtype=float)
+        dy = np.full(20, 60.0, dtype=float)
+        dy[:4] += 1200.0
+        w_huber_only = pnf.solve_nnls(
+            dX, dy, ridge=0.0, has_intercept=False, robust=True, tukey_c=0.0
+        )[0]
+        w_tukey = pnf.solve_nnls(
+            dX, dy, ridge=0.0, has_intercept=False, robust=True
+        )[0]
+        # Huber-only is still pulled up by the 1200W spikes; Tukey biweight rejects them completely
+        self.assertGreater(w_huber_only, 64.0)
+        self.assertAlmostEqual(w_tukey, 60.0, delta=0.5)
+
+    def test_virtual_unmonitored_channel_synthesized_and_fit_end_to_end(self) -> None:
+        self.assertEqual(pnf._channel_short_label(pnf.VIRTUAL_UNMONITORED_CHANNEL), "unmonitored")
+        rng = np.random.default_rng(55)
+        n = 240
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        ts_iso = [(t0 + dt.timedelta(seconds=20 * i)).isoformat() for i in range(n)]
+        # Device 0 (60W) is on clamped circuit c1; Device 1 (95W) is on an unclamped breaker!
+        x_clamped = np.zeros(n, dtype=float)
+        x_unclamped = np.zeros(n, dtype=float)
+        for s in range(20, n - 20, 40):
+            x_clamped[s : s + 18] = 1.0
+        for s in range(10, n - 20, 50):
+            x_unclamped[s : s + 22] = 1.0
+
+        c1 = 50.0 + 60.0 * x_clamped + rng.normal(0.0, 0.5, n)
+        c2 = 80.0 + rng.normal(0.0, 0.5, n)
+        unmon_true = 100.0 + 95.0 * x_unclamped + rng.normal(0.0, 0.5, n)
+        tot = c1 + c2 + unmon_true
+
+        def _rows(eid: str, vals, is_dev: bool = False):
+            out = []
+            for i, v in enumerate(vals):
+                st = ("on" if v > 0.5 else "off") if is_dev else f"{float(v):.2f}"
+                attrs = {} if is_dev else {"unit_of_measurement": "W"}
+                out.append({"entity_id": eid, "state": st, "last_changed": ts_iso[i], "attributes": attrs})
+            return out
+
+        hist = {
+            "sensor.mains": _rows("sensor.mains", tot),
+            "sensor.panel_c1_power": _rows("sensor.panel_c1_power", c1),
+            "sensor.panel_c2_power": _rows("sensor.panel_c2_power", c2),
+            "light.clamped_room": _rows("light.clamped_room", x_clamped, is_dev=True),
+            "light.unclamped_room": _rows("light.unclamped_room", x_unclamped, is_dev=True),
+        }
+        phases = ["sensor.panel_c1_power", "sensor.panel_c2_power", pnf.VIRTUAL_UNMONITORED_CHANNEL]
+        t, X, y_ph, y_tot, stats, _ = pnf.build_event_dataset(
+            hist, ["light.clamped_room", "light.unclamped_room"],
+            "sensor.mains", phases, guard_seconds=0.0,
+        )
+        self.assertEqual(stats["dropped_missing_phase"], 0)
+        self.assertIn(pnf.VIRTUAL_UNMONITORED_CHANNEL, y_ph)
+        groups = [
+            pnf.FeatureGroup("light.clamped_room", ["light.clamped_room"], "Kitchen"),
+            pnf.FeatureGroup("light.unclamped_room", ["light.unclamped_room"], "Bedroom"),
+        ]
+        pnf.fit_nnls_model(X, groups, y_ph, y_tot, phases, ridge=0.01, regression="delta", timestamps=t)
+        self.assertAlmostEqual(groups[0].watts_total, 60.0, delta=2.0)
+        self.assertEqual(groups[0].dominant_phases, ["panel_c1"])
+        self.assertAlmostEqual(groups[1].watts_total, 95.0, delta=2.0)
+        self.assertEqual(groups[1].dominant_phases, ["unmonitored"])
+
+    def test_async_lagging_smart_plug_routed_accurately_in_delta_mode(self) -> None:
+        # Simulate a 5s clamp meter where `sensor.fridge_watts` updates 15s (3 rows)
+        # AFTER the clamp meter sees the compressor kick on/off (single-step np.diff
+        # would get ~0.0 because the two jumps never land on the same 5s row).
+        rng = np.random.default_rng(101)
+        n = 600
+        t = np.arange(n, dtype=float) * 5.0  # 5s clamp meter over 50 min
+        fridge_true = np.full(n, 5.0, dtype=float)
+        for s in range(60, 520, 120):
+            fridge_true[s : s + 60] = 115.0  # 5-min compressor ON cycles
+        # Smart plug lags the clamp meter by 15 seconds (3 rows)
+        fridge_plug = np.roll(fridge_true, 3)
+        fridge_plug[:3] = 5.0
+
+        y_a = 30.0 + fridge_true + rng.normal(0.0, 1.5, n)
+        y_b = 40.0 + rng.normal(0.0, 1.5, n)
+        y_c = 150.0 + rng.normal(0.0, 2.0, n)
+        x = np.zeros((n, 1), dtype=float)
+        for s in range(30, 550, 90):
+            x[s : s + 35, 0] = 1.0
+        y_c = y_c + 80.0 * x[:, 0]
+        y_tot = y_a + y_b + y_c
+
+        groups = [pnf.FeatureGroup("light.kitchen", ["light.kitchen"], "Kitchen")]
+        res = pnf.fit_nnls_model(
+            x, groups, {"a": y_a, "b": y_b, "c": y_c}, y_tot, ["a", "b", "c"],
+            ridge=0.01, regression="delta", timestamps=t,
+            metered_power={"sensor.fridge_watts": fridge_plug},
+        )
+        splits = res["metered_phase_splits"]["sensor.fridge_watts"]
+        self.assertAlmostEqual(splits["a"], 1.0, delta=0.06)
+        self.assertEqual(splits["b"], 0.0)
+        self.assertEqual(splits["c"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

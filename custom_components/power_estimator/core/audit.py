@@ -1,0 +1,612 @@
+"""Deterministic home energy audit, HA location/climate/rate inference, and AI coach prompt builder.
+
+Pure Python stdlib + NumPy (zero HA network dependencies). Uses Home Assistant's
+own `/api/config` metadata (`time_zone`, `country`, `currency`, `latitude`,
+`longitude`) rather than external Geo-IP lookups so everything works offline,
+behind VPNs, and without leaking IP/GPS data.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from .model import (
+    _extract_series,
+    _extract_watts_series,
+    _state_to_feature,
+)
+
+# Typical residential electricity prices (local currency / kWh) used only as a
+# fallback when the user does not pass `--kwh-rate`.
+_COUNTRY_DEFAULT_KWH_RATES: dict[str, tuple[float, str]] = {
+    "US": (0.17, "USD"),
+    "CA": (0.15, "CAD"),
+    "GB": (0.28, "GBP"),
+    "DE": (0.38, "EUR"),
+    "NL": (0.32, "EUR"),
+    "BE": (0.34, "EUR"),
+    "FR": (0.25, "EUR"),
+    "ES": (0.22, "EUR"),
+    "IT": (0.30, "EUR"),
+    "DK": (0.35, "DKK"),
+    "SE": (1.80, "SEK"),
+    "PL": (1.05, "PLN"),
+    "AU": (0.32, "AUD"),
+}
+
+_CURRENCY_SYMBOLS: dict[str, str] = {
+    "USD": "$",
+    "CAD": "CA$",
+    "AUD": "A$",
+    "EUR": "€",
+    "GBP": "£",
+    "SEK": "kr ",
+    "DKK": "kr ",
+    "PLN": "zł ",
+}
+
+_TRANSIENT_ROOM_KEYWORDS = (
+    "hall", "stair", "bath", "closet", "cabinet", "attic",
+    "loft", "storage", "garage", "entry", "entrance", "guest",
+    "gym", "laundry", "utility", "pantry", "basement",
+)
+
+
+def _estimate_us_regional_rate(lat: float | None, lon: float | None, tz_name: str) -> tuple[float, str]:
+    """Coarse US residential $/kWh estimate from lat/lon + timezone (EIA regional averages)."""
+    if lat is not None and lon is not None:
+        # Hawaii / Alaska
+        if lat < 23.0 and lon < -150.0:
+            return 0.42, "Hawaii (US)"
+        if lat > 55.0:
+            return 0.24, "Alaska (US)"
+        # Northeast (NY/NJ/CT/MA/NE): high rates (~$0.25-$0.30/kWh)
+        if lat >= 39.5 and lon >= -80.5:
+            return 0.27, "US Northeast"
+        # California (~$0.30/kWh)
+        if 32.5 <= lat <= 42.0 and -124.5 <= lon <= -114.0:
+            return 0.30, "California (US)"
+        # Pacific Northwest (WA/OR, cheap hydro ~$0.12/kWh)
+        if lat > 42.0 and lon <= -116.0:
+            return 0.13, "US Pacific Northwest"
+        # South / Southeast / Texas (~$0.14/kWh)
+        if lat < 36.5 and lon > -106.0:
+            return 0.14, "US South"
+        # Midwest / Mountain (~$0.15/kWh)
+        return 0.15, "US Midwest/Mountain"
+
+    if "New_York" in tz_name:
+        return 0.24, "US Eastern"
+    if "Los_Angeles" in tz_name:
+        return 0.26, "US Pacific"
+    return 0.17, "United States"
+
+
+def infer_location_context(
+    ha_config: dict[str, Any] | None = None,
+    *,
+    kwh_rate_override: float | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Infer timezone, coarse climate zone, season, and local electricity rate from HA `/api/config`."""
+    cfg = ha_config or {}
+    tz_name = str(cfg.get("time_zone") or "UTC").strip() or "UTC"
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz_name = "UTC"
+        tz = ZoneInfo("UTC")
+
+    country = str(cfg.get("country") or "").strip().upper()
+    currency = str(cfg.get("currency") or "").strip().upper()
+    lat = cfg.get("latitude")
+    lon = cfg.get("longitude")
+    try:
+        lat_f = float(lat) if lat is not None else None
+    except (TypeError, ValueError):
+        lat_f = None
+    try:
+        lon_f = float(lon) if lon is not None else None
+    except (TypeError, ValueError):
+        lon_f = None
+
+    # Infer country from timezone if HA config omitted it
+    if not country:
+        if tz_name.startswith("America/New_York") or tz_name.startswith("America/Chicago") or tz_name.startswith("America/Denver") or tz_name.startswith("America/Los_Angeles"):
+            country = "US"
+        elif tz_name.startswith("America/Toronto") or tz_name.startswith("America/Vancouver"):
+            country = "CA"
+        elif tz_name.startswith("Europe/London"):
+            country = "GB"
+        elif tz_name.startswith("Europe/Berlin"):
+            country = "DE"
+
+    # Coarse climate zone from latitude (hemisphere-agnostic)
+    if lat_f is None:
+        climate_zone = "Unknown"
+    else:
+        abs_lat = abs(lat_f)
+        if abs_lat < 23.5:
+            climate_zone = "Tropical (cooling-dominated year-round)"
+        elif abs_lat < 35.0:
+            climate_zone = "Subtropical / Hot-Humid (cooling-dominated)"
+        elif abs_lat < 45.0:
+            climate_zone = "Temperate / Mixed (heating in winter, cooling in summer)"
+        elif abs_lat < 56.0:
+            climate_zone = "Cool Temperate / Continental (heating-dominated)"
+        else:
+            climate_zone = "Subarctic / Cold (heavily heating-dominated)"
+
+    # Current season (hemisphere-aware)
+    ref_now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(tz)
+    month = ref_now.month
+    southern = (lat_f is not None and lat_f < 0.0)
+    if month in (12, 1, 2):
+        season = "Summer" if southern else "Winter"
+    elif month in (3, 4, 5):
+        season = "Autumn" if southern else "Spring"
+    elif month in (6, 7, 8):
+        season = "Winter" if southern else "Summer"
+    else:
+        season = "Spring" if southern else "Autumn"
+
+    # Electricity rate (override > US regional > country default > global fallback)
+    region_label = country or tz_name
+    est_rate = 0.20
+    est_source = "estimated_default"
+    if country == "US":
+        est_rate, region_label = _estimate_us_regional_rate(lat_f, lon_f, tz_name)
+        currency = currency or "USD"
+        est_source = "estimated_regional"
+    elif country in _COUNTRY_DEFAULT_KWH_RATES:
+        est_rate, def_curr = _COUNTRY_DEFAULT_KWH_RATES[country]
+        currency = currency or def_curr
+        est_source = "estimated_country"
+    else:
+        currency = currency or "USD"
+
+    if kwh_rate_override is not None and kwh_rate_override > 0.0:
+        rate = float(kwh_rate_override)
+        rate_source = "user_override"
+    else:
+        rate = est_rate
+        rate_source = est_source
+
+    return {
+        "time_zone": tz_name,
+        "country": country or "Unknown",
+        "region": region_label,
+        "climate_zone": climate_zone,
+        "season": season,
+        "currency": currency,
+        "currency_symbol": _CURRENCY_SYMBOLS.get(currency, f"{currency} "),
+        "kwh_rate": round(rate, 4),
+        "rate_source": rate_source,
+    }
+
+
+def _integrate_series_by_tod(
+    pts: list[tuple[float, float]],
+    t_start: float,
+    t_end: float,
+    tz: ZoneInfo,
+) -> dict[str, float]:
+    """Integrate a step-hold (LOCF) series over `[t_start, t_end]` into local time-of-day buckets.
+
+    Returns total weighted hours (`sum(val * dt_hours)`), total active hours
+    (`val > 0.05`), overnight hours (`00:00-06:00`), daytime hours (`08:00-17:00`),
+    max continuous active streak (hours), and 4 time-of-day energy buckets.
+    """
+    if not pts or t_end <= t_start:
+        return {
+            "weighted_hours": 0.0,
+            "active_hours": 0.0,
+            "overnight_hours": 0.0,
+            "daytime_hours": 0.0,
+            "max_streak_hours": 0.0,
+            "tod_weighted": {"overnight": 0.0, "morning": 0.0, "afternoon": 0.0, "evening": 0.0},
+        }
+
+    # Build clamped step intervals covering [t_start, t_end]
+    weighted_h = 0.0
+    active_h = 0.0
+    overnight_h = 0.0
+    daytime_h = 0.0
+    tod_w = {"overnight": 0.0, "morning": 0.0, "afternoon": 0.0, "evening": 0.0}
+    cur_streak_s = 0.0
+    max_streak_s = 0.0
+
+    # Find initial value at t_start
+    cur_val = 0.0
+    start_idx = 0
+    for idx, (ts, v) in enumerate(pts):
+        if ts <= t_start:
+            cur_val = v
+            start_idx = idx + 1
+        else:
+            break
+
+    seg_t = t_start
+    # Append sentinel at t_end
+    events = [(ts, v) for ts, v in pts[start_idx:] if ts < t_end]
+    events.append((t_end, cur_val))
+
+    for next_t, next_v in events:
+        if next_t > seg_t:
+            dt_s = next_t - seg_t
+            dt_h = dt_s / 3600.0
+            is_on = cur_val > 0.05
+            if is_on:
+                cur_streak_s += dt_s
+                if cur_streak_s > max_streak_s:
+                    max_streak_s = cur_streak_s
+            else:
+                cur_streak_s = 0.0
+
+            weighted_h += cur_val * dt_h
+            if is_on:
+                active_h += dt_h
+
+            # Split long intervals into <= 1-hour chunks for accurate local TOD bucketing
+            c_t = seg_t
+            while c_t < next_t:
+                c_end = min(next_t, c_t + 3600.0)
+                c_h = (c_end - c_t) / 3600.0
+                mid_dt = dt.datetime.fromtimestamp(0.5 * (c_t + c_end), tz=tz)
+                hr = mid_dt.hour
+                w_contrib = cur_val * c_h
+                if hr < 6:
+                    tod_w["overnight"] += w_contrib
+                    if is_on:
+                        overnight_h += c_h
+                elif hr < 12:
+                    tod_w["morning"] += w_contrib
+                elif hr < 18:
+                    tod_w["afternoon"] += w_contrib
+                else:
+                    tod_w["evening"] += w_contrib
+                if 8 <= hr < 17 and is_on:
+                    daytime_h += c_h
+                c_t = c_end
+            seg_t = next_t
+        cur_val = next_v
+
+    return {
+        "weighted_hours": weighted_h,
+        "active_hours": active_h,
+        "overnight_hours": overnight_h,
+        "daytime_hours": daytime_h,
+        "max_streak_hours": max_streak_s / 3600.0,
+        "tod_weighted": tod_w,
+    }
+
+
+def build_energy_audit(
+    model: dict[str, Any],
+    history_by_entity: dict[str, list[dict[str, Any]]],
+    *,
+    ha_config: dict[str, Any] | None = None,
+    kwh_rate: float | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Compute a deterministic, dollar-denominated energy audit from a fitted model and history."""
+    loc = infer_location_context(ha_config, kwh_rate_override=kwh_rate, now=now)
+    tz = ZoneInfo(loc["time_zone"])
+    rate = float(loc["kwh_rate"])
+
+    total_sensor = str(model.get("total_sensor") or "")
+    tot_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
+    if len(tot_pts) >= 2:
+        t_start = tot_pts[0][0]
+        t_end = tot_pts[-1][0]
+    else:
+        # Infer span from any available entity history
+        all_ts = []
+        for rows in history_by_entity.values():
+            for p in _extract_series(rows, lambda r: 1.0):
+                all_ts.append(p[0])
+        if len(all_ts) < 2:
+            raise ValueError("Not enough history samples to compute an energy audit.")
+        t_start = min(all_ts)
+        t_end = max(all_ts)
+
+    span_hours = max(1e-3, (t_end - t_start) / 3600.0)
+    span_days = span_hours / 24.0
+    scale_to_month = 30.0 / span_days
+
+    # 1. Whole-house total energy (kWh)
+    tot_int = _integrate_series_by_tod(tot_pts, t_start, t_end, tz) if tot_pts else None
+    total_kwh_obs = (tot_int["weighted_hours"] / 1000.0) if tot_int else 0.0
+    total_kwh_mo = total_kwh_obs * scale_to_month
+    tot_tod_kwh_mo = (
+        {k: round((v / 1000.0) * scale_to_month, 2) for k, v in tot_int["tod_weighted"].items()}
+        if tot_int
+        else {"overnight": 0.0, "morning": 0.0, "afternoon": 0.0, "evening": 0.0}
+    )
+
+    # 2. Baseline (always-on phantom load)
+    baseline_w = float(model.get("baseline_total") or 0.0)
+    baseline_kwh_mo = (baseline_w * 24.0 * 30.0) / 1000.0
+
+    # 3. Controllable features (devices & colinear groups)
+    device_audits: list[dict[str, Any]] = []
+    controllable_kwh_mo = 0.0
+    for feat in model.get("features") or []:
+        watts = float(feat.get("watts_total") or 0.0)
+        if watts < 1.0:
+            continue
+        members = list(feat.get("members") or [feat.get("name", "")])
+        # Use the member with the richest history as the representative schedule
+        best_pts: list[tuple[float, float]] = []
+        for m in members:
+            pts = _extract_series(
+                history_by_entity.get(m, []),
+                lambda r, _m=m: _state_to_feature(_m, r),
+            )
+            if len(pts) > len(best_pts):
+                best_pts = pts
+        integ = _integrate_series_by_tod(best_pts, t_start, t_end, tz)
+        kwh_obs = (watts * integ["weighted_hours"]) / 1000.0
+        kwh_mo = kwh_obs * scale_to_month
+        controllable_kwh_mo += kwh_mo
+        h_per_day = integ["active_hours"] / span_days
+        overnight_h_day = integ["overnight_hours"] / span_days
+        daytime_h_day = integ["daytime_hours"] / span_days
+        device_audits.append({
+            "name": feat.get("name", ""),
+            "members": members,
+            "area": feat.get("area", "Unassigned"),
+            "model_type": feat.get("model_type", "binary"),
+            "watts": round(watts, 1),
+            "duty_cycle_pct": round(100.0 * integ["active_hours"] / span_hours, 1),
+            "hours_per_day": round(h_per_day, 2),
+            "overnight_hours_per_day": round(overnight_h_day, 2),
+            "daytime_hours_per_day": round(daytime_h_day, 2),
+            "max_streak_hours": round(integ["max_streak_hours"], 2),
+            "kwh_per_month": round(kwh_mo, 2),
+            "cost_per_month": round(kwh_mo * rate, 2),
+            "cost_per_year": round(kwh_mo * 12.0 * rate, 2),
+        })
+
+    device_audits.sort(key=lambda x: -x["kwh_per_month"])
+
+    # 4. Known metered consumers
+    metered_audits: list[dict[str, Any]] = []
+    metered_kwh_mo = 0.0
+    for mc in model.get("metered_consumers") or []:
+        eid = str(mc.get("entity_id") or "")
+        pts = _extract_watts_series(history_by_entity.get(eid, []))
+        if pts:
+            integ = _integrate_series_by_tod(pts, t_start, t_end, tz)
+            kwh_mo = (integ["weighted_hours"] / 1000.0) * scale_to_month
+        else:
+            mean_w = float(mc.get("mean_w") or 0.0)
+            kwh_mo = (mean_w * 24.0 * 30.0) / 1000.0
+        metered_kwh_mo += kwh_mo
+        if kwh_mo >= 0.1:
+            metered_audits.append({
+                "entity_id": eid,
+                "area": mc.get("area", "Unassigned"),
+                "mean_w": round(float(mc.get("mean_w") or 0.0), 1),
+                "max_w": round(float(mc.get("max_w") or 0.0), 1),
+                "kwh_per_month": round(kwh_mo, 2),
+                "cost_per_month": round(kwh_mo * rate, 2),
+                "cost_per_year": round(kwh_mo * 12.0 * rate, 2),
+            })
+    metered_audits.sort(key=lambda x: -x["kwh_per_month"])
+
+    accounted_kwh_mo = baseline_kwh_mo + controllable_kwh_mo + metered_kwh_mo
+    unaccounted_kwh_mo = max(0.0, total_kwh_mo - accounted_kwh_mo) if total_kwh_mo > 0 else 0.0
+
+    # 5. Deterministic waste findings (quantified, ranked by potential $/year savings)
+    findings: list[dict[str, Any]] = []
+
+    # (a) Overnight / left-on devices (00:00-06:00 local)
+    for d in device_audits:
+        area_l = d["area"].lower()
+        name_l = d["name"].lower()
+        is_transient = any(k in area_l or k in name_l for k in _TRANSIENT_ROOM_KEYWORDS)
+        is_sleep_ok = ("humidifier" in name_l) or ("grow_light" in name_l) or ("fridge" in name_l)
+        if not is_sleep_ok and d["overnight_hours_per_day"] >= 1.0 and d["watts"] >= 10.0:
+            est_save_kwh_yr = (d["watts"] * d["overnight_hours_per_day"] * 365.0) / 1000.0
+            findings.append({
+                "category": "overnight_on",
+                "severity": "high" if est_save_kwh_yr * rate >= 25.0 else "medium",
+                "entity": d["name"],
+                "area": d["area"],
+                "summary": (
+                    f"{d['name']} ({d['watts']:.0f} W) is ON an average of "
+                    f"{d['overnight_hours_per_day']:.1f} h/night between 00:00–06:00."
+                ),
+                "potential_kwh_year": round(est_save_kwh_yr, 1),
+                "potential_savings_year": round(est_save_kwh_yr * rate, 2),
+            })
+        elif is_transient and d["max_streak_hours"] >= 4.0 and d["watts"] >= 15.0:
+            est_save_kwh_yr = (d["watts"] * max(0.5, d["hours_per_day"] * 0.5) * 365.0) / 1000.0
+            findings.append({
+                "category": "long_transient_streak",
+                "severity": "medium",
+                "entity": d["name"],
+                "area": d["area"],
+                "summary": (
+                    f"{d['name']} ({d['watts']:.0f} W) in {d['area']} stayed ON continuously "
+                    f"for {d['max_streak_hours']:.1f} h (possible forgotten switch)."
+                ),
+                "potential_kwh_year": round(est_save_kwh_yr, 1),
+                "potential_savings_year": round(est_save_kwh_yr * rate, 2),
+            })
+
+    # (b) High-draw daytime lighting (08:00-17:00 local)
+    for d in device_audits:
+        if d["members"] and all(m.startswith("light.") for m in d["members"]):
+            if d["watts"] >= 40.0 and d["daytime_hours_per_day"] >= 2.0:
+                est_save_kwh_yr = (d["watts"] * d["daytime_hours_per_day"] * 0.5 * 365.0) / 1000.0
+                findings.append({
+                    "category": "daytime_lighting",
+                    "severity": "medium" if est_save_kwh_yr * rate >= 15.0 else "low",
+                    "entity": d["name"],
+                    "area": d["area"],
+                    "summary": (
+                        f"{d['name']} ({d['watts']:.0f} W) runs {d['daytime_hours_per_day']:.1f} h/day "
+                        "during daylight hours (08:00–17:00)."
+                    ),
+                    "potential_kwh_year": round(est_save_kwh_yr, 1),
+                    "potential_savings_year": round(est_save_kwh_yr * rate, 2),
+                })
+
+    # (c) Always-on phantom baseline
+    if baseline_w >= 100.0:
+        # Conservatively estimate 25% of phantom standby is trimmable
+        est_save_kwh_yr = baseline_kwh_mo * 12.0 * 0.25
+        findings.append({
+            "category": "phantom_baseline",
+            "severity": "high" if baseline_w >= 180.0 else "medium",
+            "entity": "House Baseline",
+            "area": "House",
+            "summary": (
+                f"Always-on baseline is {baseline_w:.0f} W ({baseline_kwh_mo:.0f} kWh/mo, "
+                f"{loc['currency_symbol']}{baseline_kwh_mo * rate:.0f}/mo). Trimming 25% of standby "
+                "loads saves ~25% of this cost."
+            ),
+            "potential_kwh_year": round(est_save_kwh_yr, 1),
+            "potential_savings_year": round(est_save_kwh_yr * rate, 2),
+        })
+
+    # (d) High-wattage frequent fixtures (LED / dimmer candidates)
+    for d in device_audits:
+        if d["watts"] >= 90.0 and d["kwh_per_month"] >= 6.0 and any(m.startswith("light.") for m in d["members"]):
+            # Dimming or LED upgrade typically saves ~40%
+            est_save_kwh_yr = d["kwh_per_month"] * 12.0 * 0.40
+            findings.append({
+                "category": "high_draw_lighting",
+                "severity": "medium",
+                "entity": d["name"],
+                "area": d["area"],
+                "summary": (
+                    f"{d['name']} draws {d['watts']:.0f} W for {d['hours_per_day']:.1f} h/day "
+                    f"({d['kwh_per_month']:.1f} kWh/mo) — candidate for dimming schedules or LED retrofit."
+                ),
+                "potential_kwh_year": round(est_save_kwh_yr, 1),
+                "potential_savings_year": round(est_save_kwh_yr * rate, 2),
+            })
+
+    findings.sort(key=lambda x: -x["potential_savings_year"])
+
+    return {
+        "location": loc,
+        "span_hours": round(span_hours, 2),
+        "span_days": round(span_days, 2),
+        "summary": {
+            "total_kwh_month": round(total_kwh_mo, 1),
+            "total_cost_month": round(total_kwh_mo * rate, 2),
+            "total_cost_year": round(total_kwh_mo * 12.0 * rate, 2),
+            "baseline_w": round(baseline_w, 1),
+            "baseline_kwh_month": round(baseline_kwh_mo, 1),
+            "baseline_cost_month": round(baseline_kwh_mo * rate, 2),
+            "controllable_kwh_month": round(controllable_kwh_mo, 1),
+            "controllable_cost_month": round(controllable_kwh_mo * rate, 2),
+            "metered_kwh_month": round(metered_kwh_mo, 1),
+            "metered_cost_month": round(metered_kwh_mo * rate, 2),
+            "unaccounted_kwh_month": round(unaccounted_kwh_mo, 1),
+            "unaccounted_cost_month": round(unaccounted_kwh_mo * rate, 2),
+            "total_by_tod_kwh_month": tot_tod_kwh_mo,
+        },
+        "top_devices": device_audits[:15],
+        "metered_consumers": metered_audits[:10],
+        "findings": findings[:12],
+    }
+
+
+def format_energy_audit_report(audit: dict[str, Any]) -> str:
+    """Format a crisp terminal-ready summary of `build_energy_audit()`."""
+    loc = audit["location"]
+    sym = loc["currency_symbol"]
+    s = audit["summary"]
+    lines = [
+        "=== Home Energy Audit ===",
+        f"Location/Context: {loc['region']} | TZ: {loc['time_zone']} | Season: {loc['season']} | Climate: {loc['climate_zone']}",
+        f"Electricity rate: {sym}{loc['kwh_rate']:.3f}/kWh ({loc['rate_source']}) | Analyzed span: {audit['span_hours']:.1f}h ({audit['span_days']:.1f}d)",
+        "",
+        "Monthly Projection:",
+        f"  Whole House Total:   {s['total_kwh_month']:6.1f} kWh/mo  ({sym}{s['total_cost_month']:6.2f}/mo, {sym}{s['total_cost_year']:.0f}/yr)",
+        f"  Always-On Baseline:  {s['baseline_kwh_month']:6.1f} kWh/mo  ({sym}{s['baseline_cost_month']:6.2f}/mo, {s['baseline_w']:.0f} W)",
+        f"  Controllable Loads:  {s['controllable_kwh_month']:6.1f} kWh/mo  ({sym}{s['controllable_cost_month']:6.2f}/mo)",
+        f"  Metered Appliances:  {s['metered_kwh_month']:6.1f} kWh/mo  ({sym}{s['metered_cost_month']:6.2f}/mo)",
+        f"  Unaccounted Loads:   {s['unaccounted_kwh_month']:6.1f} kWh/mo  ({sym}{s['unaccounted_cost_month']:6.2f}/mo)",
+        "",
+        "Top Controllable Energy Consumers (projected monthly):",
+    ]
+    for d in audit["top_devices"][:10]:
+        lines.append(
+            f"  {d['kwh_per_month']:5.1f} kWh/mo ({sym}{d['cost_per_month']:5.2f}/mo)  "
+            f"{d['watts']:5.0f} W × {d['hours_per_day']:4.1f} h/d  "
+            f"[night {d['overnight_hours_per_day']:.1f}h]  ({d['area']}) {d['name']}"
+        )
+    if audit["metered_consumers"]:
+        lines.append("")
+        lines.append("Top Metered Appliances (projected monthly):")
+        for m in audit["metered_consumers"][:6]:
+            lines.append(
+                f"  {m['kwh_per_month']:5.1f} kWh/mo ({sym}{m['cost_per_month']:5.2f}/mo)  "
+                f"avg {m['mean_w']:5.1f} W (max {m['max_w']:6.1f} W)  ({m['area']}) {m['entity_id']}"
+            )
+    if audit["findings"]:
+        lines.append("")
+        lines.append("Actionable Findings (ranked by potential annual savings):")
+        for idx, f in enumerate(audit["findings"][:8], 1):
+            lines.append(
+                f"  {idx}. [{f['severity'].upper():<6}] ~{sym}{f['potential_savings_year']:.0f}/yr "
+                f"({f['potential_kwh_year']:.0f} kWh/yr) — {f['summary']}"
+            )
+    return "\n".join(lines)
+
+
+def build_ai_audit_prompt(audit: dict[str, Any]) -> str:
+    """Build a compact, privacy-safe prompt for an HA `ai_task` energy-saving coach."""
+    compact = {
+        "context": {
+            "region": audit["location"]["region"],
+            "climate_zone": audit["location"]["climate_zone"],
+            "season": audit["location"]["season"],
+            "currency": audit["location"]["currency"],
+            "kwh_rate": audit["location"]["kwh_rate"],
+            "analyzed_days": audit["span_days"],
+        },
+        "summary": audit["summary"],
+        "top_devices": [
+            {
+                "name": d["name"],
+                "members": d["members"][:4],
+                "area": d["area"],
+                "watts": d["watts"],
+                "hours_per_day": d["hours_per_day"],
+                "overnight_hours_per_day": d["overnight_hours_per_day"],
+                "daytime_hours_per_day": d["daytime_hours_per_day"],
+                "max_streak_hours": d["max_streak_hours"],
+                "kwh_per_month": d["kwh_per_month"],
+                "cost_per_year": d["cost_per_year"],
+            }
+            for d in audit["top_devices"][:10]
+        ],
+        "metered_consumers": audit["metered_consumers"][:6],
+        "findings": audit["findings"][:8],
+    }
+    return (
+        "You are a practical home energy advisor. Below is a deterministic energy audit "
+        "computed from a smart home's measured power history (do NOT re-estimate wattages; "
+        "trust the provided numbers).\n\n"
+        "Give 3 to 5 specific, high-impact recommendations to reduce electricity use, "
+        "ranked by estimated annual savings in the user's currency. For each recommendation:\n"
+        "1. State the target device(s), why it is wasteful in context (room, schedule, season/climate), "
+        "and the estimated annual savings.\n"
+        "2. When an automation can fix it (e.g. auto-off timer, overnight shutoff, daytime dimming, "
+        "idle power-off), include a short, ready-to-paste Home Assistant automation YAML snippet "
+        "using the exact entity_id(s) from the data.\n"
+        "Keep the response concise and grounded strictly in the provided data.\n\n"
+        f"AUDIT_DATA:\n{json.dumps(compact, indent=2)}"
+    )

@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Unit tests for the Home Assistant custom_components/power_estimator integration.
+
+Uses lightweight in-memory `homeassistant` and `voluptuous` stubs so the full
+zero-conf ConfigFlow, Coordinator, live SensorEntity, ButtonEntity, and
+anonymized Diagnostics flows are tested in milliseconds without installing HA.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import sys
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+COMP_DIR = REPO_ROOT / "custom_components" / "power_estimator"
+
+
+def _install_ha_stubs() -> None:
+    """Install minimal `homeassistant` and `voluptuous` stubs if HA is not installed."""
+    if "voluptuous" not in sys.modules:
+        vol = types.ModuleType("voluptuous")
+        vol.Schema = lambda s: s
+        vol.Optional = lambda k, default=None: k
+        vol.Coerce = lambda t: t
+        sys.modules["voluptuous"] = vol
+
+    if "homeassistant" in sys.modules:
+        return
+
+    def _mod(name: str) -> types.ModuleType:
+        m = types.ModuleType(name)
+        sys.modules[name] = m
+        return m
+
+    ha = _mod("homeassistant")
+    core = _mod("homeassistant.core")
+    core.HomeAssistant = object
+    core.callback = lambda fn: fn
+
+    const = _mod("homeassistant.const")
+    const.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
+    const.UnitOfPower = types.SimpleNamespace(WATT="W")
+
+    ce = _mod("homeassistant.config_entries")
+    ce.ConfigEntry = object
+    ce.ConfigFlowResult = dict
+
+    class _FakeConfigFlow:
+        def __init_subclass__(cls, domain: str = "", **kwargs: Any) -> None:
+            cls.domain = domain
+
+        def __init__(self) -> None:
+            self.hass: Any = None
+            self._unique_id: str | None = None
+
+        async def async_set_unique_id(self, uid: str) -> None:
+            self._unique_id = uid
+
+        def _abort_if_unique_id_configured(self) -> None:
+            pass
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+    class _FakeOptionsFlow:
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+    ce.ConfigFlow = _FakeConfigFlow
+    ce.OptionsFlow = _FakeOptionsFlow
+
+    _mod("homeassistant.components")
+    sensor_mod = _mod("homeassistant.components.sensor")
+    sensor_mod.SensorDeviceClass = types.SimpleNamespace(POWER="power")
+    sensor_mod.SensorStateClass = types.SimpleNamespace(MEASUREMENT="measurement")
+
+    class _FakeSensorEntity:
+        def __init__(self) -> None:
+            self.hass: Any = None
+            self.written: int = 0
+
+        async def async_added_to_hass(self) -> None:
+            pass
+
+        async def async_will_remove_from_hass(self) -> None:
+            pass
+
+        def async_write_ha_state(self) -> None:
+            self.written += 1
+
+    sensor_mod.SensorEntity = _FakeSensorEntity
+
+    btn_mod = _mod("homeassistant.components.button")
+    btn_mod.ButtonEntity = object
+
+    _mod("homeassistant.helpers")
+    dr_mod = _mod("homeassistant.helpers.device_registry")
+    dr_mod.DeviceInfo = lambda **kw: kw
+    ep_mod = _mod("homeassistant.helpers.entity_platform")
+    ep_mod.AddEntitiesCallback = Any
+    ev_mod = _mod("homeassistant.helpers.event")
+    ev_mod.async_track_state_change_event = lambda hass, eids, cb: (lambda: None)
+
+    uc_mod = _mod("homeassistant.helpers.update_coordinator")
+
+    class _FakeCoordinator:
+        def __class_getitem__(cls, _item: Any) -> Any:
+            return cls
+
+        def __init__(self, hass: Any, logger: Any, name: str = "", update_interval: Any = None, config_entry: Any = None) -> None:
+            self.hass = hass
+            self.logger = logger
+            self.name = name
+            self.update_interval = update_interval
+            self.config_entry = config_entry
+            self.data: Any = None
+            self._listeners: list[Any] = []
+
+        def async_add_listener(self, cb: Any) -> Any:
+            self._listeners.append(cb)
+            return lambda: self._listeners.remove(cb)
+
+        def async_set_updated_data(self, data: Any) -> None:
+            self.data = data
+            for cb in list(self._listeners):
+                cb()
+
+        async def async_refresh(self) -> None:
+            data = await self._async_update_data()
+            self.async_set_updated_data(data)
+
+        async def async_request_refresh(self) -> None:
+            await self.async_refresh()
+
+    class _FakeCoordinatorEntity:
+        def __class_getitem__(cls, _item: Any) -> Any:
+            return cls
+
+        def __init__(self, coordinator: Any) -> None:
+            self.coordinator = coordinator
+            self.hass: Any = None
+            self.written: int = 0
+
+        async def async_added_to_hass(self) -> None:
+            pass
+
+        async def async_will_remove_from_hass(self) -> None:
+            pass
+
+        def async_write_ha_state(self) -> None:
+            self.written += 1
+
+    uc_mod.DataUpdateCoordinator = _FakeCoordinator
+    uc_mod.CoordinatorEntity = _FakeCoordinatorEntity
+
+    ha.config_entries = ce
+
+
+class _FakeHass:
+    def __init__(self, states: list[dict[str, Any]]):
+        self._states = states
+        self.states = types.SimpleNamespace(async_all=lambda: list(self._states))
+        self.config = types.SimpleNamespace(
+            time_zone="America/New_York",
+            country="US",
+            currency="USD",
+            latitude=40.7128,
+            longitude=-74.006,
+        )
+        self.data: dict[str, Any] = {}
+
+    async def async_add_executor_job(self, fn: Any, *args: Any) -> Any:
+        return fn(*args)
+
+
+class _FakeStore:
+    def __init__(self, initial: dict[str, Any] | None = None):
+        self.saved: dict[str, Any] | None = initial
+
+    async def async_load(self) -> dict[str, Any] | None:
+        return self.saved
+
+    async def async_save(self, data: dict[str, Any]) -> None:
+        self.saved = data
+
+
+class TestHAComponent(unittest.TestCase):
+    def test_hacs_manifest_and_translations_valid(self) -> None:
+        hacs = json.loads((REPO_ROOT / "hacs.json").read_text(encoding="utf-8"))
+        self.assertEqual(hacs["name"], "Power Estimator")
+        self.assertTrue(hacs["render_readme"])
+
+        manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["domain"], "power_estimator")
+        self.assertTrue(manifest["config_flow"])
+        self.assertIn("recorder", manifest["dependencies"])
+        self.assertTrue(any(r.startswith("numpy") for r in manifest["requirements"]))
+
+        strings = json.loads((COMP_DIR / "strings.json").read_text(encoding="utf-8"))
+        en = json.loads((COMP_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
+        self.assertEqual(strings, en)
+        self.assertIn("user", strings["config"]["step"])
+        self.assertIn("init", strings["options"]["step"])
+
+    def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
+        _install_ha_stubs()
+        from custom_components.power_estimator.config_flow import PowerEstimatorConfigFlow
+        from custom_components.power_estimator.coordinator import PowerEstimatorCoordinator
+        from custom_components.power_estimator.diagnostics import build_anonymized_diagnostics
+        from custom_components.power_estimator.sensor import (
+            AggregatePowerSensor,
+            PowerEstimatorStatusSensor,
+            RoomEstimatedPowerSensor,
+        )
+
+        # Synthetic 3-phase house with 2 lights
+        rng = np.random.default_rng(11)
+        n = 240
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        ts_iso = [(t0 + dt.timedelta(seconds=20 * i)).isoformat() for i in range(n)]
+        x_k = np.zeros(n, dtype=float)
+        x_l = np.zeros(n, dtype=float)
+        for s in range(20, n - 20, 40):
+            x_k[s : s + 18] = 1.0
+        for s in range(10, n - 20, 50):
+            x_l[s : s + 22] = 1.0
+        y_a = 30.0 + 60.0 * x_k + rng.normal(0.0, 0.4, n)
+        y_b = 40.0 + rng.normal(0.0, 0.4, n)
+        y_c = 100.0 + 120.0 * x_l + rng.normal(0.0, 0.4, n)
+        y_tot = y_a + y_b + y_c
+
+        def _rows(eid: str, vals: np.ndarray, is_dev: bool = False) -> list[dict[str, Any]]:
+            return [
+                {
+                    "entity_id": eid,
+                    "state": ("on" if v > 0.5 else "off") if is_dev else f"{float(v):.2f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {} if is_dev else {"unit_of_measurement": "W"},
+                }
+                for i, v in enumerate(vals)
+            ]
+
+        states = [
+            {"entity_id": "sensor.power_clamp_meter_power", "state": "230.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.power_clamp_meter_power_a", "state": "90.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.power_clamp_meter_power_b", "state": "40.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.power_clamp_meter_power_c", "state": "100.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.kitchen_main", "state": "on", "attributes": {"friendly_name": "Kitchen Main", "supported_color_modes": ["onoff"]}},
+            {"entity_id": "light.living_lamp", "state": "off", "attributes": {"friendly_name": "Living Lamp", "supported_color_modes": ["onoff"]}},
+        ]
+        hist_db = {
+            "sensor.power_clamp_meter_power": _rows("sensor.power_clamp_meter_power", y_tot),
+            "sensor.power_clamp_meter_power_a": _rows("sensor.power_clamp_meter_power_a", y_a),
+            "sensor.power_clamp_meter_power_b": _rows("sensor.power_clamp_meter_power_b", y_b),
+            "sensor.power_clamp_meter_power_c": _rows("sensor.power_clamp_meter_power_c", y_c),
+            "light.kitchen_main": _rows("light.kitchen_main", x_k, is_dev=True),
+            "light.living_lamp": _rows("light.living_lamp", x_l, is_dev=True),
+        }
+
+        hass = _FakeHass(states)
+
+        async def _run() -> None:
+            # 1. Zero-conf ConfigFlow: empty form -> 1-click Submit creates entry with data={}
+            flow = PowerEstimatorConfigFlow()
+            flow.hass = hass
+            form = await flow.async_step_user(None)
+            self.assertEqual(form["type"], "form")
+            self.assertIn("3-phase", form["description_placeholders"]["detected_summary"])
+            created = await flow.async_step_user({})
+            self.assertEqual(created["type"], "create_entry")
+            self.assertEqual(created["data"], {})
+
+            # 2. Cold-start safety: empty history -> status='warming_up' without raising
+            entry = types.SimpleNamespace(entry_id="entry_1", data={}, options={})
+            store = _FakeStore()
+            coord_cold = PowerEstimatorCoordinator(
+                hass, entry, store=store, history_fn=lambda _h, _s, _e, _ids: {}
+            )
+            self.assertFalse(await coord_cold.async_load_persisted())
+            await coord_cold.async_refresh()
+            self.assertEqual(coord_cold.status, "warming_up")
+            self.assertIsNone(coord_cold.model)
+
+            # 3. Full background refit + persistence to `.storage`
+            coord = PowerEstimatorCoordinator(
+                hass,
+                entry,
+                store=store,
+                history_fn=lambda _h, _s, _e, ids: {i: hist_db.get(i, []) for i in ids},
+            )
+            await coord.async_refresh()
+            self.assertEqual(coord.status, "ready")
+            self.assertIsNotNone(coord.model)
+            self.assertIsNotNone(store.saved)
+
+            # 4. Instant persisted boot on restart (no refit needed!)
+            coord_boot = PowerEstimatorCoordinator(hass, entry, store=store)
+            self.assertTrue(await coord_boot.async_load_persisted())
+            self.assertEqual(coord_boot.status, "ready")
+
+            # 5. Live SensorEntities compute accurate Wattages from hass.states
+            status_s = PowerEstimatorStatusSensor(coord_boot, entry.entry_id)
+            self.assertEqual(status_s.native_value, "ready")
+            self.assertEqual(status_s.extra_state_attributes["topology"], "3-phase")
+
+            room_s = RoomEstimatedPowerSensor(coord_boot, entry.entry_id, "Unassigned")
+            self.assertAlmostEqual(room_s.native_value, 60.0, delta=4.0)
+            tot_s = AggregatePowerSensor(coord_boot, entry.entry_id, "estimated_total_w", "Est Total", "est_tot")
+            self.assertAlmostEqual(tot_s.native_value, 230.0, delta=6.0)
+
+            # 6. Anonymized diagnostics redact all entity names & GPS coordinates
+            diag = build_anonymized_diagnostics(coord_boot)
+            diag_str = json.dumps(diag)
+            self.assertEqual(diag["topology"]["type"], "3-phase")
+            self.assertNotIn("light.kitchen_main", diag_str)
+            self.assertNotIn("40.7128", diag_str)
+            self.assertNotIn("-74.006", diag_str)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

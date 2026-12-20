@@ -1,0 +1,584 @@
+"""Abstract HA & storage interfaces, CLI/REST adapters, and the unified PowerEstimator orchestrator.
+
+This module decouples the core disaggregation pipeline (`PowerEstimator`) from
+how Home Assistant is accessed (`HAInterface`) and how fitted models are stored
+(`ModelStore`):
+
+  - **CLI / continuous development** uses `RestHAInterface` (HTTP REST API) +
+    `JsonFileModelStore` (`nnls_model.json`).
+  - **Future HA custom integration** plugs in a `NativeHAInterface(hass)`
+    (in-memory `hass.states`, `device_registry`, `area_registry`, and
+    `recorder.history`) + `HAStorageModelStore(hass, entry_id)`
+    (`homeassistant.helpers.storage.Store`) with zero changes to `model.py`,
+    `topology.py`, or `PowerEstimator`.
+  - **Tests** use an in-memory `HAInterface` + `MemoryModelStore` (zero network,
+    zero disk).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from abc import ABC, abstractmethod
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .audit import (
+    build_ai_audit_prompt,
+    build_energy_audit,
+)
+from .ha_integration import (
+    HomeAssistantClient,
+    discover_ai_task_entity,
+    fetch_ai_task_energy_audit,
+    fetch_ai_task_priors,
+    fetch_history_chunked,
+    fetch_linked_automation_groups,
+    remove_room_sensors_from_ha,
+    sync_room_sensors_to_ha,
+)
+from .model import (
+    attach_group_priors,
+    build_event_dataset,
+    build_features,
+    build_metered_consumers_summary,
+    build_priors_map,
+    detect_momentary_power_triggers,
+    estimate_current_room_power,
+    fit_nnls_model,
+    format_history_span_warning,
+    suggest_active_learning_toggles,
+    summarize_history_span,
+)
+from .topology import (
+    discover_dimmable_entities,
+    discover_entity_ids,
+    discover_metered_power_sensors,
+    discover_power_meter_topology,
+    extract_leaf_light_groups,
+)
+
+
+# ---------------------------------------------------------------------------
+# Abstract Ports (Interfaces)
+# ---------------------------------------------------------------------------
+
+class HAInterface(ABC):
+    """Abstract interface for reading HA state/history and syncing sensors."""
+
+    @abstractmethod
+    def get_states(self) -> list[dict[str, Any]]:
+        """Return all current entity state dicts (`entity_id`, `state`, `attributes`)."""
+
+    @abstractmethod
+    def get_area_map(self) -> dict[str, str]:
+        """Return `{entity_id: area_name}`."""
+
+    @abstractmethod
+    def get_device_map(self) -> dict[str, str]:
+        """Return `{entity_id: device_id}` from the device registry."""
+
+    @abstractmethod
+    def get_history(
+        self,
+        entity_ids: list[str],
+        start: dt.datetime,
+        end: dt.datetime,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return `{entity_id: [state_rows...]}` over `[start, end]`."""
+
+    def get_config(self) -> dict[str, Any]:
+        """Return HA core config (`time_zone`, `country`, `currency`, `latitude`, `longitude`)."""
+        return {}
+
+    def get_linked_automation_groups(self, states: list[dict[str, Any]]) -> list[list[str]]:
+        """Return entity-ID groups linked by automations/blueprints (optional)."""
+        return []
+
+    def get_ai_task_priors(
+        self,
+        entities: list[tuple[str, str, str]],
+        ai_task_entity: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Optional hook to query an HA `ai_task.*` entity for device wattage priors."""
+        return {}
+
+    def run_ai_energy_audit(self, prompt: str, ai_task_entity: str) -> str:
+        """Optional hook to ask HA's `ai_task.*` entity for energy-saving recommendations."""
+        return ""
+
+    def sync_sensors(self, model: dict[str, Any], dry_run: bool = False) -> dict[str, list[str]]:
+        """Push or refresh derived power sensors in Home Assistant (optional)."""
+        return {"created": [], "updated": []}
+
+    def remove_sensors(self, model: dict[str, Any] | None = None, dry_run: bool = False) -> dict[str, list[str]]:
+        """Delete derived Template helper sensors previously synced to Home Assistant (optional)."""
+        return {"removed": [], "skipped": []}
+
+
+class ModelStore(ABC):
+    """Abstract persistence layer for fitted power-estimator models."""
+
+    @abstractmethod
+    def load(self) -> dict[str, Any] | None:
+        """Load the previously saved model dict, or `None` if none exists yet."""
+
+    @abstractmethod
+    def save(self, model: dict[str, Any]) -> None:
+        """Persist `model` durably."""
+
+
+# ---------------------------------------------------------------------------
+# Concrete Adapters (CLI / REST / JSON / In-Memory)
+# ---------------------------------------------------------------------------
+
+class RestHAInterface(HAInterface):
+    """CLI/REST implementation of `HAInterface` backed by `HomeAssistantClient`."""
+
+    def __init__(self, client: HomeAssistantClient, chunk_size: int = 20):
+        self.client = client
+        self.chunk_size = chunk_size
+
+    def get_states(self) -> list[dict[str, Any]]:
+        return self.client.get_states()
+
+    def get_config(self) -> dict[str, Any]:
+        return self.client.get_config()
+
+    def get_area_map(self) -> dict[str, str]:
+        return self.client.get_area_map()
+
+    def get_device_map(self) -> dict[str, str]:
+        return self.client.get_device_map()
+
+    def get_history(
+        self,
+        entity_ids: list[str],
+        start: dt.datetime,
+        end: dt.datetime,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return fetch_history_chunked(
+            self.client,
+            entity_ids,
+            start,
+            end,
+            chunk_size=self.chunk_size,
+            progress_cb=progress_cb,
+        )
+
+    def get_linked_automation_groups(self, states: list[dict[str, Any]]) -> list[list[str]]:
+        return fetch_linked_automation_groups(self.client, states)
+
+    def get_ai_task_priors(
+        self,
+        entities: list[tuple[str, str, str]],
+        ai_task_entity: str,
+    ) -> dict[str, dict[str, Any]]:
+        return fetch_ai_task_priors(self.client, entities, ai_task_entity)
+
+    def run_ai_energy_audit(self, prompt: str, ai_task_entity: str) -> str:
+        return fetch_ai_task_energy_audit(self.client, prompt, ai_task_entity)
+
+    def sync_sensors(self, model: dict[str, Any], dry_run: bool = False) -> dict[str, list[str]]:
+        return sync_room_sensors_to_ha(self.client, model, dry_run=dry_run)
+
+    def remove_sensors(self, model: dict[str, Any] | None = None, dry_run: bool = False) -> dict[str, list[str]]:
+        return remove_room_sensors_from_ha(self.client, model=model, dry_run=dry_run)
+
+
+class JsonFileModelStore(ModelStore):
+    """Persist fitted models as pretty-printed UTF-8 JSON on local disk."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+
+    def load(self) -> dict[str, Any] | None:
+        if not self.path.exists():
+            return None
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def save(self, model: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+
+
+class MemoryModelStore(ModelStore):
+    """In-memory `ModelStore` for unit tests and ephemeral dry-runs."""
+
+    def __init__(self, initial: dict[str, Any] | None = None):
+        self._model: dict[str, Any] | None = initial
+
+    def load(self) -> dict[str, Any] | None:
+        return self._model
+
+    def save(self, model: dict[str, Any]) -> None:
+        self._model = model
+
+
+# ---------------------------------------------------------------------------
+# Unified Orchestrator (Shared by CLI and Future HA Coordinator)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FitConfig:
+    """Backend-agnostic configuration for `PowerEstimator.fit()`."""
+
+    total_sensor: str = "auto"
+    phase_sensors: str = "auto"
+    metered_sensors: str = "auto"
+    hours: float = 60.0
+    guard_seconds: float = 4.0
+    blackout_seconds: float = 600.0
+    no_auto_blackout: bool = False
+    mode: str = "group"
+    regression: str = "delta"
+    min_metered_std: float = 5.0
+    min_multiphase_watts: float = 500.0
+    colinearity: float = 0.95
+    ridge: float = 0.01
+    half_life_hours: float = 0.0
+    dimmer_upper_sigma: float = 1.0
+    dimmer_gamma: float = 1.0
+    test_fraction: float = 0.2
+    areas: str = ""
+    domains: str = "light,switch,humidifier,fan,climate,media_player"
+    use_ai_task: bool = False
+    ai_task_entity: str = ""
+
+
+class PowerEstimator:
+    """Backend-agnostic orchestrator for fitting, live room inference, and sensor sync."""
+
+    def __init__(
+        self,
+        ha: HAInterface,
+        store: ModelStore,
+        log_cb: Callable[[str], None] | None = None,
+    ):
+        self.ha = ha
+        self.store = store
+        self._log = log_cb or (lambda _msg: None)
+
+    def fit(
+        self,
+        config: FitConfig | None = None,
+        *,
+        now: dt.datetime | None = None,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run end-to-end discovery, history fetch, NNLS fitting, and persist the model."""
+        cfg = config or FitConfig()
+        if cfg.dimmer_upper_sigma < 0.0:
+            raise ValueError("dimmer_upper_sigma must be >= 0.")
+        if cfg.dimmer_gamma <= 0.0:
+            raise ValueError("dimmer_gamma must be > 0.")
+
+        domains = tuple(x.strip() for x in cfg.domains.split(",") if x.strip())
+        areas_filter = {x.strip().lower() for x in cfg.areas.split(",") if x.strip()} or None
+
+        self._log("Fetching entity list, area map, and linked automations...")
+        states = self.ha.get_states()
+        area_map = self.ha.get_area_map()
+        linked_groups = self.ha.get_linked_automation_groups(states)
+        ha_groups = extract_leaf_light_groups(states)
+        dimmable_ids = discover_dimmable_entities(states)
+        if linked_groups or ha_groups:
+            self._log(
+                f"Found {len(linked_groups)} automation-linked group(s) "
+                f"and {len(ha_groups)} HA leaf light group(s)."
+            )
+        states_by_id = {s.get("entity_id", ""): s for s in states}
+
+        end = now or dt.datetime.now(dt.timezone.utc)
+        start = end - dt.timedelta(hours=cfg.hours)
+        prefetched_history: dict[str, list[dict[str, Any]]] = {}
+
+        tot_arg = cfg.total_sensor.strip()
+        ph_arg = cfg.phase_sensors.strip()
+        if tot_arg.lower() == "auto" or ph_arg.lower() == "auto":
+            device_map = self.ha.get_device_map()
+            candidate_power_ids = discover_metered_power_sensors(states, "", [])
+            if candidate_power_ids:
+                self._log(
+                    f"Fetching history for {len(candidate_power_ids)} candidate power sensor(s) "
+                    "to verify meter topology..."
+                )
+                prefetched_history = self.ha.get_history(candidate_power_ids, start, end)
+            topo = discover_power_meter_topology(
+                states,
+                history_by_entity=prefetched_history,
+                device_map=device_map,
+            )
+            total_sensor = topo["total_sensor"] if tot_arg.lower() == "auto" else tot_arg
+            if ph_arg.lower() == "auto":
+                phase_sensors = topo["phase_sensors"]
+            elif ph_arg.lower() in ("none", ""):
+                phase_sensors = []
+            else:
+                phase_sensors = [x.strip() for x in ph_arg.split(",") if x.strip()]
+            meter_topology: dict[str, Any] = {
+                "topology": (
+                    topo["topology"]
+                    if ph_arg.lower() == "auto"
+                    else ("single" if not phase_sensors else f"{len(phase_sensors)}-channel")
+                ),
+                "total_sensor": total_sensor,
+                "phase_sensors": phase_sensors,
+                "description": (
+                    topo["description"]
+                    if (tot_arg.lower() == "auto" and ph_arg.lower() == "auto")
+                    else "Explicit override"
+                ),
+            }
+            if "verification" in topo and tot_arg.lower() == "auto" and ph_arg.lower() == "auto":
+                meter_topology["verification"] = topo["verification"]
+        else:
+            total_sensor = tot_arg
+            phase_sensors = (
+                []
+                if ph_arg.lower() in ("none", "")
+                else [x.strip() for x in ph_arg.split(",") if x.strip()]
+            )
+            n_ch = len(phase_sensors)
+            t_label = "single" if n_ch == 0 else ("2-phase" if n_ch == 2 else ("3-phase" if n_ch == 3 else "per-circuit"))
+            meter_topology = {
+                "topology": t_label,
+                "total_sensor": total_sensor,
+                "phase_sensors": phase_sensors,
+                "description": f"Configured {t_label} ({n_ch or 1} channel{'s' if (n_ch or 1) != 1 else ''})",
+            }
+
+        dep_vars = phase_sensors if phase_sensors else [total_sensor]
+        self._log(f"Detected meter topology: {meter_topology['topology']} — {meter_topology['description']}")
+        self._log(f"  Total/alignment sensor: {total_sensor}")
+        self._log(f"  Dependent variables ({len(dep_vars)}): {', '.join(dep_vars)}")
+
+        ms_arg = cfg.metered_sensors.strip()
+        if ms_arg.lower() == "auto":
+            metered_sensors = discover_metered_power_sensors(states, total_sensor, phase_sensors)
+        elif ms_arg.lower() in ("none", ""):
+            metered_sensors = []
+        else:
+            metered_sensors = [x.strip() for x in ms_arg.split(",") if x.strip() and x.strip() in states_by_id]
+        device_ids = discover_entity_ids(states, domains=domains, areas_filter=areas_filter, area_map=area_map)
+        self._log(
+            f"Tracking {len(device_ids)} controllable devices and {len(metered_sensors)} discovered metered "
+            f"power sensors across {cfg.hours:.1f}h of history."
+        )
+        if metered_sensors:
+            self._log(f"Metered power sensors: {', '.join(metered_sensors)}")
+
+        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + metered_sensors + device_ids))
+        remaining_ids = [
+            eid for eid in all_ids
+            if eid not in prefetched_history and not eid.startswith("virtual:")
+        ]
+        history_by_entity = dict(prefetched_history)
+        if remaining_ids:
+            history_by_entity.update(
+                self.ha.get_history(remaining_ids, start, end, progress_cb=progress_cb)
+            )
+
+        momentary_triggers: list[dict[str, Any]] = []
+        blackout_windows: list[tuple[float, float]] = []
+        if not cfg.no_auto_blackout:
+            momentary_triggers, blackout_windows = detect_momentary_power_triggers(
+                history_by_entity, device_ids, total_sensor,
+                blackout_seconds=cfg.blackout_seconds,
+            )
+            if momentary_triggers:
+                self._log("Auto-detected momentary high-power triggers (blacked out during training):")
+                for mt in momentary_triggers:
+                    self._log(
+                        f"  - {mt['entity_id']}: {mt['pulses']} pulse(s), "
+                        f"median jump +{mt['median_power_jump_w']:.0f} W "
+                        f"(blackout {mt['blackout_seconds']:.0f}s)"
+                    )
+
+        self._log("Aligning meter events and excluding transients...")
+        ts, X, y_phases, y_total, dstats, metered_power = build_event_dataset(
+            history_by_entity, device_ids, total_sensor, phase_sensors,
+            guard_seconds=cfg.guard_seconds,
+            metered_sensors=metered_sensors,
+            blackout_windows=blackout_windows,
+        )
+        history_span = summarize_history_span(ts, cfg.hours)
+        self._log(f"Dataset stats: {json.dumps(dstats)}")
+        span_warn = format_history_span_warning(history_span)
+        if span_warn:
+            self._log(span_warn)
+
+        X_feat, groups, unobserved = build_features(
+            X, device_ids, area_map, mode=cfg.mode, colinearity_threshold=cfg.colinearity,
+            timestamps=ts, cluster_on="delta" if cfg.regression == "delta" else "level",
+            linked_groups=linked_groups,
+            ha_groups=ha_groups,
+            dimmable_ids=dimmable_ids,
+        )
+        rec_dim = sum(bool(g.brightness_members) and not g.unrecorded_brightness for g in groups)
+        unrec_dim = sum(g.unrecorded_brightness for g in groups)
+        self._log(
+            f"Active features: {len(groups)} (colinear groups: {sum(g.is_colinear_group for g in groups)}, "
+            f"dimmable: {rec_dim + unrec_dim} [{rec_dim} recorded, {unrec_dim} unrecorded], "
+            f"unobserved constant devices: {len(unobserved)})"
+        )
+
+        ai_priors: dict[str, dict[str, Any]] = {}
+        if cfg.use_ai_task:
+            ai_entity = cfg.ai_task_entity or discover_ai_task_entity(states)
+            if ai_entity:
+                self._log(f"Requesting power priors from HA ai_task entity: {ai_entity}...")
+                ents = [
+                    (
+                        eid,
+                        str(((states_by_id.get(eid) or {}).get("attributes") or {}).get("friendly_name") or eid),
+                        area_map.get(eid, "Unassigned"),
+                    )
+                    for eid in device_ids
+                ]
+                ai_priors = self.ha.get_ai_task_priors(ents, ai_entity)
+                self._log(
+                    f"Received {len(ai_priors)} ai_task priors (falling back to local heuristic for others)."
+                )
+            else:
+                self._log("No available ai_task.* entity found; using local heuristic priors.")
+        priors_map = build_priors_map(device_ids, states_by_id, area_map, ai_priors=ai_priors)
+        attach_group_priors(groups, priors_map)
+
+        fit = fit_nnls_model(
+            X_feat, groups, y_phases, y_total, phase_sensors,
+            ridge=cfg.ridge, test_fraction=cfg.test_fraction,
+            metered_power=metered_power,
+            min_metered_std=cfg.min_metered_std,
+            regression=cfg.regression,
+            timestamps=ts,
+            min_multiphase_watts=cfg.min_multiphase_watts,
+            half_life_hours=cfg.half_life_hours,
+            dimmer_upper_sigma=cfg.dimmer_upper_sigma,
+        )
+
+        metered_consumers = build_metered_consumers_summary(
+            metered_sensors, metered_power, states_by_id, area_map, fit,
+        )
+
+        model = {
+            "updated_at": end.isoformat(),
+            "total_sensor": total_sensor,
+            "phase_sensors": phase_sensors,
+            "meter_topology": meter_topology,
+            "metered_sensors": metered_sensors,
+            "hours": cfg.hours,
+            "history_span": history_span,
+            "guard_seconds": cfg.guard_seconds,
+            "mode": cfg.mode,
+            "regression": fit["regression"],
+            "colinearity_threshold": cfg.colinearity,
+            "ridge": cfg.ridge,
+            "dimmer_upper_sigma": cfg.dimmer_upper_sigma,
+            "dimmer_gamma": cfg.dimmer_gamma,
+            "dataset_stats": dstats,
+            "fit": fit,
+            "baseline_total": fit["baseline_total"],
+            "baseline_by_phase": fit["baseline_by_phase"],
+            "metered_consumers": metered_consumers,
+            "momentary_triggers": momentary_triggers,
+            "member_areas": {eid: area_map.get(eid, "Unassigned") for eid in device_ids},
+            "features": [asdict(g) for g in sorted(groups, key=lambda x: -x.watts_total)],
+            "unobserved_devices": unobserved,
+        }
+        self.store.save(model)
+        return model
+
+    def _require_model(self, model: dict[str, Any] | None) -> dict[str, Any]:
+        if model is not None:
+            return model
+        loaded = self.store.load()
+        if loaded is None:
+            raise FileNotFoundError("No saved power-estimator model found in store.")
+        return loaded
+
+    def estimate_current_rooms(
+        self,
+        model: dict[str, Any] | None = None,
+        states: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Compute live room-by-room power estimates from the saved model and current HA states."""
+        m = self._require_model(model)
+        st_list = states if states is not None else self.ha.get_states()
+        states_by_id = {s.get("entity_id", ""): s for s in st_list}
+        return estimate_current_room_power(m, states_by_id)
+
+    def sync_sensors(
+        self,
+        model: dict[str, Any] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, list[str]]:
+        """Sync/refresh derived power sensors in Home Assistant using the saved model."""
+        m = self._require_model(model)
+        return self.ha.sync_sensors(m, dry_run=dry_run)
+
+    def remove_sensors(
+        self,
+        model: dict[str, Any] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, list[str]]:
+        """Delete derived Template helper sensors from Home Assistant."""
+        m = model if model is not None else self.store.load()
+        return self.ha.remove_sensors(model=m, dry_run=dry_run)
+
+    def suggest_toggles(self, model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Rank active-learning toggles from the saved model."""
+        m = self._require_model(model)
+        return suggest_active_learning_toggles(m)
+
+    def run_audit(
+        self,
+        model: dict[str, Any] | None = None,
+        *,
+        hours: float | None = None,
+        kwh_rate: float | None = None,
+        use_ai: bool = False,
+        ai_task_entity: str = "",
+        now: dt.datetime | None = None,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run a deterministic energy audit (plus optional HA `ai_task` coaching) on the saved model."""
+        m = self._require_model(model)
+        ha_config = self.ha.get_config()
+        end = now or dt.datetime.now(dt.timezone.utc)
+        lookback_h = float(hours if hours is not None else (m.get("hours") or 168.0))
+        start = end - dt.timedelta(hours=lookback_h)
+
+        # Collect only the entities needed for the audit (total meter + active feature members + metered consumers)
+        ent_ids: list[str] = []
+        tot_s = str(m.get("total_sensor") or "")
+        if tot_s and not tot_s.startswith("virtual:"):
+            ent_ids.append(tot_s)
+        for mc in m.get("metered_consumers") or []:
+            eid = str(mc.get("entity_id") or "")
+            if eid:
+                ent_ids.append(eid)
+        for feat in m.get("features") or []:
+            if float(feat.get("watts_total") or 0.0) >= 1.0:
+                members = list(feat.get("members") or [])
+                if members:
+                    ent_ids.append(members[0])
+        ent_ids = list(dict.fromkeys(ent_ids))
+        hist = self.ha.get_history(ent_ids, start, end, progress_cb=progress_cb) if ent_ids else {}
+
+        audit = build_energy_audit(m, hist, ha_config=ha_config, kwh_rate=kwh_rate, now=end)
+        if use_ai:
+            states = self.ha.get_states()
+            ai_ent = ai_task_entity or discover_ai_task_entity(states)
+            if ai_ent:
+                self._log(f"Requesting AI energy-saving recommendations from {ai_ent}...")
+                prompt = build_ai_audit_prompt(audit)
+                advice = self.ha.run_ai_energy_audit(prompt, ai_ent)
+                audit["ai_task_entity"] = ai_ent
+                audit["ai_advice"] = advice
+            else:
+                self._log("No available ai_task.* entity found; skipping AI energy coach.")
+        return audit

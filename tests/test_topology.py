@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Unit tests for power_estimator.topology."""
+
+from __future__ import annotations
+
+import datetime as dt
+import unittest
+import numpy as np
+
+import power_estimator as pnf
+
+
+class TestPowerTopology(unittest.TestCase):
+    def test_discover_metered_power_sensors(self) -> None:
+        states = [
+            {"entity_id": "sensor.power_clamp_meter_power", "state": "500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.power_clamp_meter_power_a", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.fridge_watts", "state": "28", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.oven_kw", "state": "1.2", "attributes": {"device_class": "power", "unit_of_measurement": "kW"}},
+            {"entity_id": "sensor.plug1_power", "state": "5.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.plug1_instantaneous_demand", "state": "5.0", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.oven_offline", "state": "unavailable", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.plug_energy", "state": "57.3", "attributes": {"device_class": "energy", "unit_of_measurement": "kWh"}},
+            {"entity_id": "sensor.plug_pf", "state": "0.95", "attributes": {"device_class": "power_factor", "unit_of_measurement": "%"}},
+            {"entity_id": "sensor.kitchen_estimated_power", "state": "120", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.estimated_total_power", "state": "500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ]
+        found = pnf.discover_metered_power_sensors(
+            states,
+            "sensor.power_clamp_meter_power",
+            ["sensor.power_clamp_meter_power_a"],
+        )
+        self.assertEqual(found, ["sensor.fridge_watts", "sensor.oven_kw", "sensor.plug1_power"])
+
+    def test_extract_leaf_light_groups_keeps_lagged_planet_together(self) -> None:
+        states = [
+            {"entity_id": "light.planets", "attributes": {"entity_id": ["light.planet_mars", "light.planet_neptune"]}},
+            {"entity_id": "light.living_room_lights", "attributes": {"entity_id": ["light.planets", "light.other"]}},
+        ]
+        leaf = pnf.extract_leaf_light_groups(states)
+        self.assertEqual(leaf, [["light.planet_mars", "light.planet_neptune"]])
+
+        # Neptune lags Mars by 1 meter tick on transitions -> dX corr drops, level corr stays > 0.9
+        n = 100
+        t = np.arange(n, dtype=float) * 8.0
+        mars = np.zeros(n)
+        neptune = np.zeros(n)
+        for s_on, s_off in [(10, 40), (60, 90)]:
+            mars[s_on:s_off] = 1.0
+            neptune[s_on + 1 : s_off] = 1.0  # 1-sample lag
+        X = np.column_stack([mars, neptune])
+        _, groups, _ = pnf.build_features(
+            X, ["light.planet_mars", "light.planet_neptune"],
+            {"light.planet_mars": "Living Room", "light.planet_neptune": "Living Room"},
+            mode="group", colinearity_threshold=0.95, timestamps=t, cluster_on="delta",
+            ha_groups=leaf, ha_group_min_corr=0.80,
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].members, ["light.planet_mars", "light.planet_neptune"])
+
+    def test_discover_dimmable_entities_and_unrecorded_brightness_flags(self) -> None:
+        states = [
+            {"entity_id": "light.pendant", "state": "off", "attributes": {"supported_color_modes": ["brightness"]}},
+            {"entity_id": "light.planet_mars", "state": "on", "attributes": {"supported_color_modes": ["color_temp", "xy"], "brightness": 254}},
+            {"entity_id": "light.wled", "state": "on", "attributes": {"supported_color_modes": ["rgb"]}},
+            {"entity_id": "light.legacy_dim", "state": "on", "attributes": {"brightness": 120}},
+            {"entity_id": "light.hallway", "state": "off", "attributes": {"supported_color_modes": ["onoff"]}},
+            {"entity_id": "light.unknown_mode", "state": "off", "attributes": {"supported_color_modes": ["unknown"]}},
+            {"entity_id": "switch.fan", "state": "on", "attributes": {"supported_color_modes": ["brightness"]}},
+        ]
+        dimmable = pnf.discover_dimmable_entities(states)
+        self.assertEqual(dimmable, {"light.pendant", "light.planet_mars", "light.wled", "light.legacy_dim"})
+
+        # Binary 0/1 history (HA >= 2024.8 omitted brightness) + live dimmable_ids
+        sw = np.array([0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0])
+        hall = np.array([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+        X = np.column_stack([sw, sw, hall])
+        eids = ["light.pendant", "light.pendant_switch", "light.hallway"]
+        areas = {"light.pendant": "Living Room", "light.pendant_switch": "Living Room", "light.hallway": "Hallway"}
+        _, groups, _ = pnf.build_features(
+            X, eids, areas, mode="group", colinearity_threshold=0.95, dimmable_ids=dimmable
+        )
+        by_area = {g.area: g for g in groups}
+        self.assertEqual(by_area["Living Room"].brightness_members, ["light.pendant"])
+        self.assertTrue(by_area["Living Room"].unrecorded_brightness)
+        self.assertEqual(by_area["Hallway"].brightness_members, [])
+        self.assertFalse(by_area["Hallway"].unrecorded_brightness)
+
+        # When history DOES contain varying brightness, unrecorded_brightness stays False
+        dim_hist = np.array([0.0, 0.0, 0.25, 0.6, 1.0, 0.4, 0.0])
+        X_rec = np.column_stack([dim_hist, hall])
+        _, groups_rec, _ = pnf.build_features(
+            X_rec, ["light.pendant", "light.hallway"], areas, mode="group", dimmable_ids=dimmable
+        )
+        pendant_rec = [g for g in groups_rec if g.name == "light.pendant"][0]
+        self.assertEqual(pendant_rec.brightness_members, ["light.pendant"])
+        self.assertFalse(pendant_rec.unrecorded_brightness)
+
+    def test_discover_power_meter_topology_all_four_layouts(self) -> None:
+        def _pwr(eid: str, w: str = "100.0") -> dict:
+            return {
+                "entity_id": eid,
+                "state": w,
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            }
+
+        # 1. Single whole-house meter
+        t_single = pnf.discover_power_meter_topology([
+            _pwr("sensor.fridge_power", "50"),
+            _pwr("sensor.whole_house_grid_power", "600"),
+        ])
+        self.assertEqual(t_single["topology"], "single")
+        self.assertEqual(t_single["total_sensor"], "sensor.whole_house_grid_power")
+        self.assertEqual(t_single["phase_sensors"], [])
+
+        # 2. 2-phase split-phase (US 120/240V)
+        t_2ph = pnf.discover_power_meter_topology([
+            _pwr("sensor.shelly_em_power", "900"),
+            _pwr("sensor.shelly_em_power_a", "400"),
+            _pwr("sensor.shelly_em_power_b", "500"),
+            _pwr("sensor.fridge_power", "60"),
+        ])
+        self.assertEqual(t_2ph["topology"], "2-phase")
+        self.assertEqual(t_2ph["total_sensor"], "sensor.shelly_em_power")
+        self.assertEqual(t_2ph["phase_sensors"], ["sensor.shelly_em_power_a", "sensor.shelly_em_power_b"])
+
+        # 3. 3-phase (commercial 208V) — matches user's real house incl. unrelated smart_* plugs
+        t_3ph = pnf.discover_power_meter_topology([
+            _pwr("sensor.power_clamp_meter_power", "800"),
+            _pwr("sensor.power_clamp_meter_power_a", "100"),
+            _pwr("sensor.power_clamp_meter_power_b", "200"),
+            _pwr("sensor.power_clamp_meter_power_c", "500"),
+            _pwr("sensor.fridge_watts", "55"),
+            _pwr("sensor.kitchen_oven_contactor_power", "24"),
+            _pwr("sensor.smart_outdoor_plug_in_dimmer_power", "0"),
+            _pwr("sensor.smart_plug_4_zigbee_router_power", "2"),
+            _pwr("sensor.smart_plug_zigbee_router_third_reality_power", "0"),
+            _pwr("sensor.smart_wi_fi_plug_power", "0"),
+        ])
+        self.assertEqual(t_3ph["topology"], "3-phase")
+        self.assertEqual(t_3ph["total_sensor"], "sensor.power_clamp_meter_power")
+        self.assertEqual(
+            t_3ph["phase_sensors"],
+            [
+                "sensor.power_clamp_meter_power_a",
+                "sensor.power_clamp_meter_power_b",
+                "sensor.power_clamp_meter_power_c",
+            ],
+        )
+
+        # 4. Per-circuit monitor (>=4 circuits sharing prefix)
+        circuits = [_pwr(f"sensor.emporia_vue_c{i}_power", "40") for i in range(1, 7)]
+        circuits.append(_pwr("sensor.emporia_vue_total_power", "240"))
+        circuits.append(_pwr("sensor.fridge_watts", "55"))
+        t_circ = pnf.discover_power_meter_topology(circuits)
+        self.assertEqual(t_circ["topology"], "per-circuit")
+        self.assertEqual(t_circ["total_sensor"], "sensor.emporia_vue_total_power")
+        self.assertEqual(len(t_circ["phase_sensors"]), 6)
+        self.assertNotIn("sensor.emporia_vue_total_power", t_circ["phase_sensors"])
+        self.assertNotIn("sensor.fridge_watts", t_circ["phase_sensors"])
+
+        # No power sensors raises a clear ValueError
+        with self.assertRaises(ValueError):
+            pnf.discover_power_meter_topology([{"entity_id": "light.hall", "state": "on", "attributes": {}}])
+
+    def test_discover_power_meter_topology_from_history_and_device_map(self) -> None:
+        rng = np.random.default_rng(123)
+        n = 120
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        ts_iso = [(t0 + dt.timedelta(minutes=i)).isoformat() for i in range(n)]
+
+        def _make(series_dict: dict[str, np.ndarray]):
+            states, hist = [], {}
+            for eid, arr in series_dict.items():
+                states.append({
+                    "entity_id": eid,
+                    "state": f"{float(arr[-1]):.2f}",
+                    "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+                })
+                hist[eid] = [
+                    {
+                        "entity_id": eid,
+                        "state": f"{float(v):.2f}",
+                        "last_changed": ts_iso[i],
+                        "attributes": {"unit_of_measurement": "W"},
+                    }
+                    for i, v in enumerate(arr)
+                ]
+            return states, hist
+
+        # 1. Per-circuit monitor with ZERO shared prefix + nested sub-panel + small constant rack + noise
+        c_hvac = 50.0 + 1200.0 * (rng.random(n) < 0.35)
+        c_kitchen = 80.0 + 400.0 * (rng.random(n) < 0.25)
+        c_lights = 30.0 + 200.0 * (rng.random(n) < 0.5)
+        c_rack = 35.0 + rng.normal(0.0, 0.5, n)
+        c_garage = 15.0 + 150.0 * (rng.random(n) < 0.2)
+        subpanel = c_hvac + c_kitchen + c_lights + c_rack
+        total = subpanel + c_garage + rng.normal(0.0, 2.0, n)
+        s1, h1 = _make({
+            "sensor.grid_import_watts": total,
+            "sensor.main_subpanel_watts": subpanel,
+            "sensor.hvac_compressor": c_hvac,
+            "sensor.kitchen_outlets": c_kitchen,
+            "sensor.upstairs_lighting": c_lights,
+            "sensor.network_rack_ups": c_rack,
+            "sensor.detached_garage": c_garage,
+        })
+        t1 = pnf.discover_power_meter_topology(s1, history_by_entity=h1)
+        self.assertEqual(t1["topology"], "per-circuit")
+        self.assertEqual(t1["total_sensor"], "sensor.grid_import_watts")
+        self.assertEqual(
+            t1["phase_sensors"],
+            [
+                "sensor.detached_garage",
+                "sensor.hvac_compressor",
+                "sensor.kitchen_outlets",
+                "sensor.network_rack_ups",
+                "sensor.upstairs_lighting",
+            ],
+        )
+        self.assertGreater(t1["verification"]["r2"], 0.99)
+
+        # 2. 3-phase with arbitrary names + smart plugs + duplicate instantaneous_demand on same device
+        pa = 100.0 + 300.0 * (rng.random(n) < 0.4)
+        pb = 80.0 + 250.0 * (rng.random(n) < 0.3)
+        pc = 150.0 + 500.0 * (rng.random(n) < 0.5)
+        plug_fridge = 5.0 + 95.0 * (rng.random(n) < 0.4)
+        s2, h2 = _make({
+            "sensor.house_mains": pa + pb + pc,
+            "sensor.red_line": pa,
+            "sensor.black_line": pb,
+            "sensor.blue_line": pc,
+            "sensor.smart_plug_fridge_power": plug_fridge,
+            "sensor.smart_plug_fridge_instantaneous_demand": plug_fridge + rng.normal(0.0, 0.2, n),
+        })
+        dev2 = {
+            "sensor.house_mains": "dev_meter",
+            "sensor.red_line": "dev_meter",
+            "sensor.black_line": "dev_meter",
+            "sensor.blue_line": "dev_meter",
+            "sensor.smart_plug_fridge_power": "dev_fridge",
+            "sensor.smart_plug_fridge_instantaneous_demand": "dev_fridge",
+        }
+        t2 = pnf.discover_power_meter_topology(s2, history_by_entity=h2, device_map=dev2)
+        self.assertEqual(t2["topology"], "3-phase")
+        self.assertEqual(t2["total_sensor"], "sensor.house_mains")
+        self.assertEqual(t2["phase_sensors"], ["sensor.black_line", "sensor.blue_line", "sensor.red_line"])
+
+        # 3. 2-phase split-phase WITHOUT a separate total sensor (grouped by device_id)
+        l1 = 120.0 + 400.0 * (rng.random(n) < 0.4)
+        l2 = 150.0 + 350.0 * (rng.random(n) < 0.4)
+        s3, h3 = _make({
+            "sensor.panel_leg_left": l1,
+            "sensor.panel_leg_right": l2,
+            "sensor.fridge_plug": plug_fridge,
+        })
+        dev3 = {
+            "sensor.panel_leg_left": "dev_em",
+            "sensor.panel_leg_right": "dev_em",
+            "sensor.fridge_plug": "dev_fridge",
+        }
+        t3 = pnf.discover_power_meter_topology(s3, history_by_entity=h3, device_map=dev3)
+        self.assertEqual(t3["topology"], "2-phase")
+        self.assertEqual(t3["phase_sensors"], ["sensor.panel_leg_left", "sensor.panel_leg_right"])
+        self.assertEqual(t3["verification"]["method"], "history_device_group")
+
+        # 4. Single whole-house meter + sub-meters
+        s4, h4 = _make({
+            "sensor.utility_smart_meter": pa + pb + pc,
+            "sensor.fridge_plug": plug_fridge,
+            "sensor.tv_plug": 5.0 + 120.0 * (rng.random(n) < 0.3),
+        })
+        t4 = pnf.discover_power_meter_topology(s4, history_by_entity=h4)
+        self.assertEqual(t4["topology"], "single")
+        self.assertEqual(t4["total_sensor"], "sensor.utility_smart_meter")
+        self.assertEqual(t4["phase_sensors"], [])
+
+        # 5. Negative: only independent smart plugs (no whole-house meter) -> ValueError
+        s5, h5 = _make({
+            "sensor.fridge_plug": 5.0 + 100.0 * (rng.random(n) < 0.4),
+            "sensor.dishwasher_plug": 1400.0 * (rng.random(n) < 0.15),
+            "sensor.tv_plug": 120.0 * (rng.random(n) < 0.3),
+        })
+        with self.assertRaises(ValueError):
+            pnf.discover_power_meter_topology(s5, history_by_entity=h5)
+
+        # 6. Negative: lone intermittent appliance (off > 50% of time) -> ValueError
+        s6, h6 = _make({
+            "sensor.aircon_power": 900.0 * (rng.random(n) < 0.2),
+        })
+        with self.assertRaises(ValueError):
+            pnf.discover_power_meter_topology(s6, history_by_entity=h6)
+
+        # 7. Partial-panel per-circuit monitor (5 clamped circuits covering ~80% of T,
+        #    no Balance sensor) -> per-circuit with synthesized virtual:unmonitored channel
+        unmon = 120.0 + 180.0 * (rng.random(n) < 0.3)
+        c1 = 60.0 + 900.0 * (rng.random(n) < 0.35)
+        c2 = 80.0 + 400.0 * (rng.random(n) < 0.3)
+        c3 = 50.0 + 300.0 * (rng.random(n) < 0.4)
+        c4 = 40.0 + 250.0 * (rng.random(n) < 0.35)
+        c5 = 30.0 + 200.0 * (rng.random(n) < 0.45)
+        tot_part = c1 + c2 + c3 + c4 + c5 + unmon
+        s7, h7 = _make({
+            "sensor.mains_total": tot_part,
+            "sensor.breaker_hvac": c1,
+            "sensor.breaker_kitchen": c2,
+            "sensor.breaker_living": c3,
+            "sensor.breaker_office": c4,
+            "sensor.breaker_laundry": c5,
+        })
+        t7 = pnf.discover_power_meter_topology(s7, history_by_entity=h7)
+        self.assertEqual(t7["topology"], "per-circuit")
+        self.assertEqual(t7["total_sensor"], "sensor.mains_total")
+        self.assertIn(pnf.VIRTUAL_UNMONITORED_CHANNEL, t7["phase_sensors"])
+        self.assertEqual(t7["verification"]["method"], "history_partial_panel")
+        self.assertEqual(len(t7["phase_sensors"]), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

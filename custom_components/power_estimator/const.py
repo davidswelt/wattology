@@ -1,0 +1,28 @@
+"""Constants for the Power Estimator Home Assistant integration."""
+
+from __future__ import annotations
+
+DOMAIN = "power_estimator"
+PLATFORMS: tuple[str, ...] = ("sensor", "button")
+
+STORAGE_VERSION = 1
+STORAGE_KEY_PREFIX = f"{DOMAIN}_model"
+
+# Configuration & Options keys (all optional — zero-conf defaults work out of the box)
+CONF_TOTAL_SENSOR = "total_sensor"
+CONF_PHASE_SENSORS = "phase_sensors"
+CONF_HOURS = "hours"
+CONF_REFIT_INTERVAL_HOURS = "refit_interval_hours"
+CONF_DOMAINS = "domains"
+CONF_HALF_LIFE_HOURS = "half_life_hours"
+CONF_DIMMER_GAMMA = "dimmer_gamma"
+CONF_KWH_RATE = "kwh_rate"
+
+# Zero-conf defaults
+DEFAULT_TOTAL_SENSOR = "auto"
+DEFAULT_PHASE_SENSORS = "auto"
+DEFAULT_HOURS = 168.0
+DEFAULT_REFIT_INTERVAL_HOURS = 24.0
+DEFAULT_DOMAINS = "light,switch,humidifier,fan,climate,media_player"
+DEFAULT_HALF_LIFE_HOURS = 0.0
+DEFAULT_DIMMER_GAMMA = 1.0

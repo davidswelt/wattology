@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+*~
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Local CLI outputs (personal house data — never commit)
+nnls_model.json
+room_power_estimates_nnls.yaml
+*.audit.json

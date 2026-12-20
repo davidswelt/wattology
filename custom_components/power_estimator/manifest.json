@@ -1,0 +1,13 @@
+{
+  "domain": "power_estimator",
+  "name": "Power Estimator",
+  "codeowners": ["@davidswelt"],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/davidswelt/ha-power-estimator",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/davidswelt/ha-power-estimator/issues",
+  "requirements": ["numpy>=1.24.0"],
+  "version": "0.1.0"
+}

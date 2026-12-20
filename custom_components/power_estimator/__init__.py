@@ -1,0 +1,50 @@
+"""Power Estimator Home Assistant integration entry point (zero-conf startup)."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+from .const import DOMAIN, PLATFORMS
+
+if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+
+_LOGGER = logging.getLogger(__name__)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up Power Estimator from a config entry with instant persisted boot."""
+    from .coordinator import PowerEstimatorCoordinator
+
+    coordinator = PowerEstimatorCoordinator(hass, entry)
+
+    # 1. Load persisted model immediately so sensors have values at boot without waiting.
+    has_saved = await coordinator.async_load_persisted()
+
+    # 2. If no model has been saved yet, run an initial fit (cold-start safe);
+    #    otherwise schedule a background refresh so HA startup is never slowed down.
+    if not has_saved:
+        await coordinator.async_refresh()
+    else:
+        hass.async_create_task(coordinator.async_request_refresh())
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a Power Estimator config entry."""
+    unload_ok = await hass.config_entries.async_unload_entry_platforms(entry, PLATFORMS)
+    if unload_ok:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    return unload_ok
+
+
+async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload Power Estimator when options change."""
+    await hass.config_entries.async_reload(entry.entry_id)
