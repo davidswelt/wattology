@@ -277,7 +277,7 @@ def render_long_term_energy_svg(
 
     pad_l = 56.0
     pad_r = 54.0 if has_temp else 22.0
-    pad_t = 58.0
+    pad_t = 74.0
     pad_b = 52.0
     cw = width - pad_l - pad_r
     ch = height - pad_t - pad_b

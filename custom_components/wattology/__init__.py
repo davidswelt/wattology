@@ -34,10 +34,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # 3. Auto-create the sidebar Wattology dashboard once entities are registered (non-fatal).
+    # 3. Auto-create the sidebar Wattology dashboard once entities are registered,
+    #    and refresh it automatically if a subsequent refit changes meter topology/phases.
+    def _topo_sig() -> tuple[str, tuple[str, ...]] | None:
+        m = coordinator.model
+        if not m:
+            return None
+        topo = str((m.get("meter_topology") or {}).get("topology") or "")
+        phases = tuple(str(p) for p in (m.get("phase_sensors") or []))
+        return (topo, phases)
+
+    last_sig = _topo_sig()
     hass.async_create_task(
         async_ensure_wattology_dashboard(hass, coordinator, entry.entry_id, force_update=False)
     )
+
+    def _on_coord_topology_change() -> None:
+        nonlocal last_sig
+        new_sig = _topo_sig()
+        if new_sig is not None and new_sig != last_sig:
+            last_sig = new_sig
+            hass.async_create_task(
+                async_ensure_wattology_dashboard(hass, coordinator, entry.entry_id, force_update=True)
+            )
+
+    entry.async_on_unload(coordinator.async_add_listener(_on_coord_topology_change))
 
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True

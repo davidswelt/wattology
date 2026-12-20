@@ -315,6 +315,50 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(t7["verification"]["method"], "history_partial_panel")
         self.assertEqual(len(t7["phase_sensors"]), 6)
 
+        # 8. Asynchronous staggered-timestamp 3-phase clamp meter (Total and A/B/C
+        #    report 0.5-1.5s apart during 3000W jumps) -> still detected as 3-phase!
+        n8 = 120
+        pa8 = np.full(n8, 120.0)
+        pb8 = np.full(n8, 180.0)
+        pc8 = np.full(n8, 220.0)
+        # 4 large 3000W oven pulses across phases A+B
+        for start in (20, 50, 80, 100):
+            pa8[start : start + 8] += 1500.0
+            pb8[start : start + 8] += 1500.0
+        tot8 = pa8 + pb8 + pc8
+
+        def _staggered(eid: str, vals: np.ndarray, offset_s: float) -> list[dict]:
+            return [
+                {
+                    "entity_id": eid,
+                    "state": f"{float(v):.1f}",
+                    "last_changed": (t0 + dt.timedelta(seconds=30 * i + offset_s)).isoformat(),
+                    "attributes": {"unit_of_measurement": "W"},
+                }
+                for i, v in enumerate(vals)
+            ]
+
+        s8 = [
+            {"entity_id": eid, "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for eid in (
+                "sensor.clamp_power",
+                "sensor.clamp_power_a",
+                "sensor.clamp_power_b",
+                "sensor.clamp_power_c",
+            )
+        ]
+        h8 = {
+            "sensor.clamp_power": _staggered("sensor.clamp_power", tot8, 0.0),
+            "sensor.clamp_power_a": _staggered("sensor.clamp_power_a", pa8, 0.6),
+            "sensor.clamp_power_b": _staggered("sensor.clamp_power_b", pb8, 1.1),
+            "sensor.clamp_power_c": _staggered("sensor.clamp_power_c", pc8, 1.6),
+        }
+        dev8 = {eid["entity_id"]: "dev_clamp_async" for eid in s8}
+        t8 = pnf.discover_power_meter_topology(s8, history_by_entity=h8, device_map=dev8)
+        self.assertEqual(t8["topology"], "3-phase")
+        self.assertEqual(t8["total_sensor"], "sensor.clamp_power")
+        self.assertEqual(len(t8["phase_sensors"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

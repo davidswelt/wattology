@@ -244,11 +244,23 @@ def _discover_topology_from_history(
             return False, 0.0, float("inf")
         s = Y[:, chan_idxs].sum(axis=1)
         diff = target_y - s
-        ss_res = float(np.sum(diff * diff))
-        ss_tot = float(np.sum((target_y - float(np.mean(target_y))) ** 2))
-        r2 = (1.0 - ss_res / ss_tot) if ss_tot > 1e-6 else (1.0 if ss_res < 1.0 else 0.0)
-        med_err = float(np.median(np.abs(diff)))
+        abs_diff = np.abs(diff)
+        med_err = float(np.median(abs_diff))
         med_y = max(float(np.median(np.abs(target_y))), 1.0)
+        # Trim the top 5% largest |diff| samples before computing R^2 so
+        # asynchronous staggered-timestamp meters (where Total and A/B/C report
+        # 0.5-2s apart during a 3000W appliance jump) don't fail R^2.
+        if len(diff) >= 20:
+            q95 = float(np.percentile(abs_diff, 95))
+            keep = abs_diff <= max(q95, 1e-6)
+            t_eval = target_y[keep]
+            d_eval = diff[keep]
+        else:
+            t_eval = target_y
+            d_eval = diff
+        ss_res = float(np.sum(d_eval * d_eval))
+        ss_tot = float(np.sum((t_eval - float(np.mean(t_eval))) ** 2))
+        r2 = (1.0 - ss_res / ss_tot) if ss_tot > 1e-6 else (1.0 if ss_res < 1.0 else 0.0)
         ok = (r2 >= min_r2) and (med_err <= max_abs_err or (med_err / med_y) <= max_rel_err)
         return ok, r2, med_err
 
