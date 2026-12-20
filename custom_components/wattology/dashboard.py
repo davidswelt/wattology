@@ -276,7 +276,24 @@ def build_wattology_dashboard_config(
         "{% endif -%}\n"
         f"{{% set b_p_str = (b_p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id={base_power})' -%}}\n"
         "| Baseline | {{ b_p_str }} | {{ b_e_str }} |\n"
-        f"| **Total** | **{{{{ ns.sum_p | round(0) | int }}}}\u00a0W**\u00a0[↗](/history?entity_id={est_total}) | **{{{{ ns.sum_e | round(3) }}}}\u00a0kWh** |"
+        f"| **Total** | **{{{{ ns.sum_p | round(0) | int }}}}\u00a0W**\u00a0[↗](/history?entity_id={est_total}) | **{{{{ ns.sum_e | round(3) }}}}\u00a0kWh** |\n\n"
+        f"{{% set st = states['{status_id}'] -%}}\n"
+        "{% if st is not none -%}\n"
+        "{% if st.state == 'learning' -%}\n"
+        "_⏳ Learning power loads from history..._\n"
+        "{% elif st.state == 'warming_up' -%}\n"
+        "_⏳ Waiting for enough history to estimate loads..._\n"
+        "{% else -%}\n"
+        "{% set upd = st.attributes.get('updated_at') -%}\n"
+        "{% set upd_str = as_timestamp(upd) | timestamp_custom('%b %-d, %-I:%M %p') if upd else '' -%}\n"
+        "Model"
+        "{% if upd_str %} updated {{ upd_str }}{% endif %}"
+        "{% if st.attributes.get('topology') %} · {{ st.attributes.get('topology') }}{% endif %}"
+        "{% if st.attributes.get('active_features') %} · {{ st.attributes.get('active_features') }} loads{% endif %}"
+        "{% if st.attributes.get('test_r2') is not none %} · R²\u00a0{{ st.attributes.get('test_r2') | round(2) }}{% endif %}"
+        "{% if st.attributes.get('test_mae_w') is not none %} · ±{{ st.attributes.get('test_mae_w') | round(0) | int }}\u00a0W{% endif %}\n"
+        "{% endif -%}\n"
+        "{% endif -%}"
     )
     sections.append({
         "type": "grid",
@@ -286,6 +303,16 @@ def build_wattology_dashboard_config(
                 "heading": "Rooms",
                 "heading_style": "title",
                 "badges": [
+                    {
+                        "type": "button",
+                        "text": "Learn Loads",
+                        "icon": "mdi:auto-fix",
+                        "tap_action": {
+                            "action": "perform-action",
+                            "perform_action": "button.press",
+                            "target": {"entity_id": refit_btn},
+                        },
+                    },
                     {
                         "type": "button",
                         "text": "Reset All",
@@ -298,7 +325,7 @@ def build_wattology_dashboard_config(
                                 "text": "Reset all cumulative room and baseline energy totals to 0 kWh?"
                             },
                         },
-                    }
+                    },
                 ],
             },
             {
@@ -379,16 +406,24 @@ def build_wattology_dashboard_config(
         "_Waiting for long-term statistics from Home Assistant recorder..._\n"
         "{% endif -%}\n"
         "{% if st is not none -%}\n"
-        "\n**Model:** {{ st.attributes.get('topology_description') or st.state }}"
-        "{% if st.attributes.get('test_r2') is not none %} · R² = {{ st.attributes.get('test_r2') | round(2) }}{% endif %}"
-        "{% if st.attributes.get('test_mae_w') is not none %} · MAE = {{ st.attributes.get('test_mae_w') | round(1) }} W{% endif %}"
-        "{% if st.attributes.get('active_features') %} · {{ st.attributes.get('active_features') }} active loads{% endif %}\n"
+        "{% if st.attributes.get('audit_running') -%}\n"
+        "\n_⏳ Running energy audit..._\n"
+        "{% else -%}\n"
         "{% set findings = st.attributes.get('audit_top_findings') or [] -%}\n"
+        "{% set sym = st.attributes.get('audit_currency_symbol') or '$' -%}\n"
+        "{% set aud_upd = st.attributes.get('audit_updated_at') -%}\n"
+        "{% set aud_str = as_timestamp(aud_upd) | timestamp_custom('%b %-d, %-I:%M %p') if aud_upd else '' -%}\n"
         "{% if findings -%}\n"
-        "\n**Top Audit Findings:**\n"
+        "\n**Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
         "{% for f in findings -%}\n"
-        "- {{ f.title }}{% if f.savings_kwh_month %} (~{{ f.savings_kwh_month | round(1) }} kWh/mo){% endif %}\n"
+        "- {{ f.summary }}"
+        "{% if f.potential_savings_year %} (**~{{ sym }}{{ f.potential_savings_year | round(0) | int }}/yr**{% if f.potential_kwh_year %}, {{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr{% endif %}){% elif f.potential_kwh_year %} (~{{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr){% endif %}\n"
         "{% endfor -%}\n"
+        "{% elif aud_upd -%}\n"
+        "\n**Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
+        "{% else -%}\n"
+        "\n_Press **Run Audit** above to check recent usage for potential savings._\n"
+        "{% endif -%}\n"
         "{% endif -%}\n"
         "{% endif -%}"
     )
@@ -402,17 +437,7 @@ def build_wattology_dashboard_config(
                 "badges": [
                     {
                         "type": "button",
-                        "text": "Refit",
-                        "icon": "mdi:refresh",
-                        "tap_action": {
-                            "action": "perform-action",
-                            "perform_action": "button.press",
-                            "target": {"entity_id": refit_btn},
-                        },
-                    },
-                    {
-                        "type": "button",
-                        "text": "Audit",
+                        "text": "Run Audit",
                         "icon": "mdi:clipboard-pulse-outline",
                         "tap_action": {
                             "action": "perform-action",

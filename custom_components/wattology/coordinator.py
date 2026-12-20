@@ -67,6 +67,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._fetch_temps = fetch_temps
         self.model: dict[str, Any] | None = None
         self.last_audit: dict[str, Any] | None = None
+        self.audit_running: bool = False
+        self.audit_updated_at: str | None = None
         self.long_term_trend: dict[str, Any] | None = None
         self.long_term_svg: bytes | None = None
         self.long_term_updated_at: dt.datetime | None = None
@@ -141,6 +143,10 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
                 except Exception:
                     pass
+            audit_saved = saved.get("_last_audit")
+            if isinstance(audit_saved, dict) and "findings" in audit_saved:
+                self.last_audit = audit_saved
+                self.audit_updated_at = saved.get("_audit_updated_at")
             self.status = "ready"
             self._refresh_live_subscription()
             self.data = self._build_payload()
@@ -155,6 +161,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_error": self.last_error,
             "model": self.model,
             "audit": self.last_audit,
+            "audit_running": self.audit_running,
             "long_term_trend": self.long_term_trend,
         }
 
@@ -189,7 +196,10 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return trend, svg
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Run a non-blocking background refit in HA's recorder executor thread."""
+        """Run a non-blocking background fit in HA's recorder executor thread."""
+        self.status = "learning"
+        self.async_set_updated_data(self._build_payload())
+
         snapshot = snapshot_ha_context(self.hass)
         cfg = self.build_fit_config()
 
@@ -240,6 +250,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Run a deterministic energy audit in the recorder executor thread."""
         if self.model is None:
             return None
+        self.audit_running = True
+        self.async_set_updated_data(self._build_payload())
+
         snapshot = snapshot_ha_context(self.hass)
         hours = float(self._get_opt(CONF_HOURS, DEFAULT_HOURS))
         kwh_raw = float(self._get_opt(CONF_KWH_RATE, 0.0) or 0.0)
@@ -253,11 +266,21 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             self.last_audit = await self._async_run_recorder_job(_audit_sync)
-            self.async_set_updated_data(self._build_payload())
+            self.audit_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
+            if isinstance(self.model, dict) and self.last_audit is not None:
+                self.model["_last_audit"] = self.last_audit
+                self.model["_audit_updated_at"] = self.audit_updated_at
+                try:
+                    await self._store.async_save(self.model)
+                except Exception:
+                    pass
             return self.last_audit
         except Exception as exc:
             _LOGGER.warning("Wattology energy audit failed: %s", exc)
             return None
+        finally:
+            self.audit_running = False
+            self.async_set_updated_data(self._build_payload())
 
     # ------------------------------------------------------------------
     # Centralized live state tracking, caching, and cumulative energy hooks

@@ -346,15 +346,22 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
             "test_r2": tot_m.get("r2"),
             "test_mae_w": tot_m.get("mae_w"),
         }
+        attrs["audit_running"] = bool(self.coordinator.audit_running)
+        attrs["audit_updated_at"] = self.coordinator.audit_updated_at
         if self.coordinator.last_audit:
             findings = self.coordinator.last_audit.get("findings") or []
+            loc = self.coordinator.last_audit.get("location") or {}
+            sym = str(loc.get("currency_symbol") or "$")
+            attrs["audit_currency_symbol"] = sym
             attrs["audit_findings_count"] = len(findings)
             attrs["audit_monthly_kwh"] = (self.coordinator.last_audit.get("summary") or {}).get("total_kwh_month")
             attrs["audit_top_findings"] = [
                 {
-                    "title": f.get("title"),
-                    "savings_kwh_month": f.get("savings_kwh_month"),
-                    "savings_cost_month": f.get("savings_cost_month"),
+                    "summary": f.get("summary") or f.get("entity") or "Finding",
+                    "area": f.get("area"),
+                    "severity": f.get("severity"),
+                    "potential_kwh_year": f.get("potential_kwh_year"),
+                    "potential_savings_year": f.get("potential_savings_year"),
                 }
                 for f in findings[:5]
             ]

@@ -38,15 +38,15 @@ async def async_setup_entry(
 
 
 class RefitModelButton(ButtonEntity):
-    """Trigger an immediate background refit of the NNLS power model."""
+    """Trigger an immediate background estimation of the NNLS power model."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:refresh"
+    _attr_icon = "mdi:auto-fix"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_refit_model"
-        self._attr_name = "Refit Power Model Now"
+        self._attr_name = "Learn Power Loads"
         self._attr_device_info = _device_info(entry_id)
 
     async def async_press(self) -> None:
