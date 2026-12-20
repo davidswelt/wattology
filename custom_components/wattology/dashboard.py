@@ -170,6 +170,12 @@ def build_wattology_dashboard_config(
             "grid_options": {"columns": 6},
         },
     ])
+    wh_cards.append({
+        "type": "power-sources-graph",
+        "title": "Today's Power Profile",
+        "show_legend": True,
+        "grid_options": {"columns": "full", "rows": 5},
+    })
     graph_entities: list[dict[str, str]] = []
     if total_sensor:
         graph_entities.append({"entity": total_sensor, "name": "Actual Total"})
