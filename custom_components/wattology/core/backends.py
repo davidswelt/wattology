@@ -540,6 +540,8 @@ class PowerEstimator:
         *,
         hours: float | None = None,
         kwh_rate: float | None = None,
+        rate_source: str | None = None,
+        energy_prefs: dict[str, Any] | None = None,
         use_ai: bool = False,
         ai_task_entity: str = "",
         now: dt.datetime | None = None,
@@ -572,7 +574,14 @@ class PowerEstimator:
         states = self.ha.get_states()
         states_by_id = {str(s.get("entity_id") or ""): s for s in states}
         audit = build_energy_audit(
-            m, hist, ha_config=ha_config, states_by_id=states_by_id, kwh_rate=kwh_rate, now=end
+            m,
+            hist,
+            ha_config=ha_config,
+            states_by_id=states_by_id,
+            energy_prefs=energy_prefs,
+            kwh_rate=kwh_rate,
+            rate_source=rate_source,
+            now=end,
         )
         if use_ai:
             ai_ent = ai_task_entity or discover_ai_task_entity(states)

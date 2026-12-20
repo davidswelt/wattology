@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -21,33 +22,42 @@ from .model import (
     _state_to_feature,
 )
 
-# Typical residential electricity prices (local currency / kWh) used only as a
-# fallback when the user does not pass `--kwh-rate`.
-_COUNTRY_DEFAULT_KWH_RATES: dict[str, tuple[float, str]] = {
-    "US": (0.17, "USD"),
-    "CA": (0.15, "CAD"),
-    "GB": (0.28, "GBP"),
-    "DE": (0.38, "EUR"),
-    "NL": (0.32, "EUR"),
-    "BE": (0.34, "EUR"),
-    "FR": (0.25, "EUR"),
-    "ES": (0.22, "EUR"),
-    "IT": (0.30, "EUR"),
-    "DK": (0.35, "DKK"),
-    "SE": (1.80, "SEK"),
-    "PL": (1.05, "PLN"),
-    "AU": (0.32, "AUD"),
+# Default currency by country when HA config omits `currency`
+_COUNTRY_CURRENCIES: dict[str, str] = {
+    "US": "USD",
+    "CA": "CAD",
+    "GB": "GBP",
+    "DE": "EUR",
+    "NL": "EUR",
+    "BE": "EUR",
+    "FR": "EUR",
+    "ES": "EUR",
+    "IT": "EUR",
+    "AT": "EUR",
+    "IE": "EUR",
+    "DK": "DKK",
+    "SE": "SEK",
+    "NO": "NOK",
+    "CH": "CHF",
+    "PL": "PLN",
+    "AU": "AUD",
+    "NZ": "NZD",
+    "JP": "JPY",
 }
 
 _CURRENCY_SYMBOLS: dict[str, str] = {
     "USD": "$",
     "CAD": "CA$",
     "AUD": "A$",
+    "NZD": "NZ$",
     "EUR": "€",
     "GBP": "£",
+    "CHF": "CHF ",
     "SEK": "kr ",
     "DKK": "kr ",
+    "NOK": "kr ",
     "PLN": "zł ",
+    "JPY": "¥",
 }
 
 _TRANSIENT_ROOM_KEYWORDS = (
@@ -57,43 +67,148 @@ _TRANSIENT_ROOM_KEYWORDS = (
 )
 
 
-def _estimate_us_regional_rate(lat: float | None, lon: float | None, tz_name: str) -> tuple[float, str]:
-    """Coarse US residential $/kWh estimate from lat/lon + timezone (EIA regional averages)."""
-    if lat is not None and lon is not None:
-        # Hawaii / Alaska
-        if lat < 23.0 and lon < -150.0:
-            return 0.42, "Hawaii (US)"
-        if lat > 55.0:
-            return 0.24, "Alaska (US)"
-        # Northeast (NY/NJ/CT/MA/NE): high rates (~$0.25-$0.30/kWh)
-        if lat >= 39.5 and lon >= -80.5:
-            return 0.27, "US Northeast"
-        # California (~$0.30/kWh)
-        if 32.5 <= lat <= 42.0 and -124.5 <= lon <= -114.0:
-            return 0.30, "California (US)"
-        # Pacific Northwest (WA/OR, cheap hydro ~$0.12/kWh)
-        if lat > 42.0 and lon <= -116.0:
-            return 0.13, "US Pacific Northwest"
-        # South / Southeast / Texas (~$0.14/kWh)
-        if lat < 36.5 and lon > -106.0:
-            return 0.14, "US South"
-        # Midwest / Mountain (~$0.15/kWh)
-        return 0.15, "US Midwest/Mountain"
+def discover_ha_kwh_rate(
+    states_by_id: dict[str, dict[str, Any]] | None = None,
+    energy_prefs: dict[str, Any] | None = None,
+) -> tuple[float, str] | None:
+    """Discover the user's real electricity price (/kWh) already configured in Home Assistant.
 
+    Checks in order:
+      1. HA Energy Dashboard grid preferences (`number_energy_price` or `entity_energy_price`)
+      2. Any available HA sensor/number whose `unit_of_measurement` ends with `/kWh`
+         (e.g., Tibber, Octopus Energy, Nordpool, Amber, Opower, or custom tariff helpers).
+    """
+    states = states_by_id or {}
+
+    if isinstance(energy_prefs, dict):
+        for src in energy_prefs.get("energy_sources") or []:
+            if not isinstance(src, dict) or src.get("type") != "grid":
+                continue
+            for flow in src.get("flow_from") or []:
+                if not isinstance(flow, dict):
+                    continue
+                num_p = flow.get("number_energy_price")
+                if num_p is not None:
+                    try:
+                        val = float(num_p)
+                        if 0.005 <= val <= 50.0:
+                            return val, "ha_energy_dashboard"
+                    except (TypeError, ValueError):
+                        pass
+                ent_p = str(flow.get("entity_energy_price") or "").strip()
+                if ent_p and ent_p in states:
+                    try:
+                        val = float(states[ent_p].get("state"))
+                        if 0.005 <= val <= 50.0:
+                            return val, f"ha_energy_dashboard:{ent_p}"
+                    except (TypeError, ValueError):
+                        pass
+
+    for eid, st in states.items():
+        if not (eid.startswith("sensor.") or eid.startswith("input_number.") or eid.startswith("number.")):
+            continue
+        attrs = st.get("attributes") or {}
+        uom = str(attrs.get("unit_of_measurement") or "").strip()
+        if not uom.lower().endswith("/kwh"):
+            continue
+        try:
+            val = float(st.get("state"))
+        except (TypeError, ValueError):
+            continue
+        if 0.005 <= val <= 50.0:
+            return val, f"ha_sensor:{eid}"
+
+    return None
+
+
+def build_rate_lookup_prompt(
+    ha_config: dict[str, Any] | None = None,
+    *,
+    now: dt.datetime | None = None,
+) -> str:
+    """Build a concise, privacy-preserving prompt for an LLM to estimate local residential /kWh price."""
+    cfg = ha_config or {}
+    tz_name = str(cfg.get("time_zone") or "UTC").strip() or "UTC"
+    country = str(cfg.get("country") or "").strip().upper()
+    currency = str(cfg.get("currency") or _COUNTRY_CURRENCIES.get(country, "USD")).strip().upper()
+    year = (now or dt.datetime.now(dt.timezone.utc)).year
+
+    loc_parts: list[str] = []
+    if country:
+        loc_parts.append(f"country={country}")
+    if tz_name and tz_name != "UTC":
+        loc_parts.append(f"time_zone={tz_name}")
+    try:
+        if cfg.get("latitude") is not None and cfg.get("longitude") is not None:
+            # Round to 0.1 deg (~11 km) for privacy — enough for metro/state pricing, never exact address
+            lat_r = round(float(cfg["latitude"]), 1)
+            lon_r = round(float(cfg["longitude"]), 1)
+            loc_parts.append(f"approx_coords=({lat_r}, {lon_r})")
+    except (TypeError, ValueError):
+        pass
+    loc_str = ", ".join(loc_parts) or "United States"
+    return (
+        f"What is the approximate current average residential retail electricity price "
+        f"(all-in, including delivery/supply) in {currency} per kWh for {loc_str} in {year}? "
+        f"Reply with ONLY a single decimal number (for example: 0.27). Do not include units or explanation."
+    )
+
+
+def parse_rate_from_llm_response(text: str | None) -> float | None:
+    """Extract a sane decimal electricity rate (/kWh) from an LLM reply."""
+    if not text:
+        return None
+    m = re.search(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)(?![A-Za-z0-9])", str(text).strip())
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return None
+    if 0.005 <= val <= 100.0:
+        return round(val, 4)
+    return None
+
+
+def _infer_us_region_label(lat: float | None, lon: float | None, tz_name: str) -> str:
+    """Coarse US geographic region label from lat/lon + timezone (for audit context)."""
+    if lat is not None and lon is not None:
+        if lat < 23.0 and lon < -150.0:
+            return "Hawaii (US)"
+        if lat > 55.0:
+            return "Alaska (US)"
+        if lat >= 39.5 and lon >= -80.5:
+            return "US Northeast"
+        if 32.5 <= lat <= 42.0 and -124.5 <= lon <= -114.0:
+            return "California (US)"
+        if lat > 42.0 and lon <= -116.0:
+            return "US Pacific Northwest"
+        if lat < 36.5 and lon > -106.0:
+            return "US South"
+        return "US Midwest/Mountain"
     if "New_York" in tz_name:
-        return 0.24, "US Eastern"
+        return "US Eastern"
     if "Los_Angeles" in tz_name:
-        return 0.26, "US Pacific"
-    return 0.17, "United States"
+        return "US Pacific"
+    return "United States"
 
 
 def infer_location_context(
     ha_config: dict[str, Any] | None = None,
     *,
     kwh_rate_override: float | None = None,
+    rate_source_override: str | None = None,
+    states_by_id: dict[str, dict[str, Any]] | None = None,
+    energy_prefs: dict[str, Any] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Infer timezone, coarse climate zone, season, and local electricity rate from HA `/api/config`."""
+    """Infer timezone, coarse climate zone, season, and local electricity rate.
+
+    Electricity rate priority (avoiding hard-coded price tables):
+      1. Explicit `kwh_rate_override` (user option or LLM-estimated rate)
+      2. Home Assistant's own Energy Dashboard tariff or any `*/kWh` sensor
+      3. Neutral fallback (`0.20`) only when offline with no HA tariff or LLM.
+    """
     cfg = ha_config or {}
     tz_name = str(cfg.get("time_zone") or "UTC").strip() or "UTC"
     try:
@@ -155,27 +270,21 @@ def infer_location_context(
     else:
         season = "Spring" if southern else "Autumn"
 
-    # Electricity rate (override > US regional > country default > global fallback)
-    region_label = country or tz_name
-    est_rate = 0.20
-    est_source = "estimated_default"
-    if country == "US":
-        est_rate, region_label = _estimate_us_regional_rate(lat_f, lon_f, tz_name)
-        currency = currency or "USD"
-        est_source = "estimated_regional"
-    elif country in _COUNTRY_DEFAULT_KWH_RATES:
-        est_rate, def_curr = _COUNTRY_DEFAULT_KWH_RATES[country]
-        currency = currency or def_curr
-        est_source = "estimated_country"
-    else:
-        currency = currency or "USD"
+    # Region label & currency
+    region_label = _infer_us_region_label(lat_f, lon_f, tz_name) if country == "US" else (country or tz_name)
+    currency = currency or _COUNTRY_CURRENCIES.get(country, "USD")
 
+    # Electricity rate: explicit override > HA Energy Dashboard / tariff sensor > neutral fallback
     if kwh_rate_override is not None and kwh_rate_override > 0.0:
         rate = float(kwh_rate_override)
-        rate_source = "user_override"
+        rate_source = rate_source_override or "user_override"
     else:
-        rate = est_rate
-        rate_source = est_source
+        ha_found = discover_ha_kwh_rate(states_by_id, energy_prefs)
+        if ha_found is not None:
+            rate, rate_source = ha_found
+        else:
+            rate = 0.20
+            rate_source = "fallback_default"
 
     return {
         "time_zone": tz_name,
@@ -334,11 +443,20 @@ def build_energy_audit(
     *,
     ha_config: dict[str, Any] | None = None,
     states_by_id: dict[str, dict[str, Any]] | None = None,
+    energy_prefs: dict[str, Any] | None = None,
     kwh_rate: float | None = None,
+    rate_source: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Compute a deterministic, dollar-denominated energy audit from a fitted model and history."""
-    loc = infer_location_context(ha_config, kwh_rate_override=kwh_rate, now=now)
+    loc = infer_location_context(
+        ha_config,
+        kwh_rate_override=kwh_rate,
+        rate_source_override=rate_source,
+        states_by_id=states_by_id,
+        energy_prefs=energy_prefs,
+        now=now,
+    )
     tz = ZoneInfo(loc["time_zone"])
     rate = float(loc["kwh_rate"])
 

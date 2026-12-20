@@ -14,38 +14,66 @@ class TestEnergyAudit(unittest.TestCase):
     def test_infer_location_context_regions_seasons_and_override(self) -> None:
         dec = dt.datetime(2026, 12, 19, 15, 0, tzinfo=dt.timezone.utc)
 
-        # US Northeast (e.g. NYC) -> winter, ~$0.27/kWh, USD
+        # US Northeast (e.g. NYC) -> winter, USD, region inferred; rate from HA tariff sensor
+        states_with_tariff = {
+            "sensor.coned_electricity_price": {
+                "entity_id": "sensor.coned_electricity_price",
+                "state": "0.31",
+                "attributes": {"unit_of_measurement": "USD/kWh"},
+            }
+        }
         nyc = pe.infer_location_context(
             {"time_zone": "America/New_York", "country": "US", "currency": "USD", "latitude": 40.71, "longitude": -74.0},
+            states_by_id=states_with_tariff,
             now=dec,
         )
         self.assertEqual(nyc["region"], "US Northeast")
         self.assertEqual(nyc["season"], "Winter")
         self.assertEqual(nyc["currency_symbol"], "$")
-        self.assertAlmostEqual(nyc["kwh_rate"], 0.27, delta=0.01)
+        self.assertEqual(nyc["rate_source"], "ha_sensor:sensor.coned_electricity_price")
+        self.assertAlmostEqual(nyc["kwh_rate"], 0.31, places=3)
 
-        # US Pacific Northwest -> cheap hydro ~$0.13/kWh
-        sea = pe.infer_location_context(
-            {"time_zone": "America/Los_Angeles", "country": "US", "latitude": 47.6, "longitude": -122.3},
+        # HA Energy Dashboard static price takes precedence over /kWh sensors
+        eprefs = {"energy_sources": [{"type": "grid", "flow_from": [{"number_energy_price": 0.285}]}]}
+        dash_rate = pe.infer_location_context(
+            {"time_zone": "America/New_York", "country": "US", "currency": "USD"},
+            states_by_id=states_with_tariff,
+            energy_prefs=eprefs,
             now=dec,
         )
-        self.assertEqual(sea["region"], "US Pacific Northwest")
-        self.assertAlmostEqual(sea["kwh_rate"], 0.13, delta=0.01)
+        self.assertEqual(dash_rate["rate_source"], "ha_energy_dashboard")
+        self.assertAlmostEqual(dash_rate["kwh_rate"], 0.285, places=3)
 
-        # Southern hemisphere (Australia in Dec -> Summer, A$0.32/kWh)
+        # Southern hemisphere (Australia in Dec -> Summer, A$)
         syd = pe.infer_location_context(
             {"time_zone": "Australia/Sydney", "country": "AU", "currency": "AUD", "latitude": -33.86, "longitude": 151.2},
             now=dec,
         )
         self.assertEqual(syd["season"], "Summer")
         self.assertEqual(syd["currency_symbol"], "A$")
-        self.assertAlmostEqual(syd["kwh_rate"], 0.32, delta=0.01)
+        self.assertEqual(syd["rate_source"], "fallback_default")
 
-        # User kWh rate override takes precedence
-        ov = pe.infer_location_context({"time_zone": "Europe/Berlin", "country": "DE", "currency": "EUR"}, kwh_rate_override=0.42, now=dec)
+        # User kWh rate override takes precedence over everything
+        ov = pe.infer_location_context(
+            {"time_zone": "Europe/Berlin", "country": "DE", "currency": "EUR"},
+            kwh_rate_override=0.42,
+            energy_prefs=eprefs,
+            now=dec,
+        )
         self.assertEqual(ov["rate_source"], "user_override")
         self.assertEqual(ov["kwh_rate"], 0.42)
         self.assertEqual(ov["currency_symbol"], "€")
+
+        # LLM rate lookup prompt rounds coordinates to 0.1 deg (privacy) and parser extracts decimal
+        rp = pe.build_rate_lookup_prompt(
+            {"time_zone": "America/New_York", "country": "US", "currency": "USD", "latitude": 40.7128, "longitude": -74.006},
+            now=dec,
+        )
+        self.assertIn("40.7", rp)
+        self.assertNotIn("40.7128", rp)
+        self.assertEqual(pe.parse_rate_from_llm_response("0.29"), 0.29)
+        self.assertEqual(pe.parse_rate_from_llm_response("Approximately 0.31 USD/kWh"), 0.31)
+        self.assertIsNone(pe.parse_rate_from_llm_response("unknown"))
 
     def test_build_energy_audit_detects_overnight_daytime_and_baseline_waste(self) -> None:
         tz = ZoneInfo("America/New_York")

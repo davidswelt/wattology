@@ -31,7 +31,12 @@ from .const import (
     DEFAULT_TOTAL_SENSOR,
     DOMAIN,
 )
-from .core.audit import build_ai_audit_prompt
+from .core.audit import (
+    build_ai_audit_prompt,
+    build_rate_lookup_prompt,
+    discover_ha_kwh_rate,
+    parse_rate_from_llm_response,
+)
 from .core.backends import FitConfig, PowerEstimator
 from .core.model import estimate_current_room_power
 from .core.trends import build_long_term_trend, render_long_term_energy_svg
@@ -320,19 +325,86 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         snapshot = snapshot_ha_context(self.hass)
         hours = float(self._get_opt(CONF_HOURS, DEFAULT_HOURS))
         kwh_raw = float(self._get_opt(CONF_KWH_RATE, 0.0) or 0.0)
-        kwh_rate = kwh_raw if kwh_raw > 0.0 else None
+        kwh_rate: float | None = kwh_raw if kwh_raw > 0.0 else None
+        rate_source: str | None = "user_override" if kwh_rate is not None else None
+
+        # Check HA's Energy Dashboard preferences + tariff sensors before asking the LLM
+        energy_prefs: dict[str, Any] | None = None
+        if kwh_rate is None:
+            try:
+                from homeassistant.components.energy.data import async_get_manager
+
+                mgr = await async_get_manager(self.hass)
+                if mgr is not None and isinstance(mgr.data, dict):
+                    energy_prefs = mgr.data
+            except Exception:
+                pass
+            states_by_id = {str(s.get("entity_id") or ""): s for s in (snapshot.get("states") or [])}
+            ha_rate = discover_ha_kwh_rate(states_by_id, energy_prefs)
+            if ha_rate is not None:
+                kwh_rate, rate_source = ha_rate
+
+        # If no HA tariff is configured, use cached or freshly LLM-estimated local $/kWh
+        services = getattr(self.hass, "services", None)
+        if kwh_rate is None and isinstance(self.model, dict):
+            cached = self.model.get("_cached_kwh_rate")
+            if isinstance(cached, dict) and cached.get("rate"):
+                try:
+                    cached_ts = dt.datetime.fromisoformat(str(cached.get("updated_at") or ""))
+                    if (dt.datetime.now(dt.timezone.utc) - cached_ts).days < 30:
+                        kwh_rate = float(cached["rate"])
+                        rate_source = "llm_estimated"
+                except Exception:
+                    pass
+
+        if kwh_rate is None and services is not None and hasattr(services, "async_call"):
+            try:
+                rate_prompt = build_rate_lookup_prompt(snapshot.get("ha_config"))
+                rate_resp = await services.async_call(
+                    "ai_task",
+                    "generate_data",
+                    {
+                        "entity_id": ai_ent,
+                        "task_name": "Wattology Local Electricity Rate",
+                        "instructions": rate_prompt,
+                    },
+                    blocking=True,
+                    return_response=True,
+                )
+                raw_txt = (
+                    str(rate_resp.get("data") or rate_resp.get("text") or "")
+                    if isinstance(rate_resp, dict)
+                    else str(rate_resp or "")
+                )
+                parsed_rate = parse_rate_from_llm_response(raw_txt)
+                if parsed_rate is not None:
+                    kwh_rate = parsed_rate
+                    rate_source = "llm_estimated"
+                    if isinstance(self.model, dict):
+                        self.model["_cached_kwh_rate"] = {
+                            "rate": parsed_rate,
+                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        }
+            except Exception as exc:
+                _LOGGER.debug("LLM electricity rate lookup skipped: %s", exc)
 
         def _audit_sync() -> dict[str, Any]:
             ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
             buf = BufferedModelStore(self.model)
             est = PowerEstimator(ha=ha, store=buf)
-            return est.run_audit(model=self.model, hours=hours, kwh_rate=kwh_rate, use_ai=False)
+            return est.run_audit(
+                model=self.model,
+                hours=hours,
+                kwh_rate=kwh_rate,
+                rate_source=rate_source,
+                energy_prefs=energy_prefs,
+                use_ai=False,
+            )
 
         try:
             audit = await self._async_run_recorder_job(_audit_sync)
             prompt = build_ai_audit_prompt(audit)
             ai_advice = ""
-            services = getattr(self.hass, "services", None)
             if services is not None and hasattr(services, "async_call"):
                 resp = await services.async_call(
                     "ai_task",

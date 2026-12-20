@@ -3,8 +3,11 @@
 from .audit import (
     build_ai_audit_prompt,
     build_energy_audit,
+    build_rate_lookup_prompt,
+    discover_ha_kwh_rate,
     format_energy_audit_report,
     infer_location_context,
+    parse_rate_from_llm_response,
 )
 from .backends import (
     FitConfig,
@@ -87,8 +90,11 @@ __all__ = [
     "VIRTUAL_UNMONITORED_CHANNEL",
     "build_ai_audit_prompt",
     "build_energy_audit",
+    "build_rate_lookup_prompt",
+    "discover_ha_kwh_rate",
     "format_energy_audit_report",
     "infer_location_context",
+    "parse_rate_from_llm_response",
     "attach_group_priors",
     "build_event_dataset",
     "build_features",
