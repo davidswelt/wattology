@@ -182,8 +182,8 @@ def build_wattology_dashboard_config(
     graph_entities.append({"entity": est_total, "name": "Estimated Total"})
     wh_cards.append({
         "type": "statistics-graph",
-        "title": "Power Profile",
-        "chart_type": "line",
+        "title": "1-day Power Profile",
+        "chart_type": "bar",
         "period": "5minute",
         "stat_types": ["mean"],
         "energy_date_selection": True,

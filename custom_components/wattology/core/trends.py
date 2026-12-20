@@ -251,21 +251,52 @@ def render_long_term_energy_svg(
     *,
     width: int = 760,
     height: int = 340,
+    theme: str = "auto",
 ) -> bytes:
     """Render a self-contained dual-axis SVG chart (Monthly kWh bars + smooth Outside Temp curve).
 
-    Uses a clean dark-neutral card surface that looks crisp in both light and dark
-    Home Assistant themes with zero external fonts or scripts.
+    With `theme="auto"` (default), uses CSS `@media (prefers-color-scheme: dark)` so the
+    chart automatically matches Light and Dark mode with zero extra configuration.
     """
     months = list(trend.get("months") or [])
     temp_unit = html.escape(str(trend.get("temp_unit") or "°F"))
 
+    light_css = (
+        ".bg{fill:#ffffff;stroke:#e5e7eb}"
+        ".title{fill:#111827}"
+        ".sub,.axis,.legend{fill:#6b7280}"
+        ".bar-lbl{fill:#374151}"
+        ".grid{stroke:#e5e7eb}"
+        ".kwh-hdr{fill:#2563eb}"
+        ".temp-lbl,.temp-hdr{fill:#d97706}"
+        ".temp-line{stroke:#d97706}"
+        ".temp-dot{fill:#d97706;stroke:#ffffff}"
+    )
+    dark_css = (
+        ".bg{fill:#1c1f26;stroke:#2f3542}"
+        ".title{fill:#f3f4f6}"
+        ".sub,.axis,.legend{fill:#9ca3af}"
+        ".bar-lbl{fill:#d1d5db}"
+        ".grid{stroke:#2f3542}"
+        ".kwh-hdr{fill:#60a5fa}"
+        ".temp-lbl,.temp-hdr{fill:#f59e0b}"
+        ".temp-line{stroke:#f59e0b}"
+        ".temp-dot{fill:#f59e0b;stroke:#1c1f26}"
+    )
+    if theme == "dark":
+        style_block = f"<style>{dark_css}</style>"
+    elif theme == "light":
+        style_block = f"<style>{light_css}</style>"
+    else:
+        style_block = f"<style>{light_css}@media (prefers-color-scheme:dark){{{dark_css}}}</style>"
+
     if not months:
         svg = (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">'
-            f'<rect width="100%" height="100%" rx="12" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>'
-            f'<text x="{width / 2:.0f}" y="{height / 2:.0f}" text-anchor="middle" '
-            f'fill="#6b7280" font-family="system-ui,-apple-system,sans-serif" font-size="16">'
+            f'{style_block}'
+            f'<rect class="bg" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" stroke-width="1"/>'
+            f'<text class="sub" x="{width / 2:.0f}" y="{height / 2:.0f}" text-anchor="middle" '
+            f'font-family="system-ui,-apple-system,sans-serif" font-size="16">'
             f'Waiting for Home Assistant long-term energy statistics...</text></svg>'
         )
         return svg.encode("utf-8")
@@ -299,7 +330,8 @@ def render_long_term_energy_svg(
 
     els: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}">',
-        '<rect x="0.5" y="0.5" width="759" height="339" rx="12" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>',
+        style_block,
+        f'<rect class="bg" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12" stroke-width="1"/>',
     ]
 
     # Title & KPI subtitle
@@ -308,12 +340,12 @@ def render_long_term_energy_svg(
     peak = trend.get("peak_month")
     peak_txt = f" · Peak {peak['label']} ({peak['kwh']:.0f} kWh)" if peak else ""
     els.append(
-        f'<text x="20" y="26" fill="#111827" font-family="system-ui,-apple-system,sans-serif" '
+        f'<text class="title" x="20" y="26" font-family="system-ui,-apple-system,sans-serif" '
         f'font-size="15" font-weight="600">Long-Term Energy Usage'
         f'{" &amp; Outside Temperature" if has_temp else ""}</text>'
     )
     els.append(
-        f'<text x="20" y="44" fill="#6b7280" font-family="system-ui,-apple-system,sans-serif" '
+        f'<text class="sub" x="20" y="44" font-family="system-ui,-apple-system,sans-serif" '
         f'font-size="12">{html.escape(date_span)} · {tot_kwh:,.0f} kWh total{html.escape(peak_txt)}</text>'
     )
 
@@ -323,13 +355,13 @@ def render_long_term_energy_svg(
         val = (y_max_kwh / n_ticks) * ti
         y = pad_t + ch - (val / y_max_kwh) * ch
         dash = ' stroke-dasharray="3,3"' if ti > 0 else ""
-        els.append(f'<line x1="{pad_l:.1f}" x2="{width - pad_r:.1f}" y1="{y:.1f}" y2="{y:.1f}" stroke="#e5e7eb"{dash}/>')
+        els.append(f'<line class="grid" x1="{pad_l:.1f}" x2="{width - pad_r:.1f}" y1="{y:.1f}" y2="{y:.1f}"{dash}/>')
         els.append(
-            f'<text x="{pad_l - 8:.1f}" y="{y + 4:.1f}" text-anchor="end" fill="#6b7280" '
+            f'<text class="axis" x="{pad_l - 8:.1f}" y="{y + 4:.1f}" text-anchor="end" '
             f'font-family="system-ui,-apple-system,sans-serif" font-size="11">{val:.0f}</text>'
         )
     els.append(
-        f'<text x="{pad_l - 8:.1f}" y="{pad_t - 10:.1f}" text-anchor="end" fill="#2563eb" '
+        f'<text class="kwh-hdr" x="{pad_l - 8:.1f}" y="{pad_t - 10:.1f}" text-anchor="end" '
         f'font-family="system-ui,-apple-system,sans-serif" font-size="11" font-weight="600">kWh</text>'
     )
 
@@ -339,11 +371,11 @@ def render_long_term_energy_svg(
             tv = t_lo + (t_hi - t_lo) * (ti / n_ticks)
             y = pad_t + ch - (ti / n_ticks) * ch
             els.append(
-                f'<text x="{width - pad_r + 8:.1f}" y="{y + 4:.1f}" text-anchor="start" fill="#d97706" '
+                f'<text class="temp-lbl" x="{width - pad_r + 8:.1f}" y="{y + 4:.1f}" text-anchor="start" '
                 f'font-family="system-ui,-apple-system,sans-serif" font-size="11">{tv:.0f}{temp_unit}</text>'
             )
         els.append(
-            f'<text x="{width - 12:.1f}" y="{pad_t - 10:.1f}" text-anchor="end" fill="#d97706" '
+            f'<text class="temp-hdr" x="{width - 12:.1f}" y="{pad_t - 10:.1f}" text-anchor="end" '
             f'font-family="system-ui,-apple-system,sans-serif" font-size="11" font-weight="600">Outside Temp</text>'
         )
 
@@ -364,13 +396,13 @@ def render_long_term_energy_svg(
         els.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{fill}" opacity="{opacity}"/>')
         if n <= 16:
             els.append(
-                f'<text x="{cx:.1f}" y="{by - 4:.1f}" text-anchor="middle" fill="#374151" '
+                f'<text class="bar-lbl" x="{cx:.1f}" y="{by - 4:.1f}" text-anchor="middle" '
                 f'font-family="system-ui,-apple-system,sans-serif" font-size="10">{kwh:.0f}</text>'
             )
         lbl = m["label"] + ("*" if is_partial else "")
         if n <= 15 or i % 2 == 0 or i == n - 1:
             els.append(
-                f'<text x="{cx:.1f}" y="{pad_t + ch + 18:.1f}" text-anchor="middle" fill="#4b5563" '
+                f'<text class="axis" x="{cx:.1f}" y="{pad_t + ch + 18:.1f}" text-anchor="middle" '
                 f'font-family="system-ui,-apple-system,sans-serif" font-size="11">{html.escape(lbl)}</text>'
             )
         if m.get("avg_temp") is not None:
@@ -380,20 +412,20 @@ def render_long_term_energy_svg(
     # Smooth outside temperature curve
     if len(temp_pts) >= 2:
         path_d = _catmull_rom_svg_path(temp_pts, tension=0.22)
-        els.append(f'<path d="{path_d}" fill="none" stroke="#d97706" stroke-width="2.5" stroke-linecap="round"/>')
+        els.append(f'<path class="temp-line" d="{path_d}" fill="none" stroke-width="2.5" stroke-linecap="round"/>')
         for px, py in temp_pts:
-            els.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="3.2" fill="#d97706" stroke="#ffffff" stroke-width="1.2"/>')
+            els.append(f'<circle class="temp-dot" cx="{px:.1f}" cy="{py:.1f}" r="3.2" stroke-width="1.2"/>')
 
     # Footer legend
     ly = height - 12
     els.append(f'<rect x="20" y="{ly - 9}" width="10" height="10" rx="2" fill="#3b82f6" opacity="0.88"/>')
-    els.append(f'<text x="35" y="{ly}" fill="#4b5563" font-family="system-ui,-apple-system,sans-serif" font-size="11">Monthly kWh</text>')
+    els.append(f'<text class="legend" x="35" y="{ly}" font-family="system-ui,-apple-system,sans-serif" font-size="11">Monthly kWh</text>')
     els.append(f'<rect x="118" y="{ly - 9}" width="10" height="10" rx="2" fill="#38bdf8" opacity="0.55"/>')
-    els.append(f'<text x="133" y="{ly}" fill="#4b5563" font-family="system-ui,-apple-system,sans-serif" font-size="11">*Partial month</text>')
+    els.append(f'<text class="legend" x="133" y="{ly}" font-family="system-ui,-apple-system,sans-serif" font-size="11">*Partial month</text>')
     if has_temp:
-        els.append(f'<line x1="230" x2="246" y1="{ly - 4}" y2="{ly - 4}" stroke="#d97706" stroke-width="2.5"/>')
+        els.append(f'<line class="temp-line" x1="230" x2="246" y1="{ly - 4}" y2="{ly - 4}" stroke-width="2.5"/>')
         els.append(
-            f'<text x="252" y="{ly}" fill="#4b5563" font-family="system-ui,-apple-system,sans-serif" font-size="11">'
+            f'<text class="legend" x="252" y="{ly}" font-family="system-ui,-apple-system,sans-serif" font-size="11">'
             f'Avg outside temp ({temp_unit}, Open-Meteo)</text>'
         )
 

@@ -53,7 +53,8 @@ class TestLongTermTrends(unittest.TestCase):
         self.assertIn("Long-Term Energy Usage", svg_text)
         self.assertIn("Outside Temperature", svg_text)
         self.assertIn("°F", svg_text)
-        self.assertIn("<path d=\"M ", svg_text)  # smooth cubic Bezier temp curve
+        self.assertIn("prefers-color-scheme:dark", svg_text)
+        self.assertIn('d="M ', svg_text)  # smooth cubic Bezier temp curve
         self.assertIn("Jul &#x27;26", svg_text)
 
     def test_energy_only_fallback_and_empty_svg(self) -> None:
