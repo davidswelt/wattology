@@ -304,7 +304,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not eid.startswith("ai_task."):
                     continue
                 val = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else "")).lower()
-                if val not in ("unavailable", "unknown"):
+                if val != "unavailable":
                     return eid
         except Exception:
             return None
