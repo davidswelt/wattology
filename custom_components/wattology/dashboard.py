@@ -180,7 +180,6 @@ def build_wattology_dashboard_config(
     if total_sensor:
         graph_entities.append({"entity": total_sensor, "name": "Actual Total"})
     graph_entities.append({"entity": est_total, "name": "Estimated Total"})
-    graph_entities.append({"entity": unaccounted, "name": "Unaccounted"})
     wh_cards.append({
         "type": "statistics-graph",
         "title": "Power Profile",
