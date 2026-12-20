@@ -133,6 +133,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         if isinstance(saved, dict) and "features" in saved:
             self.model = saved
+            lt_saved = saved.get("_long_term_trend")
+            if isinstance(lt_saved, dict) and lt_saved.get("months"):
+                self.long_term_trend = lt_saved
+                try:
+                    self.long_term_svg = render_long_term_energy_svg(lt_saved)
+                    self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                except Exception:
+                    pass
             self.status = "ready"
             self._refresh_live_subscription()
             self.data = self._build_payload()
@@ -210,11 +218,6 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.last_error = None
         self._live_rooms_cache = None
         self._refresh_live_subscription()
-        try:
-            await self._store.async_save(new_model)
-        except Exception as exc:
-            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
-
         # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
         try:
             tot_s = str(new_model.get("total_sensor") or "")
@@ -222,8 +225,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if lt is not None:
                 self.long_term_trend, self.long_term_svg = lt
                 self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                new_model["_long_term_trend"] = self.long_term_trend
         except Exception as exc:
             _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
+
+        try:
+            await self._store.async_save(new_model)
+        except Exception as exc:
+            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
 
         return self._build_payload()
 
