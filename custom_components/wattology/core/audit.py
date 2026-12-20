@@ -286,11 +286,54 @@ def _integrate_series_by_tod(
     }
 
 
+def _friendly_entity_name(entity_id: str, states_by_id: dict[str, dict[str, Any]] | None) -> str:
+    """Resolve a human-readable friendly name for an HA entity_id."""
+    if states_by_id:
+        st = states_by_id.get(entity_id)
+        if st:
+            fn = str((st.get("attributes") or {}).get("friendly_name") or "").strip()
+            if fn:
+                return fn
+    obj = entity_id.split(".", 1)[-1]
+    return obj.replace("_", " ").strip().title()
+
+
+def _friendly_feature_label(
+    feat: dict[str, Any],
+    states_by_id: dict[str, dict[str, Any]] | None,
+) -> str:
+    """Format a model feature cleanly for end users.
+
+    - 1 device: its friendly name (e.g. 'Kitchen Pendants')
+    - 2-3 devices: comma-joined friendly names
+    - 4+ devices: compact group summary (e.g. 'a group of 7 lights in Living Room')
+    """
+    members = [str(m) for m in (feat.get("members") or []) if m]
+    area = str(feat.get("area") or "Unassigned").strip()
+    if not members:
+        raw = str(feat.get("name") or "")
+        return raw.replace("_", " ").strip()
+    if len(members) >= 4:
+        kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
+        if area and area.lower() not in ("unassigned", "unknown", "none"):
+            return f"a group of {len(members)} {kind} in {area}"
+        return f"a group of {len(members)} {kind}"
+    names = [_friendly_entity_name(m, states_by_id) for m in members]
+    # Deduplicate identical friendly names while preserving order
+    uniq = list(dict.fromkeys(names))
+    if len(uniq) == 1:
+        return uniq[0]
+    if len(uniq) == 2:
+        return f"{uniq[0]} and {uniq[1]}"
+    return f"{', '.join(uniq[:-1])}, and {uniq[-1]}"
+
+
 def build_energy_audit(
     model: dict[str, Any],
     history_by_entity: dict[str, list[dict[str, Any]]],
     *,
     ha_config: dict[str, Any] | None = None,
+    states_by_id: dict[str, dict[str, Any]] | None = None,
     kwh_rate: float | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -357,8 +400,10 @@ def build_energy_audit(
         h_per_day = integ["active_hours"] / span_days
         overnight_h_day = integ["overnight_hours"] / span_days
         daytime_h_day = integ["daytime_hours"] / span_days
+        display_name = _friendly_feature_label(feat, states_by_id)
         device_audits.append({
-            "name": feat.get("name", ""),
+            "name": display_name,
+            "raw_name": feat.get("name", ""),
             "members": members,
             "area": feat.get("area", "Unassigned"),
             "model_type": feat.get("model_type", "binary"),
@@ -391,6 +436,7 @@ def build_energy_audit(
         if kwh_mo >= 0.1:
             metered_audits.append({
                 "entity_id": eid,
+                "name": _friendly_entity_name(eid, states_by_id),
                 "area": mc.get("area", "Unassigned"),
                 "mean_w": round(float(mc.get("mean_w") or 0.0), 1),
                 "max_w": round(float(mc.get("max_w") or 0.0), 1),
@@ -593,20 +639,44 @@ def build_ai_audit_prompt(audit: dict[str, Any]) -> str:
             }
             for d in audit["top_devices"][:10]
         ],
-        "metered_consumers": audit["metered_consumers"][:6],
+        "metered_consumers": [
+            {
+                "name": m.get("name") or m.get("entity_id"),
+                "area": m.get("area"),
+                "mean_w": m.get("mean_w"),
+                "max_w": m.get("max_w"),
+                "kwh_per_month": m.get("kwh_per_month"),
+                "cost_per_year": m.get("cost_per_year"),
+            }
+            for m in audit["metered_consumers"][:6]
+        ],
         "findings": audit["findings"][:8],
     }
+    example_report = (
+        "EXAMPLE OF A GREAT REPORT:\n"
+        "### Top Ways to Cut Your Electricity Bill\n"
+        "1. **Overnight Living Room lights (~$95/yr, 430 kWh/yr)** — A group of 7 lights in Living Room "
+        "(145 W) stayed on an average of 3.2 hours per night after midnight. Add a midnight auto-off "
+        "automation (or tie it to your Goodnight scene) so they never run until morning.\n"
+        "2. **Always-on House Baseline (~$120/yr, 540 kWh/yr)** — Your 24/7 standby draw averages 210 W "
+        "(~151 kWh/month). Check AV receivers, game consoles, and always-on amplifiers for eco/standby "
+        "settings or a smart-plug schedule overnight.\n"
+        "3. **Daytime Kitchen Pendants (~$40/yr, 180 kWh/yr)** — Kitchen Pendants (85 W) run ~4.5 hours "
+        "during bright daytime hours. Dimming to 50% or turning off when indoor lux is high trims usage "
+        "with minimal notice.\n"
+    )
     return (
-        "You are a practical home energy advisor. Below is a deterministic energy audit "
-        "computed from a smart home's measured power history (do NOT re-estimate wattages; "
-        "trust the provided numbers).\n\n"
-        "Give 3 to 5 specific, high-impact recommendations to reduce electricity use, "
-        "ranked by estimated annual savings in the user's currency. For each recommendation:\n"
-        "1. State the target device(s), why it is wasteful in context (room, schedule, season/climate), "
-        "and the estimated annual savings.\n"
-        "2. When an automation can fix it (e.g. auto-off timer, overnight shutoff, daytime dimming, "
-        "idle power-off), include a short, ready-to-paste Home Assistant automation YAML snippet "
-        "using the exact entity_id(s) from the data.\n"
-        "Keep the response concise and grounded strictly in the provided data.\n\n"
+        "You are a practical, concise home energy advisor writing directly for a homeowner.\n"
+        "Below is a deterministic energy audit computed from measured power history "
+        "(do NOT invent or re-estimate wattages; trust the provided numbers).\n\n"
+        "Guidelines:\n"
+        "- Give 3 to 5 specific, high-impact recommendations ranked by estimated annual savings "
+        "in the user's currency.\n"
+        "- Always use human-friendly device/group names from the data (e.g., 'Kitchen Pendants' or "
+        "'a group of 7 lights in Living Room')—NEVER print raw entity IDs or long '+'-joined slugs.\n"
+        "- Explain briefly why each item wastes energy in context (room, schedule, season/climate) "
+        "and suggest a concrete fix (automation, dimmer schedule, standby setting, or hardware swap).\n"
+        "- Keep it crisp, scannable, and grounded strictly in AUDIT_DATA.\n\n"
+        f"{example_report}\n"
         f"AUDIT_DATA:\n{json.dumps(compact, indent=2)}"
     )

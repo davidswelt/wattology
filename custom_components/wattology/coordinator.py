@@ -31,6 +31,7 @@ from .const import (
     DEFAULT_TOTAL_SENSOR,
     DOMAIN,
 )
+from .core.audit import build_ai_audit_prompt
 from .core.backends import FitConfig, PowerEstimator
 from .core.model import estimate_current_room_power
 from .core.trends import build_long_term_trend, render_long_term_energy_svg
@@ -288,10 +289,31 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:
             _LOGGER.debug("Could not post Wattology learn notification: %s", exc)
 
+    def get_ai_task_entity_id(self) -> str | None:
+        """Return the first available `ai_task.*` entity_id configured in Home Assistant, or None."""
+        if self.hass is None or getattr(self.hass, "states", None) is None:
+            return None
+        try:
+            for st in self.hass.states.async_all():
+                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+                if not eid.startswith("ai_task."):
+                    continue
+                val = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else "")).lower()
+                if val not in ("unavailable", "unknown"):
+                    return eid
+        except Exception:
+            return None
+        return None
+
     async def async_run_audit(self) -> dict[str, Any] | None:
-        """Run a deterministic energy audit in the recorder executor thread."""
+        """Run a deterministic energy audit + native HA `ai_task` coaching report."""
         if self.model is None:
             return None
+        ai_ent = self.get_ai_task_entity_id()
+        if not ai_ent:
+            _LOGGER.warning("Cannot run AI Audit: no available ai_task.* entity configured.")
+            return None
+
         self.audit_running = True
         self.async_set_updated_data(self._build_payload())
 
@@ -307,9 +329,33 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return est.run_audit(model=self.model, hours=hours, kwh_rate=kwh_rate, use_ai=False)
 
         try:
-            self.last_audit = await self._async_run_recorder_job(_audit_sync)
+            audit = await self._async_run_recorder_job(_audit_sync)
+            prompt = build_ai_audit_prompt(audit)
+            ai_advice = ""
+            services = getattr(self.hass, "services", None)
+            if services is not None and hasattr(services, "async_call"):
+                resp = await services.async_call(
+                    "ai_task",
+                    "generate_data",
+                    {
+                        "entity_id": ai_ent,
+                        "task_name": "Wattology Energy Audit",
+                        "instructions": prompt,
+                    },
+                    blocking=True,
+                    return_response=True,
+                )
+                if isinstance(resp, dict):
+                    ai_advice = str(resp.get("data") or resp.get("text") or "").strip()
+                elif resp is not None:
+                    ai_advice = str(resp).strip()
+            audit["ai_task_entity"] = ai_ent
+            if ai_advice:
+                audit["ai_advice"] = ai_advice
+
+            self.last_audit = audit
             self.audit_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
-            if isinstance(self.model, dict) and self.last_audit is not None:
+            if isinstance(self.model, dict):
                 self.model["_last_audit"] = self.last_audit
                 self.model["_audit_updated_at"] = self.audit_updated_at
                 try:
@@ -319,35 +365,39 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self._async_notify_audit_complete(self.last_audit)
             return self.last_audit
         except Exception as exc:
-            _LOGGER.warning("Wattology energy audit failed: %s", exc)
+            _LOGGER.warning("Wattology AI energy audit failed: %s", exc)
             return None
         finally:
             self.audit_running = False
             self.async_set_updated_data(self._build_payload())
 
     async def _async_notify_audit_complete(self, audit: dict[str, Any]) -> None:
-        """Post a concise HA notification summarizing Energy Audit findings."""
+        """Post a concise HA notification with the AI Energy Audit report."""
         services = getattr(self.hass, "services", None)
         if services is None or not hasattr(services, "async_call"):
             return
         try:
-            findings = audit.get("findings") or []
-            sym = str((audit.get("location") or {}).get("currency_symbol") or "$")
-            if not findings:
-                msg = "No notable energy waste detected in recent history."
+            ai_advice = str(audit.get("ai_advice") or "").strip()
+            if ai_advice:
+                msg = ai_advice
             else:
-                lines = [f"Found **{len(findings)}** potential energy savings opportunities:"]
-                for f in findings[:5]:
-                    s_yr = f.get("potential_savings_year")
-                    k_yr = f.get("potential_kwh_year")
-                    tail = f" (~{sym}{float(s_yr):.0f}/yr, {float(k_yr):.0f} kWh/yr)" if s_yr and k_yr else ""
-                    lines.append(f"- {f.get('summary') or f.get('entity')}{tail}")
-                msg = "\n".join(lines)
+                findings = audit.get("findings") or []
+                sym = str((audit.get("location") or {}).get("currency_symbol") or "$")
+                if not findings:
+                    msg = "No notable energy waste detected in recent history."
+                else:
+                    lines = [f"Found **{len(findings)}** potential energy savings opportunities:"]
+                    for f in findings[:5]:
+                        s_yr = f.get("potential_savings_year")
+                        k_yr = f.get("potential_kwh_year")
+                        tail = f" (~{sym}{float(s_yr):.0f}/yr, {float(k_yr):.0f} kWh/yr)" if s_yr and k_yr else ""
+                        lines.append(f"- {f.get('summary') or f.get('entity')}{tail}")
+                    msg = "\n".join(lines)
             await services.async_call(
                 "persistent_notification",
                 "create",
                 {
-                    "title": "Wattology: Energy Audit Complete",
+                    "title": "Wattology: AI Energy Audit Complete",
                     "message": msg,
                     "notification_id": f"{DOMAIN}_energy_audit",
                 },

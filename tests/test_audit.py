@@ -95,11 +95,11 @@ class TestEnergyAudit(unittest.TestCase):
         self.assertAlmostEqual(audit["span_hours"], 48.0, delta=0.1)
         # Shop light: 145W * 5h/day * 30d / 1000 = 21.75 kWh/mo
         top = {d["name"]: d for d in audit["top_devices"]}
-        self.assertAlmostEqual(top["light.shop"]["kwh_per_month"], 21.75, delta=0.5)
-        self.assertAlmostEqual(top["light.shop"]["daytime_hours_per_day"], 5.0, delta=0.2)
+        self.assertAlmostEqual(top["Shop"]["kwh_per_month"], 21.75, delta=0.5)
+        self.assertAlmostEqual(top["Shop"]["daytime_hours_per_day"], 5.0, delta=0.2)
         # Hallway light: 60W * 5h/day * 30d / 1000 = 9.0 kWh/mo, 5h/night overnight
-        self.assertAlmostEqual(top["light.hallway"]["kwh_per_month"], 9.0, delta=0.3)
-        self.assertAlmostEqual(top["light.hallway"]["overnight_hours_per_day"], 5.0, delta=0.2)
+        self.assertAlmostEqual(top["Hallway"]["kwh_per_month"], 9.0, delta=0.3)
+        self.assertAlmostEqual(top["Hallway"]["overnight_hours_per_day"], 5.0, delta=0.2)
 
         cats = {f["category"] for f in audit["findings"]}
         self.assertIn("overnight_on", cats)
@@ -108,15 +108,38 @@ class TestEnergyAudit(unittest.TestCase):
 
         report = pe.format_energy_audit_report(audit)
         self.assertIn("Home Energy Audit", report)
-        self.assertIn("light.shop", report)
-        self.assertIn("light.hallway", report)
+        self.assertIn("Shop", report)
+        self.assertIn("Hallway", report)
 
-        # Prompt must include entity IDs and region/climate, but NOT raw GPS coordinates
+        # Prompt must include few-shot example, region/climate, and NOT raw GPS coordinates
         prompt = pe.build_ai_audit_prompt(audit)
-        self.assertIn("light.hallway", prompt)
+        self.assertIn("EXAMPLE OF A GREAT REPORT", prompt)
         self.assertIn("US Northeast", prompt)
         self.assertNotIn("40.7128", prompt)
         self.assertNotIn("-74.006", prompt)
+
+        # Large group (4+ devices) summarizes cleanly instead of listing every slug
+        big_model = {
+            "total_sensor": "sensor.total",
+            "baseline_total_w": 50.0,
+            "features": [
+                {
+                    "name": "group:a+b+c+d+e",
+                    "members": [f"light.lr_{i}" for i in range(5)],
+                    "area": "Living Room",
+                    "watts_total": 120.0,
+                }
+            ],
+            "metered_consumers": [],
+        }
+        big_hist = {
+            "light.lr_0": [
+                {"entity_id": "light.lr_0", "state": "on", "last_changed": (t0 + dt.timedelta(hours=1)).isoformat(), "attributes": {}},
+                {"entity_id": "light.lr_0", "state": "off", "last_changed": (t0 + dt.timedelta(hours=5)).isoformat(), "attributes": {}},
+            ]
+        }
+        big_audit = pe.build_energy_audit(big_model, big_hist, ha_config=ha_cfg, now=t0 + dt.timedelta(hours=48))
+        self.assertEqual(big_audit["top_devices"][0]["name"], "a group of 5 lights in Living Room")
 
 
 if __name__ == "__main__":

@@ -276,7 +276,7 @@ def render_long_term_energy_svg(
     has_temp = any(m.get("avg_temp") is not None for m in months)
 
     pad_l = 56.0
-    pad_r = 54.0 if has_temp else 22.0
+    pad_r = 84.0 if has_temp else 22.0
     pad_t = 74.0
     pad_b = 52.0
     cw = width - pad_l - pad_r
@@ -344,7 +344,7 @@ def render_long_term_energy_svg(
             )
         els.append(
             f'<text x="{width - pad_r + 8:.1f}" y="{pad_t - 10:.1f}" text-anchor="start" fill="#f59e0b" '
-            f'font-family="system-ui,-apple-system,sans-serif" font-size="11" font-weight="600">Temp</text>'
+            f'font-family="system-ui,-apple-system,sans-serif" font-size="11" font-weight="600">Outside Temp</text>'
         )
 
     # Bars (Monthly kWh) + X labels

@@ -348,6 +348,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         }
         attrs["audit_running"] = bool(self.coordinator.audit_running)
         attrs["audit_updated_at"] = self.coordinator.audit_updated_at
+        attrs["ai_task_available"] = self.coordinator.get_ai_task_entity_id() is not None
         if self.coordinator.last_audit:
             findings = self.coordinator.last_audit.get("findings") or []
             loc = self.coordinator.last_audit.get("location") or {}
@@ -355,6 +356,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
             attrs["audit_currency_symbol"] = sym
             attrs["audit_findings_count"] = len(findings)
             attrs["audit_monthly_kwh"] = (self.coordinator.last_audit.get("summary") or {}).get("total_kwh_month")
+            attrs["audit_ai_report"] = str(self.coordinator.last_audit.get("ai_advice") or "").strip() or None
             attrs["audit_top_findings"] = [
                 {
                     "summary": f.get("summary") or f.get("entity") or "Finding",

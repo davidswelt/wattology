@@ -569,9 +569,12 @@ class PowerEstimator:
         ent_ids = list(dict.fromkeys(ent_ids))
         hist = self.ha.get_history(ent_ids, start, end, progress_cb=progress_cb) if ent_ids else {}
 
-        audit = build_energy_audit(m, hist, ha_config=ha_config, kwh_rate=kwh_rate, now=end)
+        states = self.ha.get_states()
+        states_by_id = {str(s.get("entity_id") or ""): s for s in states}
+        audit = build_energy_audit(
+            m, hist, ha_config=ha_config, states_by_id=states_by_id, kwh_rate=kwh_rate, now=end
+        )
         if use_ai:
-            states = self.ha.get_states()
             ai_ent = ai_task_entity or discover_ai_task_entity(states)
             if ai_ent:
                 self._log(f"Requesting AI energy-saving recommendations from {ai_ent}...")

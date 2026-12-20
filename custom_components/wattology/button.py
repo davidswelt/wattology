@@ -54,16 +54,20 @@ class RefitModelButton(ButtonEntity):
 
 
 class RunEnergyAuditButton(ButtonEntity):
-    """Trigger an immediate deterministic energy audit."""
+    """Trigger an AI-powered energy audit (unavailable/greyed out unless an AI Task is configured)."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:clipboard-pulse-outline"
+    _attr_icon = "mdi:creation"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_run_energy_audit"
-        self._attr_name = "Run Energy Audit"
+        self._attr_name = "Run AI Audit"
         self._attr_device_info = _device_info(entry_id)
+
+    @property
+    def available(self) -> bool:
+        return self._coordinator.get_ai_task_entity_id() is not None
 
     async def async_press(self) -> None:
         await self._coordinator.async_run_audit()

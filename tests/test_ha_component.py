@@ -243,6 +243,7 @@ class TestHAComponent(unittest.TestCase):
 
     def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
         _install_ha_stubs()
+        from custom_components.wattology.button import RunEnergyAuditButton
         from custom_components.wattology.config_flow import WattologyConfigFlow
         from custom_components.wattology.const import DASHBOARD_URL_PATH
         from custom_components.wattology.coordinator import WattologyCoordinator
@@ -385,6 +386,12 @@ class TestHAComponent(unittest.TestCase):
             self.assertTrue(sw.is_on)
             await sw.async_turn_off()
             self.assertFalse(sw.is_on)
+
+            # 7b. Run AI Audit button is unavailable (greyed out) until an ai_task.* entity exists
+            audit_btn = RunEnergyAuditButton(coord_boot, entry.entry_id)
+            self.assertFalse(audit_btn.available)
+            hass._states.append({"entity_id": "ai_task.google_ai_task", "state": "2026-12-20T00:00:00Z", "attributes": {}})
+            self.assertTrue(audit_btn.available)
 
             # 8. Auto-generated Wattology dashboard includes all 5 sections + Long-Term SVG
             self.assertIn("-", DASHBOARD_URL_PATH)

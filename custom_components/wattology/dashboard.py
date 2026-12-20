@@ -400,29 +400,34 @@ def build_wattology_dashboard_config(
         "{% set lo = img.attributes.get('low_month') -%}\n"
         "**Total:** {{ img.attributes.get('total_kwh') | round(0) | int }} kWh"
         "{% if pk %} · **Peak:** {{ pk.label if pk is mapping else pk }}{% if pk is mapping and pk.kwh is defined %} ({{ pk.kwh | round(0) | int }} kWh){% endif %}{% endif %}"
-        "{% if lo %} · **Low:** {{ lo.label if lo is mapping else lo }}{% if lo is mapping and lo.kwh is defined %} ({{ lo.kwh | round(0) | int }} kWh){% endif %}{% endif %}"
-        "{% if img.attributes.get('temp_corr') is not none %} · **Temp corr:** r = {{ img.attributes.get('temp_corr') | round(2) }}{% endif %}\n"
+        "{% if lo %} · **Low:** {{ lo.label if lo is mapping else lo }}{% if lo is mapping and lo.kwh is defined %} ({{ lo.kwh | round(0) | int }} kWh){% endif %}{% endif %}\n"
         "{% else -%}\n"
         "_Waiting for long-term statistics from Home Assistant recorder..._\n"
         "{% endif -%}\n"
         "{% if st is not none -%}\n"
         "{% if st.attributes.get('audit_running') -%}\n"
-        "\n_⏳ Running energy audit..._\n"
+        "\n_⏳ Running AI energy audit..._\n"
         "{% else -%}\n"
+        "{% set ai_rep = st.attributes.get('audit_ai_report') -%}\n"
         "{% set findings = st.attributes.get('audit_top_findings') or [] -%}\n"
         "{% set sym = st.attributes.get('audit_currency_symbol') or '$' -%}\n"
         "{% set aud_upd = st.attributes.get('audit_updated_at') -%}\n"
         "{% set aud_str = as_timestamp(aud_upd) | timestamp_custom('%b %-d, %-I:%M %p') if aud_upd else '' -%}\n"
-        "{% if findings -%}\n"
+        "{% if ai_rep -%}\n"
+        "\n{{ ai_rep }}\n"
+        "{% if aud_str %}\n_AI Audit · {{ aud_str }}_{% endif %}\n"
+        "{% elif findings -%}\n"
         "\n**Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
         "{% for f in findings -%}\n"
         "- {{ f.summary }}"
         "{% if f.potential_savings_year %} (**~{{ sym }}{{ f.potential_savings_year | round(0) | int }}/yr**{% if f.potential_kwh_year %}, {{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr{% endif %}){% elif f.potential_kwh_year %} (~{{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr){% endif %}\n"
         "{% endfor -%}\n"
         "{% elif aud_upd -%}\n"
-        "\n**Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
+        "\n**AI Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
+        "{% elif st.attributes.get('ai_task_available') -%}\n"
+        "\n_Press **Run AI Audit** above to analyze recent consumption for potential savings._\n"
         "{% else -%}\n"
-        "\n_Press **Run Audit** above to check recent usage for potential savings._\n"
+        "\n_Configure an AI Task integration (e.g. Google AI or OpenAI) in Home Assistant to enable **Run AI Audit**._\n"
         "{% endif -%}\n"
         "{% endif -%}\n"
         "{% endif -%}"
@@ -436,9 +441,12 @@ def build_wattology_dashboard_config(
                 "heading_style": "title",
                 "badges": [
                     {
-                        "type": "button",
-                        "text": "Run Audit",
-                        "icon": "mdi:clipboard-pulse-outline",
+                        "type": "entity",
+                        "entity": audit_btn,
+                        "name": "Run AI Audit",
+                        "icon": "mdi:creation",
+                        "show_state": False,
+                        "show_icon": True,
                         "tap_action": {
                             "action": "perform-action",
                             "perform_action": "button.press",
