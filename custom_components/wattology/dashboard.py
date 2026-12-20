@@ -351,53 +351,39 @@ def build_wattology_dashboard_config(
     })
 
     # ------------------------------------------------------------------
-    # 4. Metered Devices
+    # 4. Top Consumers (live metered + estimated active loads, ranked by W)
     # ------------------------------------------------------------------
-    skip_ids = sorted(
-        {
-            x
-            for x in ([total_sensor, est_total, base_power, unaccounted] + phase_sensors)
-            if x
-        }
-    )
-    emap = dict(metered_energy_map or {})
-    metered_md = (
-        "| Device | Now | Total |\n"
-        "|:---|---:|---:|\n"
-        f"{{% set energy_map = {emap!r} -%}}\n"
-        f"{{% set skip = {skip_ids!r} -%}}\n"
-        "{% set ns = namespace(rows=[]) -%}\n"
-        "{% for s in states.sensor if s.attributes.get('device_class') == 'power' "
-        "and not s.attributes.get('wattology_role') "
-        "and not s.entity_id.endswith('_estimated_power') "
-        "and not s.entity_id.endswith('_instantaneous_demand') "
-        "and s.entity_id not in skip "
-        "and s.state not in ['unavailable', 'unknown'] -%}\n"
-        "  {% set p = s.state | float(0) -%}\n"
-        "  {% set e_id = energy_map.get(s.entity_id, '') -%}\n"
-        "  {% set e_state = states(e_id) if e_id else 'unknown' -%}\n"
-        "  {% set p_str = (p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id=' ~ s.entity_id ~ ')' -%}\n"
-        "  {% set e_val = (e_state | float(0)) if is_number(e_state) else none -%}\n"
-        "  {% set e_fmt = (('%.1f' | format(e_val)) if e_val >= 10 else ('%.2f' | format(e_val))) if e_val is not none else '' -%}\n"
-        "  {% set e_str = ((e_fmt | string) ~ '\u00a0kWh\u00a0[↗](/history?entity_id=' ~ e_id ~ ')') if e_val is not none else '—' -%}\n"
-        "  {% set label = s.name | replace(' Power', '') -%}\n"
-        "  {% set ns.rows = ns.rows + [(p, label, p_str, e_str)] -%}\n"
+    top_consumers_md = (
+        f"{{% set tot = states['{est_total}'] -%}}\n"
+        "{% set items = (tot.attributes.get('top_consumers') or []) if tot is not none else [] -%}\n"
+        "{% if items -%}\n"
+        "| Consumer | Area | Now |\n"
+        "|:---|:---|---:|\n"
+        "{% for c in items -%}\n"
+        "  {% set w_txt = (c.watts | round(0) | int | string) ~ '\u00a0W' -%}\n"
+        "  {% if c.entity_id -%}\n"
+        "    {% set w_cell = w_txt ~ '\u00a0[↗](/history?entity_id=' ~ c.entity_id ~ ')' -%}\n"
+        "  {% else -%}\n"
+        "    {% set w_cell = w_txt -%}\n"
+        "  {% endif -%}\n"
+        "  {% set area_cell = (c.area ~ '\u00a0[↗](/config/areas/area/' ~ c.area_slug ~ ')') if c.area_slug in areas() else c.area -%}\n"
+        "| {{ c.name }} | {{ area_cell }} | {{ w_cell }} |\n"
         "{% endfor -%}\n"
-        "{% for p, label, p_str, e_str in ns.rows | sort(attribute=0, reverse=true) -%}\n"
-        "| {{ label }} | {{ p_str }} | {{ e_str }} |\n"
-        "{% endfor -%}"
+        "{% else -%}\n"
+        "_Only House Baseline is drawing power right now._\n"
+        "{% endif -%}"
     )
     sections.append({
         "type": "grid",
         "cards": [
             {
                 "type": "heading",
-                "heading": "Metered Devices",
+                "heading": "Top Consumers",
                 "heading_style": "title",
             },
             {
                 "type": "markdown",
-                "content": metered_md,
+                "content": top_consumers_md,
                 "grid_options": {"columns": "full"},
             },
         ],

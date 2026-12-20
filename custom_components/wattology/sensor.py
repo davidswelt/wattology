@@ -190,7 +190,12 @@ class AggregatePowerSensor(_LivePowerSensorBase):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"wattology_role": self._uid_suffix}
+        attrs: dict[str, Any] = {"wattology_role": self._uid_suffix}
+        if self._uid_suffix == "estimated_total_power":
+            live = self.coordinator.compute_live_rooms()
+            if live:
+                attrs["top_consumers"] = list(live.get("active_consumers") or [])[:12]
+        return attrs
 
 
 class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSensor):

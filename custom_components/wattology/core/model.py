@@ -528,12 +528,47 @@ def estimate_current_room_power(
                     pass
         return 1.0
 
+    def _friendly_name(eid: str) -> str:
+        st = states_by_id.get(eid)
+        if st:
+            fn = str((st.get("attributes") or {}).get("friendly_name") or "").strip()
+            if fn:
+                for suf in (" Power", " Watts", " Watt"):
+                    if fn.endswith(suf) and len(fn) > len(suf):
+                        fn = fn[: -len(suf)]
+                        break
+                return fn
+        obj = eid.split(".", 1)[-1]
+        return obj.replace("_", " ").strip().title()
+
+    def _group_label(members: list[str], area: str) -> str:
+        if len(members) >= 4:
+            kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
+            return f"Group of {len(members)} {kind}"
+        uniq = list(dict.fromkeys(_friendly_name(m) for m in members))
+        if len(uniq) == 1:
+            return uniq[0]
+        if len(uniq) == 2:
+            return f"{uniq[0]} & {uniq[1]}"
+        return f"{', '.join(uniq[:-1])}, & {uniq[-1]}"
+
     rooms: dict[str, float] = {}
+    active_consumers: list[dict[str, Any]] = []
     for mc in model.get("metered_consumers", []):
         area = mc.get("area") or "Unassigned"
         ms = mc.get("entity_id", "")
         cur_w = _safe_float_watts(states_by_id.get(ms, {}))
-        rooms[area] = rooms.get(area, 0.0) + (cur_w if cur_w is not None else 0.0)
+        val_w = cur_w if cur_w is not None else 0.0
+        rooms[area] = rooms.get(area, 0.0) + val_w
+        if val_w >= 1.0:
+            active_consumers.append({
+                "name": _friendly_name(ms),
+                "area": area,
+                "area_slug": slugify_area(area),
+                "watts": round(val_w, 1),
+                "kind": "metered",
+                "entity_id": ms,
+            })
 
     for grp in model.get("features", []):
         w = float(grp.get("watts_total") or 0.0)
@@ -559,8 +594,19 @@ def estimate_current_room_power(
                 level = max(_live_level(e, use_brightness=False) for e in other_members)
         else:
             level = max(_live_level(e, use_brightness=not has_b_key) for e in members)
-        rooms[area] = rooms.get(area, 0.0) + w * level
+        cur_load = w * level
+        rooms[area] = rooms.get(area, 0.0) + cur_load
+        if cur_load >= 1.0:
+            active_consumers.append({
+                "name": _group_label(list(members), area),
+                "area": area,
+                "area_slug": slugify_area(area),
+                "watts": round(cur_load, 1),
+                "kind": "estimated",
+                "entity_id": members[0] if len(members) == 1 else "",
+            })
 
+    active_consumers.sort(key=lambda c: -float(c["watts"]))
     rooms_rounded = {area: round(val, 1) for area, val in sorted(rooms.items(), key=lambda kv: -kv[1])}
     b_by_phase = model.get("baseline_by_phase") or {}
     baseline_w = round(sum(float(v) for v in b_by_phase.values()) if b_by_phase else float(model.get("baseline_total") or 0.0), 1)
@@ -574,6 +620,7 @@ def estimate_current_room_power(
         "estimated_total_w": estimated_total_w,
         "actual_total_w": round(actual_total_w, 1) if actual_total_w is not None else None,
         "unaccounted_w": unaccounted_w,
+        "active_consumers": active_consumers,
     }
 
 def _is_varying_dimmer(col: np.ndarray, min_on_std: float = 0.03) -> bool:
