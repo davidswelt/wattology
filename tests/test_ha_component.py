@@ -353,10 +353,12 @@ class TestHAComponent(unittest.TestCase):
             self.assertIn(b"<svg ", svg_bytes)
             self.assertEqual(len(img_e.extra_state_attributes["months"]), 4)
 
-            # 4. Instant persisted boot on restart (no refit needed!)
+            # 4. Instant persisted boot on restart (no refit needed, manual-only by default!)
             coord_boot = WattologyCoordinator(hass, entry, store=store)
+            self.assertIsNone(coord_boot.update_interval)
             self.assertTrue(await coord_boot.async_load_persisted())
             self.assertEqual(coord_boot.status, "ready")
+            self.assertIsNotNone(coord_boot.long_term_svg)
 
             # 5. Live SensorEntities compute accurate Wattages from hass.states
             status_s = WattologyStatusSensor(coord_boot, entry.entry_id)

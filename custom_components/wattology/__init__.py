@@ -24,9 +24,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 1. Load persisted model immediately so sensors have values at boot without waiting.
     has_saved = await coordinator.async_load_persisted()
 
-    # 2. If no model has been saved yet, run an initial fit (cold-start safe);
-    #    otherwise defer the background refresh until HA has finished starting so
-    #    meter integrations (Tuya, Zigbee, ESPHome, etc.) have populated hass.states.
+    # 2. Only auto-fit on initial install (when no persisted model exists yet).
+    #    Once fitted and stored in `.storage`, startups reuse the saved model
+    #    immediately and refits are triggered manually via the Refit button.
     if not has_saved:
         if getattr(hass, "is_running", True):
             await coordinator.async_refresh()
@@ -38,18 +38,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
-            )
-    else:
-        if getattr(hass, "is_running", True):
-            hass.async_create_task(coordinator.async_request_refresh())
-        else:
-            from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
-
-            def _on_ha_started_bg(_event: object) -> None:
-                hass.async_create_task(coordinator.async_request_refresh())
-
-            entry.async_on_unload(
-                hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started_bg)
             )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator

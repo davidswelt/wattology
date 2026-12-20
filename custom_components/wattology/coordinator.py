@@ -88,7 +88,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER,
             config_entry=entry,
             name=f"{DOMAIN}_{entry.entry_id}",
-            update_interval=dt.timedelta(hours=max(1.0, refit_h)),
+            update_interval=dt.timedelta(hours=refit_h) if refit_h > 0.0 else None,
         )
 
     def _get_opt(self, key: str, default: Any) -> Any:

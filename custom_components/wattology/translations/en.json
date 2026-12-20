@@ -20,7 +20,7 @@
           "total_sensor": "Whole-house total power sensor ('auto' to detect)",
           "phase_sensors": "Phase / circuit power sensors (comma-separated, 'auto', or 'none')",
           "hours": "History lookback window (hours)",
-          "refit_interval_hours": "Automatic refit interval (hours)",
+          "refit_interval_hours": "Automatic refit interval (hours, 0 = manual only)",
           "domains": "Tracked controllable domains (comma-separated)",
           "half_life_hours": "Recency weighting half-life (hours, 0 = equal weight)",
           "dimmer_gamma": "Dimmer power curve exponent (1.0 = linear)",
