@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN, PLATFORMS
+from .const import DASHBOARD_SCHEMA_VERSION, DOMAIN, PLATFORMS
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -54,9 +54,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return (topo, phases)
 
     last_sig = _topo_sig()
-    hass.async_create_task(
-        async_ensure_wattology_dashboard(hass, coordinator, entry.entry_id, force_update=False)
-    )
+    saved_ver = int((coordinator.model or {}).get("_dashboard_version") or 0)
+    needs_upgrade = saved_ver < DASHBOARD_SCHEMA_VERSION
+
+    async def _sync_initial_dashboard() -> None:
+        ok = await async_ensure_wattology_dashboard(
+            hass, coordinator, entry.entry_id, force_update=needs_upgrade
+        )
+        if ok and needs_upgrade and isinstance(coordinator.model, dict):
+            coordinator.model["_dashboard_version"] = DASHBOARD_SCHEMA_VERSION
+            try:
+                await coordinator._store.async_save(coordinator.model)
+            except Exception:
+                pass
+
+    hass.async_create_task(_sync_initial_dashboard())
 
     def _on_coord_topology_change() -> None:
         nonlocal last_sig

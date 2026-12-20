@@ -244,7 +244,49 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:
             _LOGGER.warning("Failed to persist Wattology model: %s", exc)
 
+        # Send a concise HA persistent notification summarizing what was learned
+        await self._async_notify_model_learned(new_model)
+
         return self._build_payload()
+
+    async def _async_notify_model_learned(self, model: dict[str, Any]) -> None:
+        """Post a user-friendly HA notification summarizing recognized meters and learned loads."""
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return
+        try:
+            topo = model.get("meter_topology") or {}
+            topo_desc = str(topo.get("description") or topo.get("topology") or "Unknown meter")
+            total_s = str(model.get("total_sensor") or "")
+            phases = [str(p) for p in (model.get("phase_sensors") or []) if p]
+            feats = [f for f in (model.get("features") or []) if float(f.get("watts_total") or 0.0) >= 1.0]
+            areas = sorted({str(f.get("area") or "Unassigned") for f in feats})
+            fit = model.get("fit") or {}
+            tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
+            r2 = tot_m.get("r2")
+            mae = tot_m.get("mae_w")
+            base_w = float(model.get("baseline_total_w") or 0.0)
+
+            lines = [
+                f"**Meter:** {topo_desc}",
+                f"**Total sensor:** `{total_s}`" if total_s else "",
+                f"**Channels ({len(phases)}):** " + ", ".join(f"`{p}`" for p in phases) if phases else "",
+                f"**Estimated loads:** {len(feats)} controllable loads across {len(areas)} rooms (Baseline: {base_w:.0f} W)",
+            ]
+            if r2 is not None and mae is not None:
+                lines.append(f"**Accuracy:** R² = {float(r2):.2f}, ±{float(mae):.0f} W MAE")
+            msg = "\n".join(line for line in lines if line)
+            await services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "Wattology: Power Loads Learned",
+                    "message": msg,
+                    "notification_id": f"{DOMAIN}_learn_loads",
+                },
+            )
+        except Exception as exc:
+            _LOGGER.debug("Could not post Wattology learn notification: %s", exc)
 
     async def async_run_audit(self) -> dict[str, Any] | None:
         """Run a deterministic energy audit in the recorder executor thread."""
@@ -274,6 +316,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._store.async_save(self.model)
                 except Exception:
                     pass
+                await self._async_notify_audit_complete(self.last_audit)
             return self.last_audit
         except Exception as exc:
             _LOGGER.warning("Wattology energy audit failed: %s", exc)
@@ -281,6 +324,36 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             self.audit_running = False
             self.async_set_updated_data(self._build_payload())
+
+    async def _async_notify_audit_complete(self, audit: dict[str, Any]) -> None:
+        """Post a concise HA notification summarizing Energy Audit findings."""
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return
+        try:
+            findings = audit.get("findings") or []
+            sym = str((audit.get("location") or {}).get("currency_symbol") or "$")
+            if not findings:
+                msg = "No notable energy waste detected in recent history."
+            else:
+                lines = [f"Found **{len(findings)}** potential energy savings opportunities:"]
+                for f in findings[:5]:
+                    s_yr = f.get("potential_savings_year")
+                    k_yr = f.get("potential_kwh_year")
+                    tail = f" (~{sym}{float(s_yr):.0f}/yr, {float(k_yr):.0f} kWh/yr)" if s_yr and k_yr else ""
+                    lines.append(f"- {f.get('summary') or f.get('entity')}{tail}")
+                msg = "\n".join(lines)
+            await services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "Wattology: Energy Audit Complete",
+                    "message": msg,
+                    "notification_id": f"{DOMAIN}_energy_audit",
+                },
+            )
+        except Exception as exc:
+            _LOGGER.debug("Could not post Wattology audit notification: %s", exc)
 
     # ------------------------------------------------------------------
     # Centralized live state tracking, caching, and cumulative energy hooks

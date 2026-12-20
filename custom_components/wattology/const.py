@@ -8,6 +8,7 @@ PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
 DASHBOARD_ICON = "mdi:flash"
+DASHBOARD_SCHEMA_VERSION = 2
 
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_model"
