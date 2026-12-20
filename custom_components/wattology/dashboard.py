@@ -184,7 +184,7 @@ def build_wattology_dashboard_config(
         "type": "statistics-graph",
         "title": "Power Profile",
         "chart_type": "line",
-        "period": "hour",
+        "period": "5minute",
         "stat_types": ["mean"],
         "energy_date_selection": True,
         "collection_key": "energy_wattology",
@@ -232,7 +232,7 @@ def build_wattology_dashboard_config(
         phase_cards.append({
             "type": "statistics-graph",
             "chart_type": "line",
-            "period": "hour",
+            "period": "5minute",
             "stat_types": ["mean"],
             "energy_date_selection": True,
             "collection_key": "energy_wattology",
