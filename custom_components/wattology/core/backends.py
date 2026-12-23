@@ -52,6 +52,7 @@ from .model import (
     summarize_history_span,
 )
 from .topology import (
+    compile_manual_topology,
     discover_dimmable_entities,
     discover_entity_ids,
     discover_metered_power_sensors,
@@ -228,6 +229,7 @@ class FitConfig:
 
     total_sensor: str = "auto"
     phase_sensors: str = "auto"
+    circuit_sensors: dict[str, list[str]] | None = None
     metered_sensors: str = "auto"
     hours: float = 60.0
     guard_seconds: float = 4.0
@@ -299,7 +301,20 @@ class PowerEstimator:
 
         tot_arg = cfg.total_sensor.strip()
         ph_arg = cfg.phase_sensors.strip()
-        if tot_arg.lower() == "auto" or ph_arg.lower() == "auto":
+        manual_circuits = dict(cfg.circuit_sensors) if isinstance(cfg.circuit_sensors, dict) else None
+        has_manual_circuits = bool(manual_circuits)
+
+        if has_manual_circuits:
+            # Explicit manual per-circuit or hybrid configuration (with per-circuit parent phases)
+            manual_phases = (
+                []
+                if ph_arg.lower() in ("auto", "none", "")
+                else [x.strip() for x in ph_arg.split(",") if x.strip()]
+            )
+            meter_topology = compile_manual_topology(tot_arg, manual_phases, manual_circuits or {})
+            total_sensor = meter_topology["total_sensor"]
+            phase_sensors = meter_topology["phase_sensors"]
+        elif tot_arg.lower() == "auto" or ph_arg.lower() == "auto":
             device_map = self.ha.get_device_map()
             candidate_power_ids = discover_metered_power_sensors(states, "", [])
             if candidate_power_ids:

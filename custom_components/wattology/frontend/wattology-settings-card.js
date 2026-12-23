@@ -58,13 +58,7 @@ class WattologySettingsCard extends HTMLElement {
         this._dirtyOverrides = false;
       }
       if (!preserveDraft || !this._topoDraft) {
-        this._topoDraft = {
-          total_sensor: res.options.total_sensor || "",
-          phase_sensors: [...(res.options.phase_sensors || [])],
-          domains: [...(res.options.domains || [])],
-          hours: Number(res.options.hours ?? 240),
-          kwh_rate: Number(res.options.kwh_rate ?? 0.2),
-        };
+        this._topoDraft = this._makeTopoDraft(res.options);
       }
       // Auto-expand rooms that have active overrides (or first 2 rooms if none)
       if (Object.keys(this._expandedRooms).length === 0) {
@@ -92,6 +86,38 @@ class WattologySettingsCard extends HTMLElement {
           : msg;
       this._render();
     }
+  }
+
+  _makeTopoDraft(opts) {
+    const o = opts || {};
+    const rawCirc = o.circuit_sensors || {};
+    const circuits = {};
+    for (const [k, v] of Object.entries(rawCirc)) {
+      circuits[k] = Array.isArray(v) ? [...v] : [];
+    }
+    return {
+      total_sensor: o.total_sensor || "",
+      phase_sensors: [...(o.phase_sensors || [])],
+      circuit_sensors: circuits,
+      domains: [...(o.domains || [])],
+      hours: Number(o.hours ?? 240),
+      kwh_rate: Number(o.kwh_rate ?? 0.2),
+    };
+  }
+
+  _shortPhaseLabel(id, idx) {
+    const low = String(id || "").toLowerCase();
+    for (const [suf, lbl] of [
+      ["_a", "Phase A"],
+      ["_b", "Phase B"],
+      ["_c", "Phase C"],
+      ["_l1", "L1"],
+      ["_l2", "L2"],
+      ["_l3", "L3"],
+    ]) {
+      if (low.endsWith(suf)) return lbl;
+    }
+    return `Phase ${idx + 1}`;
   }
 
   _showToast(msg) {
@@ -176,19 +202,15 @@ class WattologySettingsCard extends HTMLElement {
         apply: true,
       });
       this._data = res;
-      this._topoDraft = {
-        total_sensor: res.options.total_sensor || "",
-        phase_sensors: [...(res.options.phase_sensors || [])],
-        domains: [...(res.options.domains || [])],
-        hours: Number(res.options.hours ?? 240),
-        kwh_rate: Number(res.options.kwh_rate ?? 0.2),
-      };
+      this._topoDraft = this._makeTopoDraft(res.options);
       this._saving = false;
       const nOv = Object.keys(this._overrides).length;
+      const nPh = this._topoDraft.phase_sensors.length;
+      const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
       const det = res.detected?.total_sensor || res.options.total_sensor || "auto";
       this._showToast(
-        `Re-detected topology (${det}, ${this._topoDraft.phase_sensors.length} channel${
-          this._topoDraft.phase_sensors.length === 1 ? "" : "s"
+        `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
+          nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
         }). Kept ${nOv} wattage override${nOv === 1 ? "" : "s"}.`
       );
     } catch (err) {
@@ -207,18 +229,13 @@ class WattologySettingsCard extends HTMLElement {
         type: "wattology/save_topology",
         total_sensor: this._topoDraft.total_sensor || "auto",
         phase_sensors: this._topoDraft.phase_sensors || [],
+        circuit_sensors: this._topoDraft.circuit_sensors || {},
         domains: this._topoDraft.domains || [],
         hours: Number(this._topoDraft.hours || 240),
-        kwh_rate: Number(this._topoDraft.kwh_rate || 0),
+        kwh_rate: Number(this._topoDraft.kwh_rate ?? 0),
       });
       this._data = res;
-      this._topoDraft = {
-        total_sensor: res.options.total_sensor || "",
-        phase_sensors: [...(res.options.phase_sensors || [])],
-        domains: [...(res.options.domains || [])],
-        hours: Number(res.options.hours ?? 240),
-        kwh_rate: Number(res.options.kwh_rate ?? 0.2),
-      };
+      this._topoDraft = this._makeTopoDraft(res.options);
       this._saving = false;
       this._screen = "main";
       this._openDropdown = null;
@@ -559,6 +576,33 @@ class WattologySettingsCard extends HTMLElement {
         .dd-item:hover { background: rgba(127,127,127,0.12); }
         .dd-sub { font-size: 11px; font-family: monospace; color: var(--secondary-text-color); }
         .muted { color: var(--secondary-text-color); font-size: 13px; }
+        .circ-row {
+          width: 100%;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: var(--secondary-background-color, rgba(127,127,127,0.08));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.2));
+        }
+        .phase-pill {
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 500;
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.3));
+          background: transparent;
+          color: var(--secondary-text-color);
+        }
+        .phase-pill.active {
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.18);
+          border-color: var(--primary-color, #03a9f4);
+          color: var(--primary-color, #03a9f4);
+          font-weight: 600;
+        }
       </style>
     `;
 
@@ -730,7 +774,19 @@ class WattologySettingsCard extends HTMLElement {
       // Topology sub-screen
       const draft = this._topoDraft;
       const sensors = d.power_sensors || [];
-      const remPhases = sensors.filter((s) => !draft.phase_sensors.includes(s.entity_id));
+      const circuitIds = Object.keys(draft.circuit_sensors || {});
+      const remPhases = sensors.filter(
+        (s) =>
+          !draft.phase_sensors.includes(s.entity_id) &&
+          !circuitIds.includes(s.entity_id) &&
+          s.entity_id !== draft.total_sensor
+      );
+      const remCircuits = sensors.filter(
+        (s) =>
+          !circuitIds.includes(s.entity_id) &&
+          !draft.phase_sensors.includes(s.entity_id) &&
+          s.entity_id !== draft.total_sensor
+      );
       const remDomains = (d.all_domains || []).filter((dom) => !draft.domains.includes(dom));
       const sq = (this._sensorSearch || "").toLowerCase();
       const filteredTotal = sq
@@ -793,7 +849,7 @@ class WattologySettingsCard extends HTMLElement {
               </div>
 
               <div class="field">
-                <label>Phase or circuit power sensors</label>
+                <label>Main AC phase sensors (optional — e.g. Phase A/B/C or L1/L2)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
                   <div class="chips">
                     ${
@@ -806,10 +862,10 @@ class WattologySettingsCard extends HTMLElement {
                           </span>
                         `
                         )
-                        .join("") || `<span class="muted">None selected</span>`
+                        .join("") || `<span class="muted">None (single whole-house meter or pure per-circuit)</span>`
                     }
                   </div>
-                  ${remPhases.length ? `<button type="button" id="dd-phase-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add power sensor</button>` : ""}
+                  ${remPhases.length ? `<button type="button" id="dd-phase-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add phase sensor</button>` : ""}
                 </div>
                 ${
                   this._openDropdown === "phases"
@@ -819,6 +875,60 @@ class WattologySettingsCard extends HTMLElement {
                         .map(
                           (s) => `
                           <button type="button" class="dd-item" data-add-phase="${this._esc(s.entity_id)}">
+                            <div><div>${this._esc(s.name)}</div><div class="dd-sub">${this._esc(s.entity_id)}</div></div>
+                            <span class="dd-sub">${this._esc(s.state)}</span>
+                          </button>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : ""
+                }
+              </div>
+
+              <div class="field">
+                <label>Circuit / breaker power sensors (optional — assign parent phase(s) for hybrid panels)</label>
+                <div class="input-box" style="flex-direction:column;align-items:stretch;gap:8px">
+                  ${
+                    circuitIds.length
+                      ? circuitIds
+                          .map((cid) => {
+                            const parents = draft.circuit_sensors[cid] || [];
+                            const phasePills = draft.phase_sensors.length
+                              ? draft.phase_sensors
+                                  .map((pid, idx) => {
+                                    const on = parents.includes(pid);
+                                    return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-toggle-cp="${this._esc(cid)}" data-phase-id="${this._esc(pid)}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
+                                  })
+                                  .join("")
+                              : `<span class="dd-sub">under Whole-House Total</span>`;
+                            return `
+                              <div class="circ-row">
+                                <div style="min-width:0;flex:1">
+                                  <div style="font-size:13px;font-weight:500">⚡ ${this._esc(this._sensorName(cid))}</div>
+                                  <div class="dd-sub">${this._esc(cid)}</div>
+                                </div>
+                                <div class="chips">
+                                  ${phasePills}
+                                  <button type="button" class="clear-btn" data-rm-circ="${this._esc(cid)}" title="Remove circuit">×</button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join("")
+                      : `<span class="muted">None configured</span>`
+                  }
+                  ${remCircuits.length ? `<div><button type="button" id="dd-circ-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add circuit sensor</button></div>` : ""}
+                </div>
+                ${
+                  this._openDropdown === "circuits"
+                    ? `
+                    <div class="dropdown">
+                      ${remCircuits
+                        .map(
+                          (s) => `
+                          <button type="button" class="dd-item" data-add-circ="${this._esc(s.entity_id)}">
                             <div><div>${this._esc(s.name)}</div><div class="dd-sub">${this._esc(s.entity_id)}</div></div>
                             <span class="dd-sub">${this._esc(s.state)}</span>
                           </button>
@@ -975,14 +1085,7 @@ class WattologySettingsCard extends HTMLElement {
   _bindTopologyEvents() {
     const root = this.shadowRoot;
     const goBack = () => {
-      const opts = this._data?.options || {};
-      this._topoDraft = {
-        total_sensor: opts.total_sensor || "",
-        phase_sensors: [...(opts.phase_sensors || [])],
-        domains: [...(opts.domains || [])],
-        hours: Number(opts.hours ?? 240),
-        kwh_rate: Number(opts.kwh_rate ?? 0.2),
-      };
+      this._topoDraft = this._makeTopoDraft(this._data?.options);
       this._screen = "main";
       this._openDropdown = null;
       this._render();
@@ -1037,9 +1140,50 @@ class WattologySettingsCard extends HTMLElement {
     });
     root.querySelectorAll("[data-rm-phase]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this._topoDraft.phase_sensors = this._topoDraft.phase_sensors.filter(
-          (x) => x !== btn.dataset.rmPhase
-        );
+        const pid = btn.dataset.rmPhase;
+        this._topoDraft.phase_sensors = this._topoDraft.phase_sensors.filter((x) => x !== pid);
+        // Remove deleted phase from any circuit's parent-phase list
+        for (const cid of Object.keys(this._topoDraft.circuit_sensors || {})) {
+          this._topoDraft.circuit_sensors[cid] = (this._topoDraft.circuit_sensors[cid] || []).filter(
+            (p) => p !== pid
+          );
+        }
+        this._render();
+      });
+    });
+
+    root.getElementById("dd-circ-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "circuits" ? null : "circuits";
+      this._render();
+    });
+    root.querySelectorAll("[data-add-circ]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = btn.dataset.addCirc;
+        if (!this._topoDraft.circuit_sensors) this._topoDraft.circuit_sensors = {};
+        // Default to first phase if main phases exist, so user can adjust with 1 click
+        this._topoDraft.circuit_sensors[cid] = this._topoDraft.phase_sensors.length
+          ? [this._topoDraft.phase_sensors[0]]
+          : [];
+        this._openDropdown = null;
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-rm-circ]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        delete this._topoDraft.circuit_sensors[btn.dataset.rmCirc];
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-toggle-cp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cid = btn.dataset.toggleCp;
+        const pid = btn.dataset.phaseId;
+        const cur = this._topoDraft.circuit_sensors[cid] || [];
+        if (cur.includes(pid)) {
+          this._topoDraft.circuit_sensors[cid] = cur.filter((p) => p !== pid);
+        } else {
+          this._topoDraft.circuit_sensors[cid] = [...cur, pid];
+        }
         this._render();
       });
     });

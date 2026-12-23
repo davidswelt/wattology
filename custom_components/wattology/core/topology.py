@@ -55,6 +55,149 @@ _PHASE_2_SUFFIX_SETS: tuple[tuple[str, str], ...] = (
     ("_1", "_2"),
 )
 
+def extract_circuit_phase_map(
+    model_or_topo: dict[str, Any] | None,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Extract `(main_phases, circuit_sensors)` from a detected topology or saved model.
+
+    Maps every auto-detected topology (`single`, `2-phase`, `3-phase`, `per-circuit`,
+    `hybrid`) 1-to-1 into the manual configuration fields so everything can be inspected
+    and overridden cleanly:
+      - `main_phases`: list of main AC phase sensor entity_ids (empty for single / pure per-circuit)
+      - `circuit_sensors`: `{circuit_entity_id: [parent_phase_ids...]}`
+    """
+    if not isinstance(model_or_topo, dict):
+        return [], {}
+    topo = model_or_topo.get("meter_topology") if "meter_topology" in model_or_topo else model_or_topo
+    topo = topo if isinstance(topo, dict) else {}
+
+    monitored = [
+        str(c)
+        for c in (model_or_topo.get("monitored_circuits") or topo.get("monitored_circuits") or [])
+        if c and not str(c).startswith("virtual:")
+    ]
+    v_res = model_or_topo.get("virtual_phase_residuals") or topo.get("virtual_phase_residuals") or {}
+    parent_phases = [
+        str(p)
+        for p in (model_or_topo.get("parent_phase_sensors") or topo.get("parent_phase_sensors") or [])
+        if p and not str(p).startswith("virtual:")
+    ]
+    raw_phases = [
+        str(p)
+        for p in (model_or_topo.get("phase_sensors") or topo.get("phase_sensors") or [])
+        if p and not str(p).startswith("virtual:")
+    ]
+
+    if monitored:
+        main_phases = list(dict.fromkeys(parent_phases))
+        main_set = set(main_phases)
+        circuit_map: dict[str, list[str]] = {}
+        for c in dict.fromkeys(monitored):
+            parents: list[str] = []
+            for recipe in v_res.values():
+                if not isinstance(recipe, dict):
+                    continue
+                parent = str(recipe.get("parent") or "")
+                sub = recipe.get("subtract") or {}
+                if parent in main_set and float(sub.get(c, 0.0) or 0.0) > 0.0 and parent not in parents:
+                    parents.append(parent)
+            circuit_map[c] = parents
+        return main_phases, circuit_map
+
+    return list(dict.fromkeys(raw_phases)), {}
+
+
+def compile_manual_topology(
+    total_sensor: str,
+    main_phases: list[str],
+    circuit_sensors: dict[str, list[str]],
+) -> dict[str, Any]:
+    """Compile manual `(total_sensor, main_phases, circuit_sensors)` into a full topology dict.
+
+    Supports all 5 layouts (`single`, `2-phase`, `3-phase`, `per-circuit`, and `hybrid`
+    with explicit per-circuit parent-phase assignments for 120V single-phase and 240V
+    two-phase circuits) with zero double-counting.
+    """
+    tot_clean = str(total_sensor or "").strip()
+    if tot_clean.lower() == "auto":
+        tot_clean = ""
+    phases = [
+        str(p).strip()
+        for p in dict.fromkeys(main_phases or [])
+        if str(p).strip() and not str(p).strip().startswith("virtual:")
+    ]
+    phase_set = set(phases)
+    circuits: dict[str, list[str]] = {}
+    for c_raw, p_list in (circuit_sensors or {}).items():
+        c = str(c_raw).strip()
+        if not c or c.startswith("virtual:") or c in phase_set or c == tot_clean:
+            continue
+        valid_parents = [str(p).strip() for p in dict.fromkeys(p_list or []) if str(p).strip() in phase_set]
+        circuits[c] = valid_parents
+
+    if not circuits:
+        n_ch = len(phases)
+        t_label = "single" if n_ch == 0 else ("2-phase" if n_ch == 2 else ("3-phase" if n_ch == 3 else f"{n_ch}-phase"))
+        eff_tot = tot_clean or ("virtual:sum_of_phases" if phases else "auto")
+        return {
+            "topology": t_label,
+            "total_sensor": eff_tot,
+            "phase_sensors": phases,
+            "description": f"Configured {t_label} ({n_ch or 1} channel{'s' if (n_ch or 1) != 1 else ''})",
+        }
+
+    monitored = list(circuits.keys())
+    if phases:
+        # Hybrid: main AC phases + monitored sub-circuits with per-phase unmonitored residuals
+        eff_tot = tot_clean or "virtual:sum_of_phases"
+        v_res: dict[str, dict[str, Any]] = {}
+        residual_channels: list[str] = []
+        for p in phases:
+            sub: dict[str, float] = {}
+            for c in monitored:
+                c_parents = circuits[c]
+                if c_parents:
+                    if p in c_parents:
+                        sub[c] = round(1.0 / len(c_parents), 4)
+                else:
+                    # Unassigned circuit under hybrid: split equally across main phases
+                    sub[c] = round(1.0 / len(phases), 4)
+            if sub:
+                slug = p.split(".", 1)[-1]
+                v_name = f"virtual:unmonitored_{slug}"
+                v_res[v_name] = {"parent": p, "subtract": sub}
+                residual_channels.append(v_name)
+            else:
+                residual_channels.append(p)
+        return {
+            "topology": "hybrid",
+            "total_sensor": eff_tot,
+            "phase_sensors": monitored + residual_channels,
+            "parent_phase_sensors": phases,
+            "monitored_circuits": monitored,
+            "virtual_phase_residuals": v_res,
+            "description": f"Configured hybrid ({len(phases)} phases + {len(monitored)} circuits)",
+        }
+
+    # Per-circuit (no main phase clamps)
+    if tot_clean and not tot_clean.startswith("virtual:"):
+        v_res = {"virtual:unmonitored": {"parent": tot_clean, "subtract": {c: 1.0 for c in monitored}}}
+        eff_channels = monitored + ["virtual:unmonitored"]
+        eff_tot = tot_clean
+    else:
+        v_res = {}
+        eff_channels = list(monitored)
+        eff_tot = "virtual:sum_of_phases"
+    return {
+        "topology": "per-circuit",
+        "total_sensor": eff_tot,
+        "phase_sensors": eff_channels,
+        "monitored_circuits": monitored,
+        "virtual_phase_residuals": v_res,
+        "description": f"Configured per-circuit ({len(monitored)} circuits)",
+    }
+
+
 def _discover_topology_from_history(
     all_power: list[str],
     states_by_id: dict[str, dict[str, Any]],

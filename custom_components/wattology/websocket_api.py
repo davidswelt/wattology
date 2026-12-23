@@ -15,6 +15,7 @@ from .config_flow import (
     _parse_sensor_list,
 )
 from .const import (
+    CONF_CIRCUIT_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
     CONF_HOURS,
@@ -25,7 +26,7 @@ from .const import (
     DEFAULT_HOURS,
     DOMAIN,
 )
-from .core.topology import discover_power_meter_topology
+from .core.topology import discover_power_meter_topology, extract_circuit_phase_map
 from .ha_native import snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
@@ -92,9 +93,23 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
     if cur_total.startswith("virtual:"):
         cur_total = ""
 
+    det_phases, det_circuits = extract_circuit_phase_map(model)
+
     cur_phases = _parse_sensor_list(opts.get(CONF_PHASE_SENSORS))
-    if not cur_phases and CONF_PHASE_SENSORS not in opts and model:
-        cur_phases = _parse_sensor_list(model.get("phase_sensors"))
+    if not cur_phases and CONF_PHASE_SENSORS not in opts:
+        cur_phases = det_phases
+
+    raw_circuits = opts.get(CONF_CIRCUIT_SENSORS)
+    if isinstance(raw_circuits, dict):
+        cur_circuits = {
+            str(c).strip(): [str(p).strip() for p in (ps or []) if str(p).strip() in cur_phases]
+            for c, ps in raw_circuits.items()
+            if str(c).strip() and not str(c).strip().startswith("virtual:")
+        }
+    elif CONF_CIRCUIT_SENSORS not in opts:
+        cur_circuits = det_circuits
+    else:
+        cur_circuits = {}
 
     cur_domains = _parse_domain_list(opts.get(CONF_DOMAINS))
     cur_hours = float(opts.get(CONF_HOURS, DEFAULT_HOURS))
@@ -156,6 +171,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "options": {
             "total_sensor": cur_total,
             "phase_sensors": cur_phases,
+            "circuit_sensors": cur_circuits,
             "domains": cur_domains,
             "hours": cur_hours,
             "kwh_rate": cur_rate,
@@ -236,6 +252,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             vol.Required("type"): "wattology/save_topology",
             vol.Optional("total_sensor", default="auto"): str,
             vol.Optional("phase_sensors", default=[]): [str],
+            vol.Optional("circuit_sensors", default={}): {str: [str]},
             vol.Optional("domains", default=[]): [str],
             vol.Optional("hours", default=DEFAULT_HOURS): vol.Coerce(float),
             vol.Optional("kwh_rate", default=0.0): vol.Coerce(float),
@@ -250,9 +267,17 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing.get(CONF_DEVICE_OVERRIDES) or {})
+        clean_phases = _parse_sensor_list(msg.get("phase_sensors"))
+        phase_set = set(clean_phases)
+        clean_circuits = {
+            str(c).strip(): [str(p).strip() for p in (ps or []) if str(p).strip() in phase_set]
+            for c, ps in (msg.get("circuit_sensors") or {}).items()
+            if str(c).strip() and not str(c).strip().startswith("virtual:") and str(c).strip() not in phase_set
+        }
         merged = dict(existing)
         merged[CONF_TOTAL_SENSOR] = str(msg.get("total_sensor") or "auto").strip() or "auto"
-        merged[CONF_PHASE_SENSORS] = _parse_sensor_list(msg.get("phase_sensors"))
+        merged[CONF_PHASE_SENSORS] = clean_phases
+        merged[CONF_CIRCUIT_SENSORS] = clean_circuits
         merged[CONF_DOMAINS] = _parse_domain_list(msg.get("domains"))
         merged[CONF_HOURS] = max(24.0, min(720.0, float(msg.get("hours", DEFAULT_HOURS))))
         merged[CONF_KWH_RATE] = max(0.0, float(msg.get("kwh_rate", 0.0)))
@@ -278,6 +303,7 @@ def async_register_websocket_commands(hass: Any) -> None:
 
         detected_total = ""
         detected_phases: list[str] = []
+        detected_circuits: dict[str, list[str]] = {}
         try:
             snap = snapshot_ha_context(hass)
             topo = discover_power_meter_topology(
@@ -285,13 +311,16 @@ def async_register_websocket_commands(hass: Any) -> None:
                 device_map=snap["device_map"],
             )
             detected_total = str(topo.get("total_sensor") or "")
-            detected_phases = _parse_sensor_list(topo.get("phase_sensors"))
+            if detected_total.startswith("virtual:"):
+                detected_total = ""
+            detected_phases, detected_circuits = extract_circuit_phase_map(topo)
         except Exception as exc:
             _LOGGER.debug("Live topology detection during reset fell back to auto: %s", exc)
 
         merged: dict[str, Any] = {
             CONF_TOTAL_SENSOR: detected_total or "auto",
             CONF_PHASE_SENSORS: detected_phases,
+            CONF_CIRCUIT_SENSORS: detected_circuits,
             CONF_HOURS: DEFAULT_HOURS,
             CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
             CONF_DEVICE_OVERRIDES: preserved_overrides,
@@ -302,6 +331,7 @@ def async_register_websocket_commands(hass: Any) -> None:
         payload["detected"] = {
             "total_sensor": detected_total,
             "phase_sensors": detected_phases,
+            "circuit_sensors": detected_circuits,
         }
         connection.send_result(msg["id"], payload)
 

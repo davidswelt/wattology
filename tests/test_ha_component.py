@@ -622,6 +622,52 @@ class TestHAComponent(unittest.TestCase):
         self.assertIn(b"<svg ", svg)
         self.assertNotIn(b'height="-', svg)
 
+    def test_manual_topology_roundtrip_all_layouts_including_hybrid(self) -> None:
+        from custom_components.wattology.core.topology import (
+            compile_manual_topology,
+            extract_circuit_phase_map,
+        )
+
+        # 1. Hybrid: 2 main phases + 120V circuit on L1 + 240V dryer on L1+L2
+        hybrid = compile_manual_topology(
+            "sensor.main_total",
+            ["sensor.phase_l1", "sensor.phase_l2"],
+            {
+                "sensor.kitchen_ct": ["sensor.phase_l1"],
+                "sensor.dryer_ct": ["sensor.phase_l1", "sensor.phase_l2"],
+            },
+        )
+        self.assertEqual(hybrid["topology"], "hybrid")
+        self.assertEqual(hybrid["parent_phase_sensors"], ["sensor.phase_l1", "sensor.phase_l2"])
+        self.assertEqual(hybrid["monitored_circuits"], ["sensor.kitchen_ct", "sensor.dryer_ct"])
+        v_res = hybrid["virtual_phase_residuals"]
+        self.assertEqual(v_res["virtual:unmonitored_phase_l1"]["subtract"]["sensor.kitchen_ct"], 1.0)
+        self.assertEqual(v_res["virtual:unmonitored_phase_l1"]["subtract"]["sensor.dryer_ct"], 0.5)
+        self.assertEqual(v_res["virtual:unmonitored_phase_l2"]["subtract"]["sensor.dryer_ct"], 0.5)
+
+        # Exact 1-to-1 round-trip back to UI fields
+        rt_phases, rt_circuits = extract_circuit_phase_map(hybrid)
+        self.assertEqual(rt_phases, ["sensor.phase_l1", "sensor.phase_l2"])
+        self.assertEqual(
+            rt_circuits,
+            {
+                "sensor.kitchen_ct": ["sensor.phase_l1"],
+                "sensor.dryer_ct": ["sensor.phase_l1", "sensor.phase_l2"],
+            },
+        )
+
+        # 2. Pure per-circuit with whole-house total
+        pc = compile_manual_topology(
+            "sensor.main_total",
+            [],
+            {"sensor.ct_1": [], "sensor.ct_2": []},
+        )
+        self.assertEqual(pc["topology"], "per-circuit")
+        self.assertIn("virtual:unmonitored", pc["phase_sensors"])
+        pc_phases, pc_circuits = extract_circuit_phase_map(pc)
+        self.assertEqual(pc_phases, [])
+        self.assertEqual(pc_circuits, {"sensor.ct_1": [], "sensor.ct_2": []})
+
 
 if __name__ == "__main__":
     unittest.main()
