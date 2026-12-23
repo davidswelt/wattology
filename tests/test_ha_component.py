@@ -145,6 +145,16 @@ def _install_ha_stubs() -> None:
     ev_mod.async_track_state_change_event = lambda hass, eids, cb: (lambda: None)
     ev_mod.async_track_time_interval = lambda hass, cb, interval: (lambda: None)
 
+    sel_mod = _mod("homeassistant.helpers.selector")
+    sel_mod.EntitySelector = lambda cfg=None: cfg
+    sel_mod.EntitySelectorConfig = lambda **kw: kw
+    sel_mod.SelectSelector = lambda cfg=None: cfg
+    sel_mod.SelectSelectorConfig = lambda **kw: kw
+    sel_mod.SelectSelectorMode = types.SimpleNamespace(DROPDOWN="dropdown", LIST="list")
+    sel_mod.NumberSelector = lambda cfg=None: cfg
+    sel_mod.NumberSelectorConfig = lambda **kw: kw
+    sel_mod.NumberSelectorMode = types.SimpleNamespace(BOX="box", SLIDER="slider")
+
     uc_mod = _mod("homeassistant.helpers.update_coordinator")
 
     class _FakeCoordinator:
@@ -452,6 +462,14 @@ class TestHAComponent(unittest.TestCase):
                 {"device_key": "light.kitchen_main", "watts": -1.0}
             )
             self.assertNotIn("light.kitchen_main", ov_cleared["data"]["device_overrides"])
+            # Reset & Re-Detect clears overrides and re-populates meters form with detected sensors
+            reset_confirm = await opt_flow.async_step_reset_settings()
+            self.assertEqual(reset_confirm["type"], "form")
+            reset_form = await opt_flow.async_step_reset_settings({})
+            self.assertEqual(reset_form["type"], "form")
+            self.assertEqual(reset_form["step_id"], "meters")
+            self.assertEqual(opt_flow._pending_reset_opts["device_overrides"], {})
+            self.assertEqual(opt_flow._pending_reset_opts["total_sensor"], "sensor.power_clamp_meter_power")
 
             # 9. Anonymized diagnostics redact all entity names & GPS coordinates
             diag = build_anonymized_diagnostics(coord_boot)

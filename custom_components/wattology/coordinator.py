@@ -123,11 +123,25 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def build_fit_config(self) -> FitConfig:
         """Build a `FitConfig` from zero-conf defaults + any user options."""
+        raw_phases = self._get_opt(CONF_PHASE_SENSORS, DEFAULT_PHASE_SENSORS)
+        if isinstance(raw_phases, list):
+            clean_p = [str(x).strip() for x in raw_phases if str(x).strip()]
+            phase_str = ",".join(clean_p) if clean_p else "none"
+        else:
+            phase_str = str(raw_phases or DEFAULT_PHASE_SENSORS)
+
+        raw_domains = self._get_opt(CONF_DOMAINS, DEFAULT_DOMAINS)
+        if isinstance(raw_domains, list):
+            clean_d = [str(x).strip() for x in raw_domains if str(x).strip()]
+            domains_str = ",".join(clean_d) if clean_d else DEFAULT_DOMAINS
+        else:
+            domains_str = str(raw_domains or DEFAULT_DOMAINS)
+
         return FitConfig(
-            total_sensor=str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR)),
-            phase_sensors=str(self._get_opt(CONF_PHASE_SENSORS, DEFAULT_PHASE_SENSORS)),
+            total_sensor=str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR) or DEFAULT_TOTAL_SENSOR),
+            phase_sensors=phase_str,
             hours=float(self._get_opt(CONF_HOURS, DEFAULT_HOURS)),
-            domains=str(self._get_opt(CONF_DOMAINS, DEFAULT_DOMAINS)),
+            domains=domains_str,
             half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
             dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
             regression="delta",
