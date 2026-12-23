@@ -26,7 +26,7 @@ CONF_KWH_RATE = "kwh_rate"
 # Zero-conf defaults
 DEFAULT_TOTAL_SENSOR = "auto"
 DEFAULT_PHASE_SENSORS = "auto"
-DEFAULT_HOURS = 168.0
+DEFAULT_HOURS = 240.0  # 10 days — matches HA's default recorder.purge_keep_days
 DEFAULT_REFIT_INTERVAL_HOURS = 0.0
 DEFAULT_DOMAINS = "light,switch,humidifier,fan,climate,media_player"
 DEFAULT_HALF_LIFE_HOURS = 0.0
