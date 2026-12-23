@@ -103,6 +103,8 @@ Measured with `benchmark.py` on an **80-device smart home** (mix of dimmers, swi
 
 *\*The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Home Assistant's default `recorder.purge_keep_days` is **10 days (240 h)**, which Wattology uses as its default lookback window.*
 
+> **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, you can optionally raise `recorder: purge_keep_days: 21` in your Home Assistant `configuration.yaml` and increase Wattology's history lookback window (e.g., `504` hours) in **Settings → Devices & Services → Wattology → Configure**.
+
 ### Dataset Attribution
 
 Offline topology-detection and multi-day disaggregation benchmarks (see `benchmark.py`) were validated using residential electricity traces from the **AMPds2** dataset (`doi:10.7910/DVN/FIE0S4`), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (no dataset files are bundled in this repository):
