@@ -9,9 +9,10 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 3. Go to **Settings → Devices & Services → Add Integration → Wattology** and click **Submit**.
 
 **Zero-config startup:**
-- Automatically detects your meter topology (`single`, `2-phase` split-phase, `3-phase`, or `per-circuit` full/partial panel) from recorder history and `device_registry`.
-- Creates native live `SensorEntity` power sensors (`W`, `measurement`) for every discovered room, `House Baseline Power`, `Estimated Total Power`, `Unaccounted Power`, and a diagnostic `Wattology Status` sensor—plus **Refit Power Model Now** and **Run Energy Audit** buttons.
-- Persists the learned model in HA `.storage` so room sensors work immediately after restarts, handles brand-new/cold-start HA installs gracefully (`warming_up`), and includes anonymized **Download Diagnostics**.
+- Automatically detects your meter topology (`single`, `2-phase` split-phase, `3-phase`, `hybrid` phases + partial circuits, or `per-circuit` full/partial panel) from recorder history and `device_registry`.
+- Creates native live power (`W`) and cumulative energy (`kWh`, trapezoidal + `RestoreSensor`) sensors for every discovered room plus `House Baseline`, `Estimated Total`, `Unaccounted Power`, `Wattology Status`, a dual-axis `Long-Term Energy` SVG chart (auto Light/Dark mode), `Show AC Phases` switch, and **Learn Power Loads**, **Reset Cumulative Energy**, **Run AI Audit**, and **Create or Refresh Dashboard** buttons.
+- Auto-creates and syncs a **Wattology** Lovelace sidebar dashboard (`/wattology-power`) with `1-day Power Profile`, `Rooms`, `Top Consumers`, `Long-Term Analysis`, and `AI Energy Audit`.
+- Learns automatically on initial install, persists the model, long-term chart, and audit in HA `.storage` for instant boot across restarts (manual **Learn Loads** afterwards), handles cold-start installs gracefully (`warming_up`), and includes anonymized **Download Diagnostics**.
 
 ## Project Layout
 
@@ -88,7 +89,21 @@ From inside `wattology/`:
 python3 -m unittest discover -s tests -v
 ```
 
-## Benchmarks & Dataset Attribution
+## Benchmarks & How Much History Do I Need?
+
+Measured with `benchmark.py` on an **80-device smart home** (mix of dimmers, switches, paired groups, and metered appliances) overlaid on **1–19 days of real 1-minute AMPds2 residential background noise** plus unmonitored 1,200–1,800 W appliance bursts (microwave, kettle, washer). Accuracy is the fraction of observed device groups recovered within **±15% (or ±5 W)** of true wattage:
+
+| Meter Topology | ≥95% Accuracy (Days / Transitions) | ≥99% Accuracy (Days / Transitions) | 7-Day Accuracy & MAE | 19-Day Accuracy & MAE |
+|---|---:|---:|---:|---:|
+| **Per-circuit** (12 CTs + virtual residual) | **~3 days** (~600 trans.) | **~7 days** (~1,600 trans.) | 100.0% · 1.7 W | 97.4% · 1.0 W |
+| **Hybrid** (2-phase + 6 CTs + per-phase residuals) | **~3 days** (~650 trans.) | **~14–19 days** (~3,200–4,200 trans.) | 97.3% · 4.5 W | 100.0% · 1.1 W |
+| **3-phase** (208/400 V) | **~10–14 days** (~2,900 trans.) | **~19 days** (~4,500 trans.) | 93.4% · 3.5 W | 100.0% · 1.5 W |
+| **2-phase** (120/240 V split-phase) | **~14–19 days** (~4,500 trans.) | **~21–30 days** (~5,000+ trans.)* | 92.1% · 7.4 W | 97.4% · 1.9 W |
+| **Single meter** (1 channel) | >30 days (noise-limited) | Not practical on 1 channel | 70.3% · 11.7 W | 81.8% · 6.9 W |
+
+*\*The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Home Assistant's default `recorder.purge_keep_days` is **10 days**, which already achieves **92–99%** accuracy on multi-phase, hybrid, and per-circuit monitors.*
+
+### Dataset Attribution
 
 Offline topology-detection and multi-day disaggregation benchmarks (see `benchmark.py`) were validated using residential electricity traces from the **AMPds2** dataset (`doi:10.7910/DVN/FIE0S4`), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (no dataset files are bundled in this repository):
 
