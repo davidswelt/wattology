@@ -46,7 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Comma-separated continuous power sensors (W) to include as known metered loads, 'auto' to discover, or 'none' to disable",
     )
-    p.add_argument("--hours", type=float, default=60.0, help="Look-back hours of raw recorder history")
+    p.add_argument("--hours", type=float, default=240.0, help="Look-back hours of raw recorder history (default: 240h = 10 days)")
     p.add_argument("--guard-seconds", type=float, default=4.0, help="Drop meter readings within N seconds after any device state change")
     p.add_argument("--blackout-seconds", type=float, default=600.0, help="Auto-exclude N seconds after any detected momentary high-power trigger (e.g. coffee machine)")
     p.add_argument("--no-auto-blackout", action="store_true", help="Disable automatic detection of momentary high-power triggers")
@@ -163,9 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         print("=== Suggested Active-Learning Toggles (ranked) ===")
         for i, s in enumerate(suggestions, 1):
             print(f"  {i:2d}. [P{s['priority']}] ({s['area']}) {s['entity_id']} — {s['reason']}")
-        top_ids = ",".join(s["entity_id"] for s in suggestions[:5])
-        print("\nSuggested command (holds each state 35s so delta NNLS gets clean readings):")
-        print(f"  python3 power_profiler.py --only {top_ids} --settle-seconds 35 --batch-size 1 --trials 1")
+        print("\nTip: toggle each listed device on/off independently for ~35 seconds, then re-run Wattology to separate colinear groups.")
         return 0
 
     if not args.token:

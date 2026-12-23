@@ -65,11 +65,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     last_sig = _topo_sig()
 
     async def _sync_initial_dashboard() -> None:
+        needs_force = True
+        if isinstance(coordinator.model, dict):
+            needs_force = coordinator.model.get("_dashboard_version") != DASHBOARD_SCHEMA_VERSION
         ok = await async_ensure_wattology_dashboard(
-            hass, coordinator, entry.entry_id, force_update=True
+            hass, coordinator, entry.entry_id, force_update=needs_force
         )
-        if ok and isinstance(coordinator.model, dict):
+        if ok and isinstance(coordinator.model, dict) and needs_force:
             coordinator.model["_dashboard_version"] = DASHBOARD_SCHEMA_VERSION
+            try:
+                await coordinator.async_save_model()
+            except Exception:
+                pass
 
     hass.async_create_task(_sync_initial_dashboard())
 
@@ -99,10 +106,54 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up persisted model storage, auto-created dashboard, and Lovelace resource on uninstall."""
+    from .const import DASHBOARD_URL_PATH, SETTINGS_CARD_URL
+    from .ha_native import create_ha_store
+
+    try:
+        store = create_ha_store(hass, entry.entry_id)
+        if hasattr(store, "async_remove"):
+            await store.async_remove()
+    except Exception as exc:
+        _LOGGER.debug("Could not remove Wattology storage on uninstall: %s", exc)
+
+    try:
+        lovelace_data = hass.data.get("lovelace")
+        resources = (
+            lovelace_data.get("resources")
+            if isinstance(lovelace_data, dict)
+            else getattr(lovelace_data, "resources", None)
+        )
+        if resources is not None and hasattr(resources, "async_delete_item") and hasattr(resources, "async_items"):
+            for item in list(resources.async_items()):
+                if str(item.get("url") or "").startswith(SETTINGS_CARD_URL):
+                    await resources.async_delete_item(item["id"])
+
+        dashboards = (
+            lovelace_data.get("dashboards")
+            if isinstance(lovelace_data, dict)
+            else getattr(lovelace_data, "dashboards", None)
+        )
+        if dashboards is not None and DASHBOARD_URL_PATH in dashboards:
+            dashboards.pop(DASHBOARD_URL_PATH, None)
+        from homeassistant.components.lovelace.const import CONF_URL_PATH
+        from homeassistant.components.lovelace.dashboard import DashboardsCollection
+
+        collection = DashboardsCollection(hass)
+        await collection.async_load()
+        for item in list(collection.async_items()):
+            if item.get(CONF_URL_PATH) == DASHBOARD_URL_PATH:
+                await collection.async_delete_item(item["id"])
+    except Exception as exc:
+        _LOGGER.debug("Could not remove Wattology dashboard/resource on uninstall: %s", exc)
+
+
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Refresh live room estimates immediately when options change (no entity flicker)."""
+    """Refresh live room estimates & subscriptions immediately when options change."""
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator is not None:
+        coordinator._refresh_live_subscription()
         coordinator.compute_live_rooms(force=True)
         coordinator.async_set_updated_data(coordinator._build_payload())
     else:

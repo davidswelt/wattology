@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -275,7 +276,7 @@ def infer_location_context(
     currency = currency or _COUNTRY_CURRENCIES.get(country, "USD")
 
     # Electricity rate: explicit override > HA Energy Dashboard / tariff sensor > neutral fallback
-    if kwh_rate_override is not None and kwh_rate_override > 0.0:
+    if kwh_rate_override is not None and math.isfinite(float(kwh_rate_override)) and float(kwh_rate_override) > 0.0:
         rate = float(kwh_rate_override)
         rate_source = rate_source_override or "user_override"
     else:
@@ -575,7 +576,13 @@ def build_energy_audit(
         area_l = d["area"].lower()
         name_l = d["name"].lower()
         is_transient = any(k in area_l or k in name_l for k in _TRANSIENT_ROOM_KEYWORDS)
-        is_sleep_ok = ("humidifier" in name_l) or ("grow_light" in name_l) or ("fridge" in name_l)
+        raw_l = str(d.get("raw_name") or "").lower()
+        is_sleep_ok = (
+            ("humidifier" in name_l)
+            or ("grow light" in name_l)
+            or ("grow_light" in raw_l)
+            or ("fridge" in name_l)
+        )
         if not is_sleep_ok and d["overnight_hours_per_day"] >= 1.0 and d["watts"] >= 10.0:
             est_save_kwh_yr = (d["watts"] * d["overnight_hours_per_day"] * 365.0) / 1000.0
             findings.append({

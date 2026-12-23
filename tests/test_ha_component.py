@@ -521,11 +521,20 @@ class TestHAComponent(unittest.TestCase):
             # 8d. WebSocket settings payload + clamped wattage refit pins clamped load & refits others
             from custom_components.wattology.websocket_api import build_settings_payload
 
+            # Add a simulated Wattology output sensor to ensure it is filtered out of meter pickers
+            hass._states.append({
+                "entity_id": "sensor.house_baseline_power",
+                "state": "170.0",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "wattology_role": "baseline_power"},
+            })
             entry.options = {"device_overrides": {"light.kitchen_main": 60.0}}
             ws_payload = build_settings_payload(hass)
             self.assertEqual(ws_payload["topology"]["topology"], "3-phase")
+            self.assertIsNotNone(ws_payload["topology"]["r2"])
+            self.assertIsNotNone(ws_payload["topology"]["mae"])
             self.assertEqual(ws_payload["options"]["device_overrides"]["light.kitchen_main"], 60.0)
             self.assertTrue(any(s["entity_id"] == "sensor.power_clamp_meter_power" for s in ws_payload["power_sensors"]))
+            self.assertFalse(any(s["entity_id"] == "sensor.house_baseline_power" for s in ws_payload["power_sensors"]))
 
             coord_clamped = WattologyCoordinator(
                 hass,
@@ -536,23 +545,82 @@ class TestHAComponent(unittest.TestCase):
                 fetch_temps=False,
             )
             await coord_clamped.async_refresh()
+            clamped_fit = (coord_clamped.model or {}).get("fit") or {}
+            # No __clamped__:* keys may leak into persisted fit metadata
+            self.assertFalse(any(k.startswith("__clamped__:") for k in (clamped_fit.get("metered_phase_splits") or {})))
             by_member = {
-                f["members"][0]: f["watts_total"]
+                f["members"][0]: f
                 for f in (coord_clamped.model or {}).get("features", [])
                 if len(f.get("members") or []) == 1
             }
-            self.assertAlmostEqual(by_member["light.kitchen_main"], 60.0, delta=0.1)
-            self.assertAlmostEqual(by_member["light.living_lamp"], 120.0, delta=4.0)
+            self.assertAlmostEqual(by_member["light.kitchen_main"]["watts_total"], 60.0, delta=0.1)
+            # Clamped light on Phase A should route predominantly to Phase A, not uniform 20/20/20
+            self.assertGreater(by_member["light.kitchen_main"]["watts_by_phase"]["sensor.power_clamp_meter_power_a"], 50.0)
+            self.assertAlmostEqual(by_member["light.living_lamp"]["watts_total"], 120.0, delta=4.0)
 
-            # 9. Anonymized diagnostics redact all entity names & GPS coordinates
+            # 9. Anonymized diagnostics redact all entity names, last_error IDs & GPS coordinates
+            coord_boot.last_error = "No history for sensor.secret_main_meter"
             diag = build_anonymized_diagnostics(coord_boot)
             diag_str = json.dumps(diag)
             self.assertEqual(diag["topology"]["type"], "3-phase")
             self.assertNotIn("light.kitchen_main", diag_str)
+            self.assertNotIn("sensor.secret_main_meter", diag_str)
             self.assertNotIn("40.7128", diag_str)
             self.assertNotIn("-74.006", diag_str)
 
         asyncio.run(_run())
+
+    def test_edge_cases_kw_total_zero_rows_and_net_solar_trends(self) -> None:
+        from custom_components.wattology.core.model import build_event_dataset, build_features
+        from custom_components.wattology.core.trends import build_long_term_trend, render_long_term_energy_svg
+
+        # 1. kW total_sensor is normalized to W
+        hist_kw = {
+            "sensor.tot_kw": [
+                {"state": "1.5", "last_changed": "2026-01-01T00:00:00Z", "attributes": {"unit_of_measurement": "kW"}},
+                {"state": "2.0", "last_changed": "2026-01-01T00:01:00Z", "attributes": {"unit_of_measurement": "kW"}},
+            ],
+            "light.a": [
+                {"state": "off", "last_changed": "2026-01-01T00:00:00Z", "attributes": {}},
+                {"state": "on", "last_changed": "2026-01-01T00:01:00Z", "attributes": {}},
+            ],
+        }
+        _t, _X, _yp, ytot, _st, _ym = build_event_dataset(
+            hist_kw, ["light.a"], "sensor.tot_kw", [], guard_seconds=0.0
+        )
+        self.assertEqual(len(ytot), 2)
+        self.assertAlmostEqual(float(ytot[0]), 1500.0, places=1)
+        self.assertAlmostEqual(float(ytot[1]), 2000.0, places=1)
+
+        # 2. 0 kept rows (e.g. all dropped by blackout) returns 2D (0, n_dev) and does not crash build_features
+        t_start = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc).timestamp()
+        _t0, X0, _yp0, _yt0, _st0, _ym0 = build_event_dataset(
+            hist_kw,
+            ["light.a"],
+            "sensor.tot_kw",
+            [],
+            guard_seconds=0.0,
+            blackout_windows=[(t_start - 10.0, t_start + 300.0)],
+        )
+        self.assertEqual(X0.shape, (0, 1))
+        Xf0, grps0, _unobs = build_features(X0, ["light.a"], {})
+        self.assertEqual(Xf0.shape[0], 0)
+        self.assertEqual(grps0, [])
+
+        # 3. Net solar-export (negative mean) and NaN values clamp cleanly in SVG
+        trend = build_long_term_trend(
+            [
+                {"start": dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc).timestamp() * 1000.0, "mean": -120.0},
+                {"start": dt.datetime(2026, 6, 1, tzinfo=dt.timezone.utc).timestamp() * 1000.0, "mean": float("nan")},
+                {"start": dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc).timestamp() * 1000.0, "mean": 450.0},
+            ],
+            fetch_temps=False,
+        )
+        self.assertEqual(len(trend["months"]), 2)
+        self.assertEqual(trend["months"][0]["kwh"], 0.0)
+        svg = render_long_term_energy_svg(trend)
+        self.assertIn(b"<svg ", svg)
+        self.assertNotIn(b'height="-', svg)
 
 
 if __name__ == "__main__":

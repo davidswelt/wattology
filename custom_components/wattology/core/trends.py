@@ -11,6 +11,7 @@ import calendar
 import datetime as dt
 import html
 import json
+import math
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -47,8 +48,8 @@ def fetch_open_meteo_monthly_temps(
     timeout, or parse error so the chart degrades gracefully to energy-only bars.
     """
     params = urllib.parse.urlencode({
-        "latitude": f"{latitude:.4f}",
-        "longitude": f"{longitude:.4f}",
+        "latitude": f"{round(float(latitude), 1):.1f}",
+        "longitude": f"{round(float(longitude), 1):.1f}",
         "start_date": start_date,
         "end_date": end_date,
         "daily": "temperature_2m_mean",
@@ -76,6 +77,8 @@ def fetch_open_meteo_monthly_temps(
         try:
             tf = float(t_val)
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(tf):
             continue
         m_key = str(d_str)[:7]
         buckets.setdefault(m_key, []).append(tf)
@@ -126,24 +129,52 @@ def build_long_term_trend(
         start = row.get("start")
         if start is None:
             continue
-        key, label, days_in_m = _month_key_and_days(float(start), tz)
+        try:
+            start_f = float(start)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start_f):
+            continue
+        key, label, days_in_m = _month_key_and_days(start_f, tz)
         entry = by_month.setdefault(key, {"month": key, "label": label, "days_in_month": days_in_m})
         if row.get("mean") is not None:
-            entry["mean_w"] = round(float(row["mean"]), 1)
-            entry.setdefault("kwh", round(float(row["mean"]) * 24.0 * days_in_m / 1000.0, 1))
+            try:
+                mean_f = float(row["mean"])
+            except (TypeError, ValueError):
+                mean_f = float("nan")
+            if math.isfinite(mean_f):
+                entry["mean_w"] = round(mean_f, 1)
+                entry.setdefault("kwh", round(max(0.0, mean_f * 24.0 * days_in_m / 1000.0), 1))
         if row.get("min") is not None:
-            entry["min_w"] = round(float(row["min"]), 1)
+            try:
+                min_f = float(row["min"])
+                if math.isfinite(min_f):
+                    entry["min_w"] = round(min_f, 1)
+            except (TypeError, ValueError):
+                pass
         if row.get("max") is not None:
-            entry["max_w"] = round(float(row["max"]), 1)
+            try:
+                max_f = float(row["max"])
+                if math.isfinite(max_f):
+                    entry["max_w"] = round(max_f, 1)
+            except (TypeError, ValueError):
+                pass
 
     for row in monthly_energy_stats or []:
         start = row.get("start")
         chg = row.get("change")
         if start is None or chg is None:
             continue
-        key, label, days_in_m = _month_key_and_days(float(start), tz)
+        try:
+            start_f = float(start)
+            chg_f = float(chg)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(start_f) and math.isfinite(chg_f)):
+            continue
+        key, label, days_in_m = _month_key_and_days(start_f, tz)
         entry = by_month.setdefault(key, {"month": key, "label": label, "days_in_month": days_in_m})
-        entry["kwh"] = round(max(0.0, float(chg)), 1)
+        entry["kwh"] = round(max(0.0, chg_f), 1)
 
     ordered = [by_month[k] for k in sorted(by_month.keys()) if by_month[k].get("kwh") is not None]
     if not ordered:

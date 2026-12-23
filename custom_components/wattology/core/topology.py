@@ -659,12 +659,12 @@ def _discover_topology_from_history(
         chan_eids = [active_ids[i] for i in grp_idxs]
         topo_name, label = _topo_label(len(chan_eids))
         ch_note = f"{label} ({len(chan_eids)} channels)" if topo_name != "per-circuit" else label
-        return {
+        out_no_tot: dict[str, Any] = {
             "topology": topo_name,
-            "total_sensor": chan_eids[0],
+            "total_sensor": "virtual:sum_of_phases",
             "phase_sensors": chan_eids,
             "description": (
-                f"{ch_note} (no separate total sensor; aligning on first channel) "
+                f"{ch_note} (no separate total sensor; summing channels) "
                 f"[verified from device_id + history: sum dominance={dom * 100:.0f}%, p90={p90:.0f}W]"
             ),
             "verification": {
@@ -674,6 +674,9 @@ def _discover_topology_from_history(
                 "samples": n_samples,
             },
         }
+        if topo_name == "per-circuit":
+            out_no_tot["monitored_circuits"] = list(chan_eids)
+        return out_no_tot
 
     # 5. Neither a dominating total sensor nor a dominating multi-channel device exists:
     #    this home only has independent sub-meters (e.g. smart plugs), no whole-house meter.

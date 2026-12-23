@@ -41,7 +41,7 @@ def _device_info(entry_id: str) -> DeviceInfo:
     )
 
 
-def _discover_model_areas(model: dict[str, Any] | None) -> list[str]:
+def _discover_model_areas(model: dict[str, Any] | None, overrides: dict[str, Any] | None = None) -> list[str]:
     if not model:
         return []
     areas: set[str] = set()
@@ -51,6 +51,16 @@ def _discover_model_areas(model: dict[str, Any] | None) -> list[str]:
     for mc in model.get("metered_consumers") or []:
         if float(mc.get("max_w") or 0.0) >= 1.0:
             areas.add(str(mc.get("area") or "Unassigned"))
+    for area in (model.get("circuit_areas") or {}).values():
+        if area:
+            areas.add(str(area))
+    member_areas = model.get("member_areas") or {}
+    for k, v in (overrides or {}).items():
+        try:
+            if v is not None and float(v) >= 1.0 and k in member_areas:
+                areas.add(str(member_areas[k] or "Unassigned"))
+        except (TypeError, ValueError):
+            pass
     return sorted(areas)
 
 
@@ -71,7 +81,8 @@ async def async_setup_entry(
         CumulativeEnergySensor(coordinator, entry.entry_id, area=None),
     ]
 
-    for area in _discover_model_areas(coordinator.model):
+    overrides = (entry.options or {}).get("device_overrides") if getattr(entry, "options", None) else None
+    for area in _discover_model_areas(coordinator.model, overrides):
         known_areas.add(area)
         initial_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
         initial_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
@@ -81,7 +92,8 @@ async def async_setup_entry(
     @callback
     def _on_coordinator_update() -> None:
         new_entities: list[SensorEntity] = []
-        for area in _discover_model_areas(coordinator.model):
+        cur_ov = (entry.options or {}).get("device_overrides") if getattr(entry, "options", None) else None
+        for area in _discover_model_areas(coordinator.model, cur_ov):
             if area not in known_areas:
                 known_areas.add(area)
                 new_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))

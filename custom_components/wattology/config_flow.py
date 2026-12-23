@@ -284,6 +284,8 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> config_entries.ConfigFlowResult:
         """Meter & Model Settings (accessible directly from the integration ⋮ → Reconfigure menu)."""
         entry = self._resolve_reconfigure_entry()
+        if entry is None:
+            return self.async_abort(reason="already_configured")
         existing_opts = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing_opts.get(CONF_DEVICE_OVERRIDES) or {})
 
@@ -337,6 +339,17 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         cur_total = str(opts.get(CONF_TOTAL_SENSOR) or "").strip()
         if not cur_total or cur_total.lower() == "auto":
             cur_total = str((model or {}).get("total_sensor") or "")
+        if cur_total.startswith("virtual:"):
+            cur_total = ""
+
+        # Exclude Wattology's own output sensors so users cannot create feedback loops
+        own_sensor_ids: list[str] = []
+        if self.hass is not None and getattr(self.hass, "states", None) is not None:
+            for st in self.hass.states.async_all():
+                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+                attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+                if eid.startswith("sensor.") and (attrs or {}).get("wattology_role"):
+                    own_sensor_ids.append(eid)
 
         cur_phases = _parse_sensor_list(opts.get(CONF_PHASE_SENSORS))
         if not cur_phases and CONF_PHASE_SENSORS not in opts and model:
@@ -354,10 +367,19 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 total_key: selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power")
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        exclude_entities=own_sensor_ids,
+                    )
                 ),
                 vol.Optional(CONF_PHASE_SENSORS, default=cur_phases): selector.EntitySelector(
-                    selector.EntitySelectorConfig(domain="sensor", device_class="power", multiple=True)
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        multiple=True,
+                        exclude_entities=own_sensor_ids,
+                    )
                 ),
                 vol.Optional(CONF_DOMAINS, default=cur_domains): selector.SelectSelector(
                     selector.SelectSelectorConfig(
@@ -373,7 +395,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Optional(CONF_KWH_RATE, default=cur_rate): selector.NumberSelector(
                     selector.NumberSelectorConfig(
-                        min=0.0, max=5.0, step=0.001, mode=selector.NumberSelectorMode.BOX
+                        min=0.0, max=10000.0, step=0.001, mode=selector.NumberSelectorMode.BOX
                     )
                 ),
                 vol.Optional("reset_to_detected", default=False): selector.BooleanSelector(),

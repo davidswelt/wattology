@@ -194,7 +194,10 @@ def find_companion_energy_sensor(
             continue
         # Skip per-phase/per-channel energy sensors when looking for the whole-house total
         low = eid.lower()
-        if any(low.endswith(s) for s in ("_a", "_b", "_c", "_l1", "_l2", "_l3")):
+        if any(
+            low.endswith(s) or f"{s}_" in low
+            for s in ("_a", "_b", "_c", "_l1", "_l2", "_l3")
+        ):
             continue
         if target_dev and device_map.get(eid, "") == target_dev:
             same_dev_cands.append(eid)

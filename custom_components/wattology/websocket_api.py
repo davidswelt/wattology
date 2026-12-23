@@ -63,8 +63,8 @@ def _list_power_sensors(hass: Any) -> list[dict[str, str]]:
         attrs = attrs or {}
         if str(attrs.get("device_class") or "").lower() != "power":
             continue
-        # Exclude Wattology's own estimated sensors so users don't pick outputs as meter inputs
-        if "wattology" in eid.lower() and "estimated" in eid.lower():
+        # Exclude Wattology's own output sensors so users cannot create feedback loops
+        if attrs.get("wattology_role"):
             continue
         raw_state = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else ""))
         unit = str(attrs.get("unit_of_measurement") or "W")
@@ -89,6 +89,8 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
     cur_total = str(opts.get(CONF_TOTAL_SENSOR) or "").strip()
     if not cur_total or cur_total.lower() == "auto":
         cur_total = str((model or {}).get("total_sensor") or "")
+    if cur_total.startswith("virtual:"):
+        cur_total = ""
 
     cur_phases = _parse_sensor_list(opts.get(CONF_PHASE_SENSORS))
     if not cur_phases and CONF_PHASE_SENSORS not in opts and model:
@@ -113,8 +115,11 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         topo = model.get("meter_topology") or {}
         fit = model.get("fit") or {}
         feats = [f for f in (model.get("features") or []) if float(f.get("watts_total") or 0.0) >= 1.0]
-        r2 = fit.get("test_r2") if fit.get("test_r2") is not None else fit.get("r2")
-        mae = fit.get("test_mae") if fit.get("test_mae") is not None else fit.get("mae")
+        tot_test = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
+        if not tot_test:
+            tot_test = (fit.get("total_metrics_direct") or {}).get("test") or {}
+        r2 = tot_test.get("r2")
+        mae = tot_test.get("mae_w")
         topo_info = {
             "topology": str(topo.get("topology") or "unknown"),
             "description": str(topo.get("description") or topo.get("topology") or "Unknown"),
@@ -166,15 +171,17 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
 
 
 def _apply_options_update(hass: Any, entry: Any, coord: Any, merged: dict[str, Any]) -> None:
-    """Persist updated options on the config entry and refresh live estimates immediately."""
+    """Persist updated options on the config entry and refresh live estimates/subscriptions."""
     if entry is not None:
         ce_mgr = getattr(hass, "config_entries", None)
         if ce_mgr is not None and hasattr(ce_mgr, "async_update_entry"):
+            # `async_update_entry` triggers `_async_reload_entry` which refreshes subscriptions & live cache.
             ce_mgr.async_update_entry(entry, options=merged)
-        else:
-            entry.options = merged
+            return
+        entry.options = merged
     if coord is not None:
         try:
+            coord._refresh_live_subscription()
             coord.compute_live_rooms(force=True)
             coord.async_set_updated_data(coord._build_payload())
         except Exception as exc:
@@ -298,20 +305,8 @@ def async_register_websocket_commands(hass: Any) -> None:
         }
         connection.send_result(msg["id"], payload)
 
-    @websocket_api.websocket_command({vol.Required("type"): "wattology/relearn"})
-    @websocket_api.require_admin
-    @websocket_api.async_response
-    async def ws_relearn(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
-        _entry, coord = _find_entry_and_coordinator(hass)
-        if coord is None:
-            connection.send_error(msg["id"], "not_found", "Wattology coordinator not found")
-            return
-        hass.async_create_task(coord.async_request_refresh())
-        connection.send_result(msg["id"], {"started": True})
-
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
     websocket_api.async_register_command(hass, ws_reset_topology)
-    websocket_api.async_register_command(hass, ws_relearn)
     hass.data[f"{DOMAIN}_ws_registered"] = True

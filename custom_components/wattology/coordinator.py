@@ -88,6 +88,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._energy_reset_listeners: list[Callable[[], None]] = []
         self._unsub_state_listener: Any = None
         self._unsub_energy_timer: Any = None
+        self._unsub_warmup_retry: Any = None
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
 
@@ -123,10 +124,15 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def build_fit_config(self) -> FitConfig:
         """Build a `FitConfig` from zero-conf defaults + any user options."""
+        tot_str = str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR) or DEFAULT_TOTAL_SENSOR)
         raw_phases = self._get_opt(CONF_PHASE_SENSORS, DEFAULT_PHASE_SENSORS)
         if isinstance(raw_phases, list):
             clean_p = [str(x).strip() for x in raw_phases if str(x).strip()]
-            phase_str = ",".join(clean_p) if clean_p else "none"
+            if clean_p:
+                phase_str = ",".join(clean_p)
+            else:
+                # Empty list only forces single-meter ("none") when total_sensor is explicitly chosen
+                phase_str = "none" if tot_str.lower() != "auto" else "auto"
         else:
             phase_str = str(raw_phases or DEFAULT_PHASE_SENSORS)
 
@@ -145,7 +151,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         return FitConfig(
-            total_sensor=str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR) or DEFAULT_TOTAL_SENSOR),
+            total_sensor=tot_str,
             phase_sensors=phase_str,
             hours=float(self._get_opt(CONF_HOURS, DEFAULT_HOURS)),
             domains=domains_str,
@@ -194,43 +200,96 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "long_term_trend": self.long_term_trend,
         }
 
-    def _compute_long_term_sync(
+    async def async_save_model(self) -> None:
+        """Persist current `self.model` to HA `.storage`."""
+        if isinstance(self.model, dict):
+            await self._store.async_save(self.model)
+
+    def _schedule_warmup_retry(self, delay_seconds: float = 900.0) -> None:
+        """Schedule a one-shot retry when cold-start has insufficient history yet."""
+        if self._unsub_warmup_retry is not None:
+            return
+        try:
+            from homeassistant.helpers.event import async_call_later
+
+            @callback
+            def _on_retry(_now: Any) -> None:
+                self._unsub_warmup_retry = None
+                if self.model is None:
+                    self.hass.async_create_task(self.async_request_refresh())
+
+            self._unsub_warmup_retry = async_call_later(self.hass, delay_seconds, _on_retry)
+        except Exception:
+            pass
+
+    async def _async_compute_long_term(
         self,
         snapshot: dict[str, Any],
         total_sensor: str,
+        phase_sensors: list[str] | None = None,
     ) -> tuple[dict[str, Any], bytes] | None:
         if not total_sensor:
             return None
-        energy_sensor = find_companion_energy_sensor(
-            snapshot.get("states") or [],
-            total_sensor,
-            snapshot.get("device_map") or {},
-        )
-        stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
-        if self._stats_fn is not None:
-            stats_map = self._stats_fn(self.hass, stat_ids)
+        real_phases = [p for p in (phase_sensors or []) if p and not str(p).startswith("virtual:")]
+        is_virtual_total = total_sensor.startswith("virtual:")
+        if is_virtual_total and not real_phases:
+            return None
+
+        if is_virtual_total:
+            stat_ids = list(real_phases)
+            energy_sensor = None
         else:
-            stats_map = fetch_monthly_long_term_stats(self.hass, stat_ids)
-        power_rows = stats_map.get(total_sensor) or []
-        energy_rows = stats_map.get(energy_sensor) if energy_sensor else None
+            energy_sensor = find_companion_energy_sensor(
+                snapshot.get("states") or [],
+                total_sensor,
+                snapshot.get("device_map") or {},
+            )
+            stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
+
+        # 1. Recorder DB query runs strictly on the recorder executor
+        if self._stats_fn is not None:
+            stats_map = await self._async_run_recorder_job(self._stats_fn, self.hass, stat_ids)
+        else:
+            stats_map = await self._async_run_recorder_job(fetch_monthly_long_term_stats, self.hass, stat_ids)
+
+        if is_virtual_total:
+            # Sum monthly mean power across phases for no-total-sensor setups
+            by_start: dict[float, float] = {}
+            for ps in real_phases:
+                for row in stats_map.get(ps) or []:
+                    st_val = row.get("start")
+                    m_val = row.get("mean")
+                    if st_val is not None and m_val is not None:
+                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val)
+            power_rows = [{"start": k, "mean": v} for k, v in sorted(by_start.items())]
+            energy_rows = None
+        else:
+            power_rows = stats_map.get(total_sensor) or []
+            energy_rows = stats_map.get(energy_sensor) if energy_sensor else None
+
         if not power_rows and not energy_rows:
             return None
-        trend = build_long_term_trend(
-            power_rows,
-            energy_rows,
-            ha_config=snapshot.get("ha_config"),
-            fetch_temps=self._fetch_temps,
-        )
-        svg = render_long_term_energy_svg(trend)
-        return trend, svg
+
+        # 2. Optional Open-Meteo network fetch & SVG rendering run on the general executor (not recorder!)
+        def _build_svg() -> tuple[dict[str, Any], bytes]:
+            trend = build_long_term_trend(
+                power_rows,
+                energy_rows,
+                ha_config=snapshot.get("ha_config"),
+                fetch_temps=self._fetch_temps,
+            )
+            return trend, render_long_term_energy_svg(trend)
+
+        return await self.hass.async_add_executor_job(_build_svg)
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Run a non-blocking background fit in HA's recorder executor thread."""
+        """Run a non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
         self.status = "learning"
         self.async_set_updated_data(self._build_payload())
 
         snapshot = snapshot_ha_context(self.hass)
         cfg = self.build_fit_config()
+        prev_model = self.model if isinstance(self.model, dict) else {}
 
         def _fit_sync() -> dict[str, Any]:
             ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
@@ -241,9 +300,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             new_model = await self._async_run_recorder_job(_fit_sync)
         except ValueError as exc:
-            # Cold-start or sparse history: keep existing model (if any) and retry cleanly
+            # Cold-start or sparse history: keep existing model (if any) and auto-retry later
             self.last_error = str(exc)
             self.status = "ready" if self.model is not None else "warming_up"
+            if self.model is None:
+                self._schedule_warmup_retry()
             _LOGGER.info("Wattology waiting for more history: %s", exc)
             return self._build_payload()
         except Exception as exc:
@@ -251,6 +312,18 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.status = "error" if self.model is None else "ready"
             _LOGGER.warning("Wattology refit failed: %s", exc)
             return self._build_payload()
+
+        if self._unsub_warmup_retry is not None:
+            try:
+                self._unsub_warmup_retry()
+            except Exception:
+                pass
+            self._unsub_warmup_retry = None
+
+        # Preserve persisted audit report, cached tariff rate, and dashboard version across refits
+        for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
+            if carry_key in prev_model and carry_key not in new_model:
+                new_model[carry_key] = prev_model[carry_key]
 
         self.model = new_model
         self.status = "ready"
@@ -260,7 +333,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
         try:
             tot_s = str(new_model.get("total_sensor") or "")
-            lt = await self._async_run_recorder_job(self._compute_long_term_sync, snapshot, tot_s)
+            ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
+            lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
             if lt is not None:
                 self.long_term_trend, self.long_term_svg = lt
                 self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
@@ -294,7 +368,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
             r2 = tot_m.get("r2")
             mae = tot_m.get("mae_w")
-            base_w = float(model.get("baseline_total_w") or 0.0)
+            base_w = float(model.get("baseline_total") or 0.0)
 
             lines = [
                 f"**Meter:** {topo_desc}",
@@ -335,7 +409,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_run_audit(self) -> dict[str, Any] | None:
         """Run a deterministic energy audit + native HA `ai_task` coaching report."""
-        if self.model is None:
+        if self.model is None or self.audit_running:
             return None
         ai_ent = self.get_ai_task_entity_id()
         if not ai_ent:
@@ -543,6 +617,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_energy_timer is not None:
             self._unsub_energy_timer()
             self._unsub_energy_timer = None
+        if self._unsub_warmup_retry is not None:
+            self._unsub_warmup_retry()
+            self._unsub_warmup_retry = None
         self._tracked_ids.clear()
 
     @callback

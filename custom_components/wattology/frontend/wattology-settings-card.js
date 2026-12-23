@@ -62,8 +62,8 @@ class WattologySettingsCard extends HTMLElement {
           total_sensor: res.options.total_sensor || "",
           phase_sensors: [...(res.options.phase_sensors || [])],
           domains: [...(res.options.domains || [])],
-          hours: Number(res.options.hours || 240),
-          kwh_rate: Number(res.options.kwh_rate || 0.2),
+          hours: Number(res.options.hours ?? 240),
+          kwh_rate: Number(res.options.kwh_rate ?? 0.2),
         };
       }
       // Auto-expand rooms that have active overrides (or first 2 rooms if none)
@@ -85,7 +85,11 @@ class WattologySettingsCard extends HTMLElement {
       this._render();
     } catch (err) {
       this._loading = false;
-      this._error = (err && err.message) || String(err);
+      const msg = (err && err.message) || String(err);
+      this._error =
+        msg.toLowerCase().includes("unauthorized")
+          ? "Administrator access is required to view or change Wattology settings."
+          : msg;
       this._render();
     }
   }
@@ -136,14 +140,25 @@ class WattologySettingsCard extends HTMLElement {
       try {
         const res = await this._hass.callWS({ type: "wattology/get_config" });
         const curUpdated = res?.topology?.updated_at;
-        if ((curUpdated && curUpdated !== prevUpdated) || ticks >= 30) {
+        const finished = (curUpdated && curUpdated !== prevUpdated) || (ticks >= 2 && !res?.learning);
+        if (finished || ticks >= 40) {
           clearInterval(this._pollTimer);
           this._pollTimer = null;
           this._relearning = false;
           this._data = res;
-          this._overrides = { ...(res.options.device_overrides || {}) };
-          this._dirtyOverrides = false;
-          this._showToast("Re-learning complete — inferred wattages updated.");
+          if (!this._dirtyOverrides) {
+            this._overrides = { ...(res.options.device_overrides || {}) };
+          }
+          if (curUpdated && curUpdated !== prevUpdated) {
+            this._showToast("Re-learning complete — inferred wattages updated.");
+          } else if (res?.status === "error") {
+            this._error = "Re-learning failed — check Home Assistant logs for details.";
+            this._render();
+          } else if (res?.status === "warming_up") {
+            this._showToast("Still waiting for enough recorder history to learn loads.");
+          } else {
+            this._showToast("Re-learning is still running in the background — refresh shortly.");
+          }
         }
       } catch (_e) {
         // ignore transient poll errors
@@ -165,8 +180,8 @@ class WattologySettingsCard extends HTMLElement {
         total_sensor: res.options.total_sensor || "",
         phase_sensors: [...(res.options.phase_sensors || [])],
         domains: [...(res.options.domains || [])],
-        hours: Number(res.options.hours || 240),
-        kwh_rate: Number(res.options.kwh_rate || 0.2),
+        hours: Number(res.options.hours ?? 240),
+        kwh_rate: Number(res.options.kwh_rate ?? 0.2),
       };
       this._saving = false;
       const nOv = Object.keys(this._overrides).length;
@@ -201,8 +216,8 @@ class WattologySettingsCard extends HTMLElement {
         total_sensor: res.options.total_sensor || "",
         phase_sensors: [...(res.options.phase_sensors || [])],
         domains: [...(res.options.domains || [])],
-        hours: Number(res.options.hours || 240),
-        kwh_rate: Number(res.options.kwh_rate || 0.2),
+        hours: Number(res.options.hours ?? 240),
+        kwh_rate: Number(res.options.kwh_rate ?? 0.2),
       };
       this._saving = false;
       this._screen = "main";
@@ -250,7 +265,7 @@ class WattologySettingsCard extends HTMLElement {
           background: var(--ha-card-background, var(--card-background-color, #fff));
           border: 1px solid var(--divider-color, rgba(127,127,127,0.22));
           border-radius: var(--ha-card-border-radius, 14px);
-          overflow: hidden;
+          overflow: visible;
           box-shadow: var(--ha-card-box-shadow, 0 2px 8px rgba(0,0,0,0.08));
         }
         .header {
@@ -697,7 +712,7 @@ class WattologySettingsCard extends HTMLElement {
             </div>
 
             <div class="footer">
-              <div class="muted">
+              <div class="muted" id="ov-count-label">
                 ${ovCount} device${ovCount === 1 ? "" : "s"} clamped${this._dirtyOverrides ? " · unsaved changes" : ""}
               </div>
               <div class="btn-row">
@@ -757,6 +772,10 @@ class WattologySettingsCard extends HTMLElement {
                         <input id="dd-total-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search power sensors…"
                           style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
                       </div>
+                      <button type="button" class="dd-item" data-pick-total="">
+                        <div><div>Auto-detect</div><div class="dd-sub">auto</div></div>
+                        <span class="dd-sub">recommended</span>
+                      </button>
                       ${filteredTotal
                         .map(
                           (s) => `
@@ -855,7 +874,7 @@ class WattologySettingsCard extends HTMLElement {
                 <div class="field">
                   <label>Electricity tariff (${this._esc(d.currency || "")}/kWh)</label>
                   <div class="input-box">
-                    <input id="inp-rate" type="number" min="0" max="5" step="0.001" value="${draft.kwh_rate}" />
+                    <input id="inp-rate" type="number" min="0" max="10000" step="0.001" value="${draft.kwh_rate}" />
                     <span class="unit">/kWh</span>
                   </div>
                 </div>
@@ -921,19 +940,26 @@ class WattologySettingsCard extends HTMLElement {
     });
 
     root.querySelectorAll("[data-ov]").forEach((inp) => {
-      inp.addEventListener("change", (e) => {
+      inp.addEventListener("input", (e) => {
         const k = inp.dataset.ov;
         const raw = e.target.value.trim();
+        const box = inp.closest(".w-input");
         if (raw === "") {
           delete this._overrides[k];
+          if (box) box.classList.remove("clamped");
         } else {
           const val = Number(raw);
           if (!isNaN(val) && val >= 0) {
             this._overrides[k] = Math.round(val * 10) / 10;
+            if (box) box.classList.add("clamped");
           }
         }
         this._dirtyOverrides = true;
-        this._render();
+        const lbl = root.getElementById("ov-count-label");
+        if (lbl) {
+          const n = Object.keys(this._overrides).length;
+          lbl.textContent = `${n} device${n === 1 ? "" : "s"} clamped · unsaved changes`;
+        }
       });
     });
 
@@ -949,6 +975,14 @@ class WattologySettingsCard extends HTMLElement {
   _bindTopologyEvents() {
     const root = this.shadowRoot;
     const goBack = () => {
+      const opts = this._data?.options || {};
+      this._topoDraft = {
+        total_sensor: opts.total_sensor || "",
+        phase_sensors: [...(opts.phase_sensors || [])],
+        domains: [...(opts.domains || [])],
+        hours: Number(opts.hours ?? 240),
+        kwh_rate: Number(opts.kwh_rate ?? 0.2),
+      };
       this._screen = "main";
       this._openDropdown = null;
       this._render();

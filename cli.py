@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single terminal entry point for the Wattology."""
+"""Single terminal entry point for Wattology."""
 
 from __future__ import annotations
 

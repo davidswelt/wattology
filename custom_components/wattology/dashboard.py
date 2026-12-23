@@ -1,14 +1,12 @@
 """Auto-generated Lovelace dashboard builder and registrar for Wattology.
 
-Builds a self-contained Home Assistant Sections dashboard (`url_path: wattology`,
-sidebar title `Wattology`) featuring:
-- Whole House tiles + 24h history graph + click-to-expand AC Phases / Circuits
-- Rooms live power (W) & native cumulative energy (kWh) table with active-light
-  counts, area links, history links, non-bold Baseline, Total row, and Reset All
-- Metered Devices table (live W + companion energy sensors)
-- Long-Term Analysis section with the dual-axis Monthly Energy & Outside
-  Temperature SVG graph (`image.*_long_term_energy`), model accuracy, and audit
-  findings—with Refit & Run Audit action badges.
+Builds a self-contained Home Assistant dashboard (`url_path: wattology-power`,
+sidebar title `Wattology`) with two views:
+- **Overview**: Whole House tiles + 1-day Power Profile + expandable AC Phases /
+  Circuits, Rooms table, Top Consumers leaderboard, Long-Term Analysis SVG, and
+  AI Energy Audit.
+- **Settings**: Custom `wattology-settings-card` for multi-device wattage
+  overrides, Re-learn Loads, and manual meter topology / tariff configuration.
 """
 
 from __future__ import annotations
@@ -52,8 +50,8 @@ def _resolve_wattology_entities(hass: Any, entry_id: str) -> dict[str, str]:
         "status": "sensor.wattology_status",
         "long_term_image": "image.wattology_long_term_energy",
         "reset_energy": "button.wattology_reset_cumulative_energy",
-        "refit_model": "button.wattology_refit_power_model_now",
-        "run_audit": "button.wattology_run_energy_audit",
+        "refit_model": "button.wattology_learn_power_loads",
+        "run_audit": "button.wattology_run_ai_audit",
         "show_phases": "switch.wattology_show_ac_phases",
     }
     resolved = dict(defaults)
@@ -552,36 +550,46 @@ async def async_register_settings_card_frontend(hass: Any) -> bool:
 
         # Register as an official Lovelace storage resource (awaited by Lovelace before
         # rendering custom cards, eliminating race-condition "Configuration error" on reload).
+        # YAML-mode Lovelace uses ResourceYAMLCollection (no async_create_item), so fall back
+        # to add_extra_js_url when storage-mode resource mutations are unavailable.
+        registered_storage = False
         lovelace_data = hass.data.get("lovelace")
         resources = (
             lovelace_data.get("resources")
             if isinstance(lovelace_data, dict)
             else getattr(lovelace_data, "resources", None)
         )
-        if resources is not None and hasattr(resources, "async_items"):
-            if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
-                await resources.async_load()
-            existing = next(
-                (
-                    r
-                    for r in resources.async_items()
-                    if str(r.get("url") or "").startswith(SETTINGS_CARD_URL)
-                ),
-                None,
-            )
-            if existing is None:
-                await resources.async_create_item({"res_type": "module", "url": versioned_url})
-            elif existing.get("url") != versioned_url:
-                await resources.async_update_item(
-                    existing["id"], {"res_type": "module", "url": versioned_url}
+        if (
+            resources is not None
+            and hasattr(resources, "async_items")
+            and hasattr(resources, "async_create_item")
+        ):
+            try:
+                if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
+                    await resources.async_load()
+                existing = next(
+                    (
+                        r
+                        for r in resources.async_items()
+                        if str(r.get("url") or "").startswith(SETTINGS_CARD_URL)
+                    ),
+                    None,
                 )
-        else:
-            # YAML-mode Lovelace fallback
+                if existing is None:
+                    await resources.async_create_item({"res_type": "module", "url": versioned_url})
+                elif existing.get("url") != versioned_url and hasattr(resources, "async_update_item"):
+                    await resources.async_update_item(
+                        existing["id"], {"res_type": "module", "url": versioned_url}
+                    )
+                registered_storage = True
+            except Exception as exc:
+                _LOGGER.debug("Lovelace storage resource registration failed, falling back to extra JS: %s", exc)
+
+        if not registered_storage:
             from homeassistant.components.frontend import add_extra_js_url
 
             add_extra_js_url(hass, versioned_url)
 
-        hass.data[f"{DOMAIN}_frontend_registered"] = True
         _LOGGER.info("Registered Wattology Settings card resource at %s", versioned_url)
         return True
     except Exception as exc:
@@ -640,11 +648,9 @@ async def async_ensure_wattology_dashboard(
         return False
 
     entities = _resolve_wattology_entities(hass, entry_id)
-    metered_map = _discover_metered_energy_map(hass, coordinator.model)
     config = build_wattology_dashboard_config(
         entities=entities,
         model=coordinator.model,
-        metered_energy_map=metered_map,
     )
 
     try:

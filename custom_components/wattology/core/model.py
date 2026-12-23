@@ -70,8 +70,6 @@ DEFAULT_EXCLUDE_SUBSTRINGS = (
     "contactor",
     "wall_display_backlight",
     "_uncalibrated",
-    "chinese_wash_zoom",
-    "etc_d22_wash_strobe",
     "ir_blaster",
     "a_c_remote",
     "security_cam",
@@ -137,8 +135,14 @@ def _extract_watts_series(rows: list[dict[str, Any]]) -> list[tuple[float, float
             break
     return _extract_series(rows, lambda r: _safe_float_watts(r, default_unit=default_unit))
 
-def _parse_ts(ts: str) -> float:
-    return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+def _parse_ts(ts: str) -> float | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError):
+        return None
 
 def _state_to_feature(entity_id: str, row: dict[str, Any]) -> float | None:
     st = str(row.get("state", "")).lower()
@@ -166,7 +170,10 @@ def _extract_series(rows: list[dict[str, Any]], parser: Any) -> list[tuple[float
         val = parser(r)
         if val is None:
             continue
-        pts.append((_parse_ts(ts_str), float(val)))
+        t_val = _parse_ts(ts_str)
+        if t_val is None:
+            continue
+        pts.append((t_val, float(val)))
     pts.sort(key=lambda x: x[0])
     return pts
 
@@ -193,10 +200,7 @@ def detect_momentary_power_triggers(
 
     Returns `(detected_triggers, merged_blackout_windows)`.
     """
-    total_pts = _extract_series(
-        history_by_entity.get(total_sensor, []),
-        lambda r: _safe_float(r.get("state")),
-    )
+    total_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
     if len(total_pts) < 5:
         return [], []
     t_arr = np.asarray([p[0] for p in total_pts], dtype=float)
@@ -214,7 +218,10 @@ def detect_momentary_power_triggers(
             ts_str = r.get("last_updated") or r.get("last_changed")
             if not ts_str:
                 continue
-            events.append((_parse_ts(ts_str), str(r.get("state", "")).lower()))
+            t_ev = _parse_ts(ts_str)
+            if t_ev is None:
+                continue
+            events.append((t_ev, str(r.get("state", "")).lower()))
         events.sort(key=lambda x: x[0])
 
         pulse_times: list[float] = []
@@ -302,10 +309,6 @@ def build_event_dataset(
     """
     metered_sensors = list(metered_sensors or ())
     v_recipes = dict(virtual_phase_residuals or {})
-    total_pts = _extract_series(
-        history_by_entity.get(total_sensor, []),
-        lambda r: _safe_float(r.get("state")),
-    )
     virtual_phase_sensors = [ps for ps in phase_sensors if ps.startswith("virtual:")]
     real_phase_sensors = [ps for ps in phase_sensors if not ps.startswith("virtual:")]
     # Also track any parent-phase sensors referenced by virtual residual recipes
@@ -321,6 +324,30 @@ def build_event_dataset(
         ps: _extract_watts_series(history_by_entity.get(ps, []))
         for ps in all_real_channel_ids
     }
+    if total_sensor.startswith("virtual:") and real_phase_sensors:
+        anchor_ps = max(real_phase_sensors, key=lambda ps: len(phase_pts.get(ps, [])))
+        anchor_pts = phase_pts.get(anchor_ps, [])
+        p_idx = {ps: 0 for ps in real_phase_sensors}
+        p_cur: dict[str, float | None] = {ps: None for ps in real_phase_sensors}
+        total_pts = []
+        for t_ev, _ in anchor_pts:
+            tot_v = 0.0
+            ok = True
+            for ps in real_phase_sensors:
+                pts_p = phase_pts.get(ps, [])
+                idx = p_idx[ps]
+                while idx < len(pts_p) and pts_p[idx][0] <= t_ev:
+                    p_cur[ps] = pts_p[idx][1]
+                    idx += 1
+                p_idx[ps] = idx
+                if p_cur[ps] is None:
+                    ok = False
+                    break
+                tot_v += float(p_cur[ps])
+            if ok:
+                total_pts.append((t_ev, tot_v))
+    else:
+        total_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
     metered_pts = {
         ms: _extract_watts_series(history_by_entity.get(ms, []))
         for ms in metered_sensors
@@ -448,7 +475,7 @@ def build_event_dataset(
     }
     return (
         np.asarray(kept_t, dtype=float),
-        np.asarray(kept_X, dtype=float),
+        np.asarray(kept_X, dtype=float).reshape(-1, len(device_ids)),
         {ps: np.asarray(vals, dtype=float) for ps, vals in kept_ph.items()},
         np.asarray(kept_tot, dtype=float),
         stats,
@@ -605,17 +632,26 @@ def estimate_current_room_power(
     circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
 
     # Optional manual per-device / per-group wattage overrides
-    overrides: dict[str, float] = {
-        str(k): max(0.0, float(v))
-        for k, v in (device_overrides if device_overrides is not None else (model.get("device_overrides") or {})).items()
-    }
+    raw_ov = device_overrides if device_overrides is not None else (model.get("device_overrides") or {})
+    overrides: dict[str, float] = {}
+    for k, v in raw_ov.items():
+        if v is None:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv >= 0.0:
+            overrides[str(k)] = fv
     applied_override_keys: set[str] = set()
+    all_feature_members: set[str] = set()
 
     for grp in model.get("features", []):
         grp_name = str(grp.get("name") or "")
         members = grp.get("members") or []
         if not members:
             continue
+        all_feature_members.update(str(m) for m in members)
         # Check for manual wattage override (by group name or single-member entity_id)
         inferred_w = float(grp.get("watts_total") or 0.0)
         if grp_name in overrides:
@@ -667,7 +703,7 @@ def estimate_current_room_power(
     # Apply any manual overrides for devices that were unobserved/absent from model["features"]
     member_areas: dict[str, str] = dict(model.get("member_areas") or {})
     for ov_key, ov_w in overrides.items():
-        if ov_key in applied_override_keys or ov_w <= 0.5 or "." not in ov_key:
+        if ov_key in applied_override_keys or ov_key in all_feature_members or ov_w <= 0.5 or "." not in ov_key:
             continue
         level = _live_level(ov_key, use_brightness=ov_key.startswith("light."))
         cur_load = ov_w * level
@@ -722,7 +758,17 @@ def estimate_current_room_power(
         baseline_w = round(float(model.get("baseline_total") or 0.0), 1)
     estimated_total_w = round(baseline_w + sum(rooms_rounded.values()), 1)
     total_sensor = model.get("total_sensor", "")
-    actual_total_w = _safe_float_watts(states_by_id.get(total_sensor, {})) if total_sensor else None
+    if total_sensor and not str(total_sensor).startswith("virtual:"):
+        actual_total_w = _safe_float_watts(states_by_id.get(total_sensor, {}))
+    elif total_sensor and str(total_sensor).startswith("virtual:"):
+        real_ph = [
+            ps for ps in (model.get("phase_sensors") or []) if ps and not str(ps).startswith("virtual:")
+        ]
+        ph_vals = [_safe_float_watts(states_by_id.get(ps, {})) for ps in real_ph]
+        valid_ph = [v for v in ph_vals if v is not None]
+        actual_total_w = sum(valid_ph) if valid_ph else None
+    else:
+        actual_total_w = None
     unaccounted_w = round(actual_total_w - estimated_total_w, 1) if actual_total_w is not None else None
     return {
         "rooms": rooms_rounded,
@@ -1016,7 +1062,7 @@ def solve_nnls(
             resid = np.abs(y - (X @ w))
             # Adaptive scale floor so clean datasets keep weight=1.0
             mad = float(np.median(resid))
-            scale = max(huber_delta, 1.4826 * mad)
+            scale = max(huber_delta, 1.4826 * mad, 1e-6)
             huber_w = np.where(resid <= scale, 1.0, scale / np.maximum(resid, 1e-9))
             if it >= huber_warmup and tukey_c > 0.0:
                 u = resid / (tukey_c * scale)

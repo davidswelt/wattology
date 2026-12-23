@@ -8,6 +8,7 @@ and anonymized feature wattage distributions for debugging beta reports.
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -23,6 +24,15 @@ def _anon_id(raw: str) -> str:
     prefix = raw.split(".", 1)[0] if "." in raw else "id"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
     return f"{prefix}_{digest}"
+
+
+_ENTITY_ID_RE = re.compile(r"\b[a-z_]+\.[a-z0-9_]+\b")
+
+
+def _redact_error(err: str | None) -> str | None:
+    if not err:
+        return err
+    return _ENTITY_ID_RE.sub(lambda m: _anon_id(m.group(0)), str(err))
 
 
 def build_anonymized_diagnostics(coordinator: WattologyCoordinator) -> dict[str, Any]:
@@ -48,7 +58,7 @@ def build_anonymized_diagnostics(coordinator: WattologyCoordinator) -> dict[str,
 
     return {
         "status": coordinator.status,
-        "last_error": coordinator.last_error,
+        "last_error": _redact_error(coordinator.last_error),
         "topology": {
             "type": topo.get("topology"),
             "channel_count": len(model.get("phase_sensors") or []) or (1 if model.get("total_sensor") else 0),

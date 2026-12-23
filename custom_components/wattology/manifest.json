@@ -1,9 +1,10 @@
 {
   "domain": "wattology",
   "name": "Wattology",
+  "after_dependencies": ["frontend", "lovelace"],
   "codeowners": ["@davidswelt"],
   "config_flow": true,
-  "dependencies": ["recorder"],
+  "dependencies": ["http", "recorder", "websocket_api"],
   "documentation": "https://github.com/davidswelt/wattology",
   "integration_type": "service",
   "iot_class": "local_polling",

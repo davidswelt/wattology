@@ -336,6 +336,10 @@ class PowerEstimator:
             }
             if "verification" in topo and tot_arg.lower() == "auto" and ph_arg.lower() == "auto":
                 meter_topology["verification"] = topo["verification"]
+            if ph_arg.lower() == "auto":
+                for extra_k in ("parent_phase_sensors", "virtual_phase_residuals", "monitored_circuits"):
+                    if extra_k in topo:
+                        meter_topology[extra_k] = topo[extra_k]
         else:
             total_sensor = tot_arg
             phase_sensors = (
@@ -506,9 +510,14 @@ class PowerEstimator:
         # Restore clamped groups with their pinned wattage & routed phase split,
         # and remove temporary virtual __clamped__:* entries from fit metadata.
         if clamped_entries:
-            mpw = fit.get("metered_phase_weights") or {}
+            mpw = fit.get("metered_phase_splits") or {}
+            train_mpw = fit.get("train_metered_phase_splits") or {}
+            skipped_low = fit.get("skipped_low_var_metered")
             for g, ov_val, ckey in clamped_entries:
                 mw = mpw.pop(ckey, {})
+                train_mpw.pop(ckey, None)
+                if isinstance(skipped_low, list) and ckey in skipped_low:
+                    skipped_low.remove(ckey)
                 g.watts_total = round(ov_val, 2)
                 if phase_sensors and ov_val > 0.0:
                     w_sum = sum(max(0.0, float(mw.get(ps, 0.0))) for ps in phase_sensors)
@@ -521,8 +530,12 @@ class PowerEstimator:
                         g.watts_by_phase = {
                             ps: round(ov_val / len(phase_sensors), 2) for ps in phase_sensors
                         }
+                    g.dominant_phases = [
+                        ps for ps, wv in sorted(g.watts_by_phase.items(), key=lambda kv: -kv[1]) if wv >= 1.0
+                    ]
                 else:
                     g.watts_by_phase = {ps: 0.0 for ps in phase_sensors}
+                    g.dominant_phases = []
             groups = free_groups + [g for g, _, _ in clamped_entries]
 
         metered_consumers = build_metered_consumers_summary(

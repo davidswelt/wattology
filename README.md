@@ -8,47 +8,67 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 2. Restart Home Assistant.
 3. Go to **Settings → Devices & Services → Add Integration → Wattology** and click **Submit**.
 
+**Requirements:** Home Assistant `2025.1.0` or newer with the built-in `recorder` integration enabled and at least one whole-house or per-phase/per-circuit power meter (`W` or `kW`).
+
 **Zero-config startup:**
 - Automatically detects your meter topology (`single`, `2-phase` split-phase, `3-phase`, `hybrid` phases + partial circuits, or `per-circuit` full/partial panel) from recorder history and `device_registry`.
 - Creates native live power (`W`) and cumulative energy (`kWh`, trapezoidal + `RestoreSensor`) sensors for every discovered room plus `House Baseline`, `Estimated Total`, `Unaccounted Power`, `Wattology Status`, a dual-axis `Long-Term Energy` SVG chart (auto Light/Dark mode), `Show AC Phases` switch, and **Learn Power Loads**, **Reset Cumulative Energy**, **Run AI Audit**, and **Create or Refresh Dashboard** buttons.
-- Auto-creates and syncs a **Wattology** Lovelace sidebar dashboard (`/wattology-power`) with `1-day Power Profile`, `Rooms`, `Top Consumers`, `Long-Term Analysis`, and `AI Energy Audit`.
-- Learns automatically on initial install, persists the model, long-term chart, and audit in HA `.storage` for instant boot across restarts (manual **Learn Loads** afterwards), handles cold-start installs gracefully (`warming_up`), and includes anonymized **Download Diagnostics**.
+- Auto-creates and syncs a **Wattology** Lovelace sidebar dashboard (`/wattology-power`) with two tabs:
+  - **Overview:** `1-day Power Profile`, expandable `AC Phases / Circuits`, `Rooms`, `Top Consumers`, `Long-Term Analysis`, and `AI Energy Audit`.
+  - **Settings:** Multi-device **Device Wattage Overrides** (clamp known devices to fixed wattages and click **Re-learn Loads** to re-fit the remaining loads with those wattages held fixed) plus a **Configure Topology…** screen for manual meter selection, tracked domains, lookback window, electricity tariff, and **Reset & Re-Detect Topology**.
+- Learns automatically on initial install, persists the model, long-term chart, and audit in HA `.storage` for instant boot across restarts (manual **Learn Power Loads** afterwards), and automatically retries if a fresh install starts in `warming_up` (insufficient history yet).
+
+**Optional features & privacy:**
+- **AI Energy Audit:** The **Run AI Audit** button stays hidden/unavailable until an `ai_task.*` integration (e.g., Google AI Task or OpenAI) is configured in Home Assistant.
+- **Outside temperature overlay (optional):** For the Long-Term Analysis chart, Wattology optionally fetches monthly mean outside temperatures from the free [Open-Meteo Archive API](https://open-meteo.com/) using your Home Assistant location **rounded to `0.1°` (~11 km)** for privacy. If offline or unreachable, the chart degrades cleanly to energy-only bars.
+- **Beta feedback & diagnostics:** If you hit an issue, go to **Settings → Devices & Services → Wattology → ⋮ → Download Diagnostics** and attach the JSON to a GitHub issue. Diagnostics automatically hash/strip all entity IDs, room names, and GPS coordinates.
+- **Uninstalling:** Removing the integration from **Settings → Devices & Services → Wattology → ⋮ → Delete** automatically cleans up Wattology's `.storage` model, the `/wattology-power` dashboard, and the custom Settings card Lovelace resource.
 
 ## Project Layout
 
 ```text
 wattology/
-├── hacs.json                                   # HACS repository metadata
+├── hacs.json                                   # HACS repository metadata (HA >= 2025.1.0)
+├── LICENSE                                     # MIT license
 ├── cli.py                                      # Single terminal entry point
 ├── benchmark.py                                # Hybrid multi-day / multi-household simulation benchmark
 ├── README.md
 ├── custom_components/
-│   └── wattology/                        # Installable HA integration (HACS root)
-│       ├── manifest.json                       # Integration metadata (numpy, recorder, config_flow)
+│   └── wattology/                              # Installable HA integration (HACS root)
+│       ├── manifest.json                       # Integration metadata (numpy, recorder, http, websocket_api)
 │       ├── const.py                            # Domain & zero-conf defaults
-│       ├── __init__.py                         # Persisted instant boot + background refit setup
-│       ├── config_flow.py                      # 1-click zero-conf ConfigFlow + optional OptionsFlow
+│       ├── __init__.py                         # Persisted boot, WS/frontend registration, uninstall cleanup
+│       ├── config_flow.py                      # 1-click zero-conf ConfigFlow, Reconfigure & OptionsFlow
+│       ├── websocket_api.py                    # Admin WebSocket API for the Settings tab
+│       ├── dashboard.py                        # Auto-created /wattology-power Overview & Settings views
+│       ├── frontend/
+│       │   └── wattology-settings-card.js      # Custom Lovelace card for Wattology Settings tab
 │       ├── ha_native.py                        # NativeHAInterface (recorder) & .storage bridge
-│       ├── coordinator.py                      # Background executor refits + cold-start handling
-│       ├── sensor.py                           # Native live room/baseline/total/status SensorEntities
-│       ├── button.py                           # Manual Refit & Energy Audit ButtonEntities
+│       ├── coordinator.py                      # Background refits, cold-start retries, live cache, audits
+│       ├── sensor.py                           # Native live power (W) & cumulative energy (kWh) sensors
+│       ├── button.py                           # Learn Power Loads, AI Audit, Reset Energy & Refresh Dashboard
+│       ├── switch.py                           # Show AC Phases / Circuits toggle
+│       ├── image.py                            # Dual-axis Long-Term Energy & Outside Temp SVG entity
 │       ├── diagnostics.py                      # Anonymized Download Diagnostics
 │       ├── strings.json & translations/en.json
 │       └── core/                               # Pure stdlib + NumPy core (shared by HA & CLI)
 │           ├── model.py                        # NNLS disaggregation, dimmers, Tukey IRLS, inference
 │           ├── topology.py                     # Physics/history + device_id meter topology detection
 │           ├── audit.py                        # Deterministic energy audit + location/rate + AI coach
+│           ├── trends.py                       # Long-term monthly kWh + Open-Meteo SVG generator
 │           ├── backends.py                     # Abstract HAInterface, ModelStore, RestHAInterface, PowerEstimator
-│           ├── ha_integration.py               # REST client, Template helper sync, dashboard builder
-│           └── cli.py                          # CLI entry point
-├── wattology/                            # Compatibility shim re-exporting core (zero duplication)
+│           ├── ha_integration.py               # REST client, Template helper sync, YAML export
+│           ├── cli.py                          # CLI entry point
+│           └── __main__.py
+├── wattology/                                  # Compatibility shim re-exporting core (zero duplication)
 └── tests/
     ├── test_model.py
     ├── test_topology.py
     ├── test_backends.py
     ├── test_ha_integration.py
     ├── test_audit.py
-    └── test_ha_component.py                    # Zero-conf ConfigFlow, Coordinator, Sensor, Diagnostics tests
+    ├── test_trends.py
+    └── test_ha_component.py                    # ConfigFlow, Coordinator, Sensor, WS, Diagnostics tests
 ```
 
 ## Quickstart (Terminal CLI)
@@ -103,7 +123,7 @@ Measured with `benchmark.py` on an **80-device smart home** (mix of dimmers, swi
 
 *\*The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Home Assistant's default `recorder.purge_keep_days` is **10 days (240 h)**, which Wattology uses as its default lookback window.*
 
-> **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, you can optionally raise `recorder: purge_keep_days: 21` in your Home Assistant `configuration.yaml` and increase Wattology's history lookback window (e.g., `504` hours) in **Settings → Devices & Services → Wattology → Configure**.
+> **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, you can optionally raise `recorder: purge_keep_days: 21` in your Home Assistant `configuration.yaml` and increase Wattology's history lookback window (e.g., `504` hours) in **Wattology Dashboard → Settings → Configure Topology…** (or **Settings → Devices & Services → Wattology → ⋮ → Reconfigure**).
 
 ### Dataset Attribution
 
