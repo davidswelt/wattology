@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Wattology (Zero-Config Setup)",
-        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
+        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, hybrid, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
         "data": {}
       }
     },
@@ -14,8 +14,16 @@
   "options": {
     "step": {
       "init": {
-        "title": "Wattology Options",
-        "description": "Leave Total/Phase sensors as 'auto' for automatic physics-based meter detection.",
+        "title": "Wattology Configuration",
+        "description": "{topology_overview}",
+        "menu_options": {
+          "meters": "Meter & Model Settings",
+          "device_overrides": "Override Device Power Consumption"
+        }
+      },
+      "meters": {
+        "title": "Meter & Model Settings",
+        "description": "{topology_overview}\n\nLeave Total/Phase sensors as 'auto' for automatic physics-based meter detection.",
         "data": {
           "total_sensor": "Whole-house total power sensor ('auto' to detect)",
           "phase_sensors": "Phase / circuit power sensors (comma-separated, 'auto', or 'none')",
@@ -25,6 +33,14 @@
           "half_life_hours": "Recency weighting half-life (hours, 0 = equal weight)",
           "dimmer_gamma": "Dimmer power curve exponent (1.0 = linear)",
           "kwh_rate": "Electricity tariff override per kWh (0 = auto-estimate)"
+        }
+      },
+      "device_overrides": {
+        "title": "Override Device Power Consumption",
+        "description": "Pin a device or group to a known wattage (W) instead of its inferred value. Enter **-1** to clear an existing override and revert to the inferred value.\n\n**Current overrides:**\n{current_overrides}",
+        "data": {
+          "device_key": "Device or group",
+          "watts": "Power consumption in Watts (-1 to clear override)"
         }
       }
     }

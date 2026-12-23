@@ -521,6 +521,7 @@ def estimate_current_room_power(
     model: dict[str, Any],
     states_by_id: dict[str, dict[str, Any]],
     dimmer_gamma: float | None = None,
+    device_overrides: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -603,14 +604,31 @@ def estimate_current_room_power(
     circuit_smart_sum: dict[str, float] = {c: 0.0 for c in monitored_circuits}
     circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
 
+    # Optional manual per-device / per-group wattage overrides
+    overrides: dict[str, float] = {
+        str(k): max(0.0, float(v))
+        for k, v in (device_overrides if device_overrides is not None else (model.get("device_overrides") or {})).items()
+    }
+    applied_override_keys: set[str] = set()
+
     for grp in model.get("features", []):
-        w = float(grp.get("watts_total") or 0.0)
-        if w <= 0.5:
-            continue
-        area = grp.get("area") or "Unassigned"
+        grp_name = str(grp.get("name") or "")
         members = grp.get("members") or []
         if not members:
             continue
+        # Check for manual wattage override (by group name or single-member entity_id)
+        inferred_w = float(grp.get("watts_total") or 0.0)
+        if grp_name in overrides:
+            w = overrides[grp_name]
+            applied_override_keys.add(grp_name)
+        elif len(members) == 1 and str(members[0]) in overrides:
+            w = overrides[str(members[0])]
+            applied_override_keys.add(str(members[0]))
+        else:
+            w = inferred_w
+        if w <= 0.5:
+            continue
+        area = grp.get("area") or "Unassigned"
         has_b_key = "brightness_members" in grp
         b_members = [e for e in (grp.get("brightness_members") or []) if e in members]
         if len(members) == 1:
@@ -631,8 +649,9 @@ def estimate_current_room_power(
         rooms[area] = rooms.get(area, 0.0) + cur_load
         if monitored_set and level > 0.0:
             w_by_p = grp.get("watts_by_phase") or {}
+            scale_ov = (w / inferred_w) if inferred_w > 0.5 else 1.0
             for c_eid in monitored_circuits:
-                wc = float(w_by_p.get(c_eid) or 0.0)
+                wc = float(w_by_p.get(c_eid) or 0.0) * scale_ov
                 if wc > 0.0:
                     circuit_smart_sum[c_eid] += wc * level
         if cur_load >= 1.0:
@@ -643,6 +662,25 @@ def estimate_current_room_power(
                 "watts": round(cur_load, 1),
                 "kind": "estimated",
                 "entity_id": members[0] if len(members) == 1 else "",
+            })
+
+    # Apply any manual overrides for devices that were unobserved/absent from model["features"]
+    member_areas: dict[str, str] = dict(model.get("member_areas") or {})
+    for ov_key, ov_w in overrides.items():
+        if ov_key in applied_override_keys or ov_w <= 0.5 or "." not in ov_key:
+            continue
+        level = _live_level(ov_key, use_brightness=ov_key.startswith("light."))
+        cur_load = ov_w * level
+        if cur_load >= 1.0:
+            area = member_areas.get(ov_key) or "Unassigned"
+            rooms[area] = rooms.get(area, 0.0) + cur_load
+            active_consumers.append({
+                "name": _friendly_name(ov_key),
+                "area": area,
+                "area_slug": slugify_area(area),
+                "watts": round(cur_load, 1),
+                "kind": "override",
+                "entity_id": ov_key,
             })
 
     # Unified live circuit residual: R_k(t) = max(0, C_k(t) - sum(smart loads on C_k)).

@@ -29,7 +29,9 @@ def _install_ha_stubs() -> None:
         vol = types.ModuleType("voluptuous")
         vol.Schema = lambda s: s
         vol.Optional = lambda k, default=None: k
+        vol.Required = lambda k, default=None: k
         vol.Coerce = lambda t: t
+        vol.In = lambda c: c
         sys.modules["voluptuous"] = vol
 
     if "homeassistant" in sys.modules:
@@ -75,6 +77,9 @@ def _install_ha_stubs() -> None:
             return {"type": "create_entry", **kwargs}
 
     class _FakeOptionsFlow:
+        def async_show_menu(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "menu", **kwargs}
+
         def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
             return {"type": "form", **kwargs}
 
@@ -244,7 +249,10 @@ class TestHAComponent(unittest.TestCase):
     def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
         _install_ha_stubs()
         from custom_components.wattology.button import RunEnergyAuditButton
-        from custom_components.wattology.config_flow import WattologyConfigFlow
+        from custom_components.wattology.config_flow import (
+            WattologyConfigFlow,
+            WattologyOptionsFlow,
+        )
         from custom_components.wattology.const import DASHBOARD_URL_PATH
         from custom_components.wattology.coordinator import WattologyCoordinator
         from custom_components.wattology.dashboard import build_wattology_dashboard_config
@@ -419,6 +427,31 @@ class TestHAComponent(unittest.TestCase):
             lt_cards = sections[-2]["cards"]
             self.assertEqual(lt_cards[1]["type"], "picture-entity")
             self.assertEqual(lt_cards[1]["entity"], "image.wattology_long_term_energy")
+
+            # 8b. OptionsFlow shows topology overview menu and lets user override device wattage
+            hass.data.setdefault("wattology", {})[entry.entry_id] = coord_boot
+            opt_flow = WattologyOptionsFlow()
+            opt_flow.hass = hass
+            opt_flow.config_entry = entry
+            menu = await opt_flow.async_step_init()
+            self.assertEqual(menu["type"], "menu")
+            self.assertIn("3-phase", menu["description_placeholders"]["topology_overview"])
+            self.assertIn("sensor.power_clamp_meter_power", menu["description_placeholders"]["topology_overview"])
+            ov_form = await opt_flow.async_step_device_overrides()
+            self.assertEqual(ov_form["type"], "form")
+            ov_saved = await opt_flow.async_step_device_overrides(
+                {"device_key": "light.kitchen_main", "watts": 95.0}
+            )
+            self.assertEqual(ov_saved["type"], "create_entry")
+            self.assertEqual(ov_saved["data"]["device_overrides"]["light.kitchen_main"], 95.0)
+            entry.options = ov_saved["data"]
+            live_ov = coord_boot.compute_live_rooms(force=True)
+            self.assertAlmostEqual(live_ov["rooms"]["Unassigned"], 95.0, delta=1.0)
+            # Clearing override with -1 restores inferred wattage
+            ov_cleared = await opt_flow.async_step_device_overrides(
+                {"device_key": "light.kitchen_main", "watts": -1.0}
+            )
+            self.assertNotIn("light.kitchen_main", ov_cleared["data"]["device_overrides"])
 
             # 9. Anonymized diagnostics redact all entity names & GPS coordinates
             diag = build_anonymized_diagnostics(coord_boot)

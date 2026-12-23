@@ -14,6 +14,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
+    CONF_DEVICE_OVERRIDES,
     CONF_DIMMER_GAMMA,
     CONF_DOMAINS,
     CONF_HALF_LIFE_HOURS,
@@ -573,6 +574,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for feat in self.model.get("features") or []:
             for m in feat.get("members") or []:
                 tracked.add(str(m))
+        for ov_key in (self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}).keys():
+            if "." in str(ov_key):
+                tracked.add(str(ov_key))
         return tracked
 
     def compute_live_rooms(self, *, force: bool = False) -> dict[str, Any] | None:
@@ -596,5 +600,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not tracked or eid in tracked:
                     states_by_id[eid] = state_obj_to_dict(s)
 
-        self._live_rooms_cache = estimate_current_room_power(self.model, states_by_id)
+        overrides = self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}
+        self._live_rooms_cache = estimate_current_room_power(
+            self.model, states_by_id, device_overrides=overrides
+        )
         return self._live_rooms_cache
