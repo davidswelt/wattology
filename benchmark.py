@@ -98,6 +98,12 @@ def simulate_household(
         channels = ["sensor.mains_a", "sensor.mains_b"]
     elif topology == "3-phase":
         channels = ["sensor.mains_a", "sensor.mains_b", "sensor.mains_c"]
+    elif topology == "hybrid":
+        # Hybrid 2-phase (L1, L2) + 6 monitored circuits + 2 per-phase unmonitored residuals
+        channels = [f"sensor.panel_c{i:02d}_power" for i in range(1, 7)] + [
+            "virtual:unmonitored_L1",
+            "virtual:unmonitored_L2",
+        ]
     elif topology == "per-circuit":
         # 12 clamped circuits + 1 virtual:unmonitored channel (~15% unclamped breakers)
         channels = [f"sensor.panel_c{i:02d}_power" for i in range(1, 13)] + [pe.VIRTUAL_UNMONITORED_CHANNEL]
@@ -118,6 +124,13 @@ def simulate_household(
         y_ch[channels[0]] += bg["bg0"]
         y_ch[channels[1]] += bg["bg1"]
         y_ch[channels[2]] += bg["bg2"]
+    elif topology == "hybrid":
+        # Put ~45% of background across the 6 monitored circuits, ~55% across L1/L2 unmonitored residuals
+        c_shares = rng.dirichlet(np.ones(6)) * 0.45
+        for ci in range(6):
+            y_ch[channels[ci]] += bg_total * c_shares[ci] + rng.normal(0.0, 1.5, n)
+        y_ch["virtual:unmonitored_L1"] += 0.55 * (bg["bg0"] + 0.5 * bg["bg2"]) + rng.normal(0.0, 2.0, n)
+        y_ch["virtual:unmonitored_L2"] += 0.55 * (bg["bg1"] + 0.5 * bg["bg2"]) + rng.normal(0.0, 2.0, n)
     else:
         # Spread background across the 12 circuits + virtual:unmonitored
         shares = rng.dirichlet(np.ones(n_ch))
