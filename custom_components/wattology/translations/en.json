@@ -5,24 +5,8 @@
         "title": "Wattology (Zero-Config Setup)",
         "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, hybrid, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
         "data": {}
-      }
-    },
-    "abort": {
-      "already_configured": "Wattology is already configured."
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Wattology Configuration",
-        "description": "{topology_overview}",
-        "menu_options": {
-          "meters": "Meter & Model Settings",
-          "device_overrides": "Override Device Power Consumption",
-          "reset_settings": "Reset Settings & Re-Detect Topology"
-        }
       },
-      "meters": {
+      "reconfigure": {
         "title": "Meter & Model Settings",
         "description": "{topology_overview}",
         "data": {
@@ -30,20 +14,21 @@
           "phase_sensors": "Phase or circuit power sensors",
           "domains": "Tracked controllable domains",
           "hours": "History lookback window",
-          "kwh_rate": "Electricity tariff (per kWh)"
+          "kwh_rate": "Electricity tariff (per kWh)",
+          "reset_to_detected": "Reset & re-detect topology (re-populates detected meters; keeps device overrides)"
         }
-      },
-      "device_overrides": {
+      }
+    },
+    "abort": {
+      "already_configured": "Wattology is already configured.",
+      "reconfigure_successful": "Wattology meter & model settings updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
         "title": "Override Device Power Consumption",
-        "description": "Pin a device or group to a known wattage (W) instead of its inferred value. Enter **-1** to clear an existing override and revert to the inferred value.\n\n**Current overrides:**\n{current_overrides}",
-        "data": {
-          "device_key": "Device or group",
-          "watts": "Power consumption (-1 to clear override)"
-        }
-      },
-      "reset_settings": {
-        "title": "Reset Settings & Re-Detect Topology",
-        "description": "This will clear all custom meter selections, electricity tariff overrides, and device power overrides, then re-detect your meter topology and pre-fill the settings form with the detected values."
+        "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their inferred values. Leave a box blank (or clear an existing number) to use the inferred wattage.\n\n**Current overrides:**\n{current_overrides}"
       }
     }
   }

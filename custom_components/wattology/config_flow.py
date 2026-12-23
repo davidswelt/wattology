@@ -1,13 +1,19 @@
-"""Zero-config ConfigFlow and native-selector OptionsFlow for Wattology."""
+"""Zero-config ConfigFlow, Reconfigure (Meter & Model Settings), and multi-device Overrides OptionsFlow."""
 
 from __future__ import annotations
 
+from collections import defaultdict
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers import selector
+
+try:
+    from homeassistant.data_entry_flow import section as flow_section
+except ImportError:  # pragma: no cover - fallback for older HA / minimal stubs
+    flow_section = None
 
 from .const import (
     CONF_DEVICE_OVERRIDES,
@@ -137,8 +143,10 @@ def _format_topology_overview(coordinator: Any, opts: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _build_override_options(hass: Any, coordinator: Any, overrides: dict[str, Any]) -> list[dict[str, str]]:
-    """Build `SelectOptionDict` list of learned loads & controllable devices for overrides."""
+def _build_override_groups(
+    hass: Any, coordinator: Any, overrides: dict[str, float]
+) -> dict[str, list[dict[str, Any]]]:
+    """Group learned loads, unobserved devices, and active overrides by room/area."""
     model = getattr(coordinator, "model", None) if coordinator is not None else None
     states_map: dict[str, Any] = {}
     if hass is not None and getattr(hass, "states", None) is not None:
@@ -157,7 +165,7 @@ def _build_override_options(hass: Any, coordinator: Any, overrides: dict[str, An
         return eid.split(".", 1)[-1].replace("_", " ").title()
 
     seen: set[str] = set()
-    options: list[dict[str, str]] = []
+    by_room: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     if model:
         feats = sorted(
@@ -181,33 +189,56 @@ def _build_override_options(hass: Any, coordinator: Any, overrides: dict[str, An
                 disp = _fname(members[0])
             else:
                 disp = " & ".join(dict.fromkeys(_fname(m) for m in members))
-            ov_tag = f" [override: {float(overrides[key]):.0f} W]" if key in overrides else ""
-            options.append({
-                "value": key,
-                "label": f"{disp} ({area}) — inferred {w_inf:.0f} W{ov_tag}",
+            by_room[area].append({
+                "key": key,
+                "label": f"{disp} (inferred {w_inf:.0f} W)",
+                "override": overrides.get(key),
+                "watts_inferred": w_inf,
             })
 
         for eid in sorted(model.get("unobserved_devices") or []):
             if eid not in seen:
                 seen.add(eid)
-                ov_tag = f" [override: {float(overrides[eid]):.0f} W]" if eid in overrides else ""
-                options.append({
-                    "value": eid,
-                    "label": f"{_fname(eid)} (unobserved){ov_tag}",
+                by_room["Unobserved Devices"].append({
+                    "key": eid,
+                    "label": f"{_fname(eid)} (unobserved)",
+                    "override": overrides.get(eid),
+                    "watts_inferred": 0.0,
                 })
 
-    for k, v in overrides.items():
+    for k, v in sorted(overrides.items()):
         if k not in seen:
             seen.add(k)
-            options.append({"value": k, "label": f"{_fname(k)} [override: {float(v):.0f} W]"})
+            by_room["Other Overrides"].append({
+                "key": k,
+                "label": f"{_fname(k)} (`{k}`)",
+                "override": v,
+                "watts_inferred": 0.0,
+            })
 
-    return options
+    # Ensure unique field labels within each room
+    ordered: dict[str, list[dict[str, Any]]] = {}
+    for room in sorted(by_room.keys(), key=lambda r: (r in ("Unassigned", "Unobserved Devices", "Other Overrides"), r)):
+        items = by_room[room]
+        used_labels: set[str] = set()
+        for item in items:
+            lbl = item["label"]
+            if lbl in used_labels:
+                lbl = f"{lbl} [{item['key']}]"
+            used_labels.add(lbl)
+            item["label"] = lbl
+        ordered[room] = items
+    return ordered
 
 
 class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Zero-config setup flow: auto-detects meter topology and starts on a single click."""
+    """Zero-config setup flow + Reconfigure flow (Meter & Model Settings + Topology Reset)."""
 
     VERSION = 1
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_reset_opts: dict[str, Any] | None = None
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -237,59 +268,72 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"detected_summary": detected_summary},
         )
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(
-        config_entry: config_entries.ConfigEntry,
-    ) -> config_entries.OptionsFlow:
-        return WattologyOptionsFlow()
+    def _resolve_reconfigure_entry(self) -> Any:
+        getter = getattr(self, "_get_reconfigure_entry", None)
+        if callable(getter):
+            return getter()
+        entries = getattr(getattr(self.hass, "config_entries", None), "async_entries", None)
+        if callable(entries):
+            found = entries(DOMAIN)
+            if found:
+                return found[0]
+        return None
 
-
-class WattologyOptionsFlow(config_entries.OptionsFlow):
-    """Menu-based configuration page using native HA entity/select/number choosers."""
-
-    def __init__(self) -> None:
-        self._pending_reset_opts: dict[str, Any] | None = None
-
-    def _coordinator(self) -> Any:
-        if self.hass is None:
-            return None
-        return (self.hass.data.get(DOMAIN) or {}).get(self.config_entry.entry_id)
-
-    async def async_step_init(
+    async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        opts = dict(self.config_entry.options or {})
-        overview = _format_topology_overview(self._coordinator(), opts)
-        return self.async_show_menu(
-            step_id="init",
-            menu_options=["meters", "device_overrides", "reset_settings"],
-            description_placeholders={"topology_overview": overview},
-        )
+        """Meter & Model Settings (accessible directly from the integration ⋮ → Reconfigure menu)."""
+        entry = self._resolve_reconfigure_entry()
+        existing_opts = dict(getattr(entry, "options", None) or {})
+        preserved_overrides = dict(existing_opts.get(CONF_DEVICE_OVERRIDES) or {})
 
-    async def async_step_meters(
-        self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
-        opts = (
-            dict(self._pending_reset_opts)
-            if self._pending_reset_opts is not None
-            else dict(self.config_entry.options or {})
-        )
         if user_input is not None:
-            merged = dict(opts)
+            if user_input.get("reset_to_detected"):
+                detected_total = ""
+                detected_phases: list[str] = []
+                try:
+                    snap = snapshot_ha_context(self.hass)
+                    topo = discover_power_meter_topology(
+                        snap["states"],
+                        device_map=snap["device_map"],
+                    )
+                    detected_total = str(topo.get("total_sensor") or "")
+                    detected_phases = _parse_sensor_list(topo.get("phase_sensors"))
+                except Exception:
+                    pass
+                # Reset ONLY topology / meter & model settings; preserve device power overrides
+                self._pending_reset_opts = {
+                    CONF_TOTAL_SENSOR: detected_total or "auto",
+                    CONF_PHASE_SENSORS: detected_phases,
+                    CONF_HOURS: DEFAULT_HOURS,
+                    CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
+                    CONF_DEVICE_OVERRIDES: preserved_overrides,
+                }
+                return await self.async_step_reconfigure(None)
+
+            merged = dict(existing_opts)
             merged[CONF_TOTAL_SENSOR] = str(user_input.get(CONF_TOTAL_SENSOR) or "auto")
             merged[CONF_PHASE_SENSORS] = _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
             merged[CONF_HOURS] = float(user_input.get(CONF_HOURS, DEFAULT_HOURS))
             merged[CONF_DOMAINS] = _parse_domain_list(user_input.get(CONF_DOMAINS))
             merged[CONF_KWH_RATE] = float(user_input.get(CONF_KWH_RATE, 0.0))
+            merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
             self._pending_reset_opts = None
-            return self.async_create_entry(title="", data=merged)
+            return self.async_update_reload_and_abort(entry, options=merged)
 
-        coord = self._coordinator()
+        opts = (
+            dict(self._pending_reset_opts)
+            if self._pending_reset_opts is not None
+            else existing_opts
+        )
+        coord = (
+            (self.hass.data.get(DOMAIN) or {}).get(getattr(entry, "entry_id", ""))
+            if self.hass is not None
+            else None
+        )
         model = getattr(coord, "model", None) if coord is not None else None
         overview = _format_topology_overview(coord, opts)
 
-        # Pre-populate total & phase/circuit sensors with currently configured or detected entities
         cur_total = str(opts.get(CONF_TOTAL_SENSOR) or "").strip()
         if not cur_total or cur_total.lower() == "auto":
             cur_total = str((model or {}).get("total_sensor") or "")
@@ -332,101 +376,116 @@ class WattologyOptionsFlow(config_entries.OptionsFlow):
                         min=0.0, max=5.0, step=0.001, mode=selector.NumberSelectorMode.BOX
                     )
                 ),
+                vol.Optional("reset_to_detected", default=False): selector.BooleanSelector(),
             }
         )
         return self.async_show_form(
-            step_id="meters",
+            step_id="reconfigure",
             data_schema=schema,
             description_placeholders={"topology_overview": overview},
         )
 
-    async def async_step_device_overrides(
+    @staticmethod
+    @callback
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> config_entries.OptionsFlow:
+        return WattologyOptionsFlow()
+
+
+class WattologyOptionsFlow(config_entries.OptionsFlow):
+    """Direct multi-device power override screen (opens straight from the gear icon)."""
+
+    def __init__(self) -> None:
+        self._section_key_map: dict[str, dict[str, str]] = {}
+        self._use_sections: bool = False
+
+    def _coordinator(self) -> Any:
+        if self.hass is None:
+            return None
+        return (self.hass.data.get(DOMAIN) or {}).get(self.config_entry.entry_id)
+
+    async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
+        """Edit or clear power overrides for any number of devices in one form."""
         opts = dict(self.config_entry.options or {})
-        overrides: dict[str, float] = {
+        existing_overrides: dict[str, float] = {
             str(k): float(v) for k, v in (opts.get(CONF_DEVICE_OVERRIDES) or {}).items()
         }
 
         if user_input is not None:
-            target = str(user_input.get("device_key") or "").strip()
-            raw_w = user_input.get("watts")
-            if target:
-                if raw_w is None or str(raw_w).strip() == "" or float(raw_w) < 0.0:
-                    overrides.pop(target, None)
-                else:
-                    overrides[target] = round(float(raw_w), 1)
+            new_overrides: dict[str, float] = {}
+            for room_name, field_map in self._section_key_map.items():
+                room_vals = (
+                    user_input.get(room_name)
+                    if self._use_sections
+                    else user_input
+                )
+                if not isinstance(room_vals, dict):
+                    continue
+                for field_label, dev_key in field_map.items():
+                    raw = room_vals.get(field_label)
+                    if raw is None or str(raw).strip() == "":
+                        continue
+                    try:
+                        w = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if w >= 0.0:
+                        new_overrides[dev_key] = round(w, 1)
+
             merged = dict(opts)
-            merged[CONF_DEVICE_OVERRIDES] = overrides
+            merged[CONF_DEVICE_OVERRIDES] = new_overrides
             return self.async_create_entry(title="", data=merged)
 
-        select_opts = _build_override_options(self.hass, self._coordinator(), overrides)
-        if overrides:
-            ov_lines = "\n".join(f"- `{k}`: **{v:.0f} W**" for k, v in sorted(overrides.items()))
+        groups = _build_override_groups(self.hass, self._coordinator(), existing_overrides)
+        self._section_key_map = {}
+        self._use_sections = flow_section is not None and len(groups) > 0
+
+        schema_dict: dict[Any, Any] = {}
+        num_selector = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0.0,
+                max=20000.0,
+                step=1.0,
+                unit_of_measurement="W",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+
+        expand_all = len(groups) <= 2
+        for room_name, items in groups.items():
+            field_map: dict[str, str] = {}
+            room_fields: dict[Any, Any] = {}
+            has_override = False
+            for item in items:
+                lbl = item["label"]
+                field_map[lbl] = item["key"]
+                ov = item["override"]
+                if ov is not None:
+                    has_override = True
+                    key = vol.Optional(lbl, description={"suggested_value": float(ov)})
+                else:
+                    key = vol.Optional(lbl)
+                room_fields[key] = num_selector
+
+            self._section_key_map[room_name] = field_map
+            if self._use_sections and flow_section is not None:
+                schema_dict[vol.Required(room_name)] = flow_section(
+                    vol.Schema(room_fields),
+                    {"collapsed": not (expand_all or has_override)},
+                )
+            else:
+                schema_dict.update(room_fields)
+
+        if existing_overrides:
+            ov_lines = "\n".join(f"- `{k}`: **{v:.0f} W**" for k, v in sorted(existing_overrides.items()))
         else:
             ov_lines = "_None configured yet._"
 
-        device_selector: Any = (
-            selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=select_opts,
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            )
-            if select_opts
-            else str
-        )
-        schema = vol.Schema(
-            {
-                vol.Required("device_key"): device_selector,
-                vol.Optional("watts", default=-1.0): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=-1.0, max=20000.0, step=1.0, unit_of_measurement="W", mode=selector.NumberSelectorMode.BOX
-                    )
-                ),
-            }
-        )
         return self.async_show_form(
-            step_id="device_overrides",
-            data_schema=schema,
+            step_id="init",
+            data_schema=vol.Schema(schema_dict),
             description_placeholders={"current_overrides": ov_lines},
-        )
-
-    async def async_step_reset_settings(
-        self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
-        """Reset all custom settings & overrides, re-detect topology, and pre-fill the form."""
-        if user_input is not None:
-            # Re-detect meter topology from live HA states + device map (or history via Learn Loads)
-            detected_total = ""
-            detected_phases: list[str] = []
-            try:
-                snap = snapshot_ha_context(self.hass)
-                topo = discover_power_meter_topology(
-                    snap["states"],
-                    device_map=snap["device_map"],
-                )
-                detected_total = str(topo.get("total_sensor") or "")
-                detected_phases = _parse_sensor_list(topo.get("phase_sensors"))
-            except Exception:
-                pass
-
-            # Trigger a background Learn Loads pass with cleared options so history-verified
-            # topology & model also refresh cleanly
-            coord = self._coordinator()
-            if coord is not None and self.hass is not None:
-                self._pending_reset_opts = {
-                    CONF_TOTAL_SENSOR: detected_total or "auto",
-                    CONF_PHASE_SENSORS: detected_phases,
-                    CONF_HOURS: DEFAULT_HOURS,
-                    CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
-                    CONF_DEVICE_OVERRIDES: {},
-                }
-                return await self.async_step_meters()
-
-            return self.async_create_entry(title="", data={})
-
-        return self.async_show_form(
-            step_id="reset_settings",
-            data_schema=vol.Schema({}),
         )

@@ -28,8 +28,8 @@ def _install_ha_stubs() -> None:
     if "voluptuous" not in sys.modules:
         vol = types.ModuleType("voluptuous")
         vol.Schema = lambda s: s
-        vol.Optional = lambda k, default=None: k
-        vol.Required = lambda k, default=None: k
+        vol.Optional = lambda k, default=None, description=None: k
+        vol.Required = lambda k, default=None, description=None: k
         vol.Coerce = lambda t: t
         vol.In = lambda c: c
         sys.modules["voluptuous"] = vol
@@ -76,6 +76,11 @@ def _install_ha_stubs() -> None:
         def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
             return {"type": "create_entry", **kwargs}
 
+        def async_update_reload_and_abort(self, entry: Any, **kwargs: Any) -> dict[str, Any]:
+            if "options" in kwargs and entry is not None:
+                entry.options = kwargs["options"]
+            return {"type": "abort", "reason": "reconfigure_successful", **kwargs}
+
     class _FakeOptionsFlow:
         def async_show_menu(self, **kwargs: Any) -> dict[str, Any]:
             return {"type": "menu", **kwargs}
@@ -85,6 +90,11 @@ def _install_ha_stubs() -> None:
 
         def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
             return {"type": "create_entry", **kwargs}
+
+        def async_update_reload_and_abort(self, entry: Any, **kwargs: Any) -> dict[str, Any]:
+            if "options" in kwargs and entry is not None:
+                entry.options = kwargs["options"]
+            return {"type": "abort", "reason": "reconfigure_successful", **kwargs}
 
     ce.ConfigFlow = _FakeConfigFlow
     ce.OptionsFlow = _FakeOptionsFlow
@@ -154,6 +164,10 @@ def _install_ha_stubs() -> None:
     sel_mod.NumberSelector = lambda cfg=None: cfg
     sel_mod.NumberSelectorConfig = lambda **kw: kw
     sel_mod.NumberSelectorMode = types.SimpleNamespace(BOX="box", SLIDER="slider")
+    sel_mod.BooleanSelector = lambda cfg=None: {"boolean": cfg}
+
+    def_mod = _mod("homeassistant.data_entry_flow")
+    def_mod.section = lambda schema, options=None: {"section": schema, "options": options}
 
     uc_mod = _mod("homeassistant.helpers.update_coordinator")
 
@@ -438,38 +452,68 @@ class TestHAComponent(unittest.TestCase):
             self.assertEqual(lt_cards[1]["type"], "picture-entity")
             self.assertEqual(lt_cards[1]["entity"], "image.wattology_long_term_energy")
 
-            # 8b. OptionsFlow shows topology overview menu and lets user override device wattage
+            # 8b. Gear icon (OptionsFlow) opens multi-device overrides directly
             hass.data.setdefault("wattology", {})[entry.entry_id] = coord_boot
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
             opt_flow = WattologyOptionsFlow()
             opt_flow.hass = hass
             opt_flow.config_entry = entry
-            menu = await opt_flow.async_step_init()
-            self.assertEqual(menu["type"], "menu")
-            self.assertIn("3-phase", menu["description_placeholders"]["topology_overview"])
-            self.assertIn("sensor.power_clamp_meter_power", menu["description_placeholders"]["topology_overview"])
-            ov_form = await opt_flow.async_step_device_overrides()
+            ov_form = await opt_flow.async_step_init()
             self.assertEqual(ov_form["type"], "form")
-            ov_saved = await opt_flow.async_step_device_overrides(
-                {"device_key": "light.kitchen_main", "watts": 95.0}
+            self.assertEqual(ov_form["step_id"], "init")
+            self.assertIn("Unassigned", opt_flow._section_key_map)
+            unassigned_fields = opt_flow._section_key_map["Unassigned"]
+            k_lbl = next(lbl for lbl, k in unassigned_fields.items() if k == "light.kitchen_main")
+            l_lbl = next(lbl for lbl, k in unassigned_fields.items() if k == "light.living_lamp")
+            # Override TWO devices in a single Submit
+            ov_saved = await opt_flow.async_step_init(
+                {"Unassigned": {k_lbl: 95.0, l_lbl: 140.0}}
             )
             self.assertEqual(ov_saved["type"], "create_entry")
             self.assertEqual(ov_saved["data"]["device_overrides"]["light.kitchen_main"], 95.0)
+            self.assertEqual(ov_saved["data"]["device_overrides"]["light.living_lamp"], 140.0)
             entry.options = ov_saved["data"]
             live_ov = coord_boot.compute_live_rooms(force=True)
             self.assertAlmostEqual(live_ov["rooms"]["Unassigned"], 95.0, delta=1.0)
-            # Clearing override with -1 restores inferred wattage
-            ov_cleared = await opt_flow.async_step_device_overrides(
-                {"device_key": "light.kitchen_main", "watts": -1.0}
-            )
-            self.assertNotIn("light.kitchen_main", ov_cleared["data"]["device_overrides"])
-            # Reset & Re-Detect clears overrides and re-populates meters form with detected sensors
-            reset_confirm = await opt_flow.async_step_reset_settings()
-            self.assertEqual(reset_confirm["type"], "form")
-            reset_form = await opt_flow.async_step_reset_settings({})
+
+            # 8c. ⋮ -> Reconfigure opens Meter & Model Settings directly; Reset keeps device overrides!
+            reconf_flow = WattologyConfigFlow()
+            reconf_flow.hass = hass
+            reconf_form = await reconf_flow.async_step_reconfigure()
+            self.assertEqual(reconf_form["type"], "form")
+            self.assertEqual(reconf_form["step_id"], "reconfigure")
+            self.assertIn("3-phase", reconf_form["description_placeholders"]["topology_overview"])
+            # Reset & Re-Detect re-fills detected sensors while preserving existing device_overrides
+            reset_form = await reconf_flow.async_step_reconfigure({"reset_to_detected": True})
             self.assertEqual(reset_form["type"], "form")
-            self.assertEqual(reset_form["step_id"], "meters")
-            self.assertEqual(opt_flow._pending_reset_opts["device_overrides"], {})
-            self.assertEqual(opt_flow._pending_reset_opts["total_sensor"], "sensor.power_clamp_meter_power")
+            self.assertEqual(reset_form["step_id"], "reconfigure")
+            self.assertEqual(reconf_flow._pending_reset_opts["total_sensor"], "sensor.power_clamp_meter_power")
+            self.assertEqual(reconf_flow._pending_reset_opts["device_overrides"]["light.kitchen_main"], 95.0)
+            self.assertEqual(reconf_flow._pending_reset_opts["device_overrides"]["light.living_lamp"], 140.0)
+            # Saving Reconfigure preserves overrides too
+            reconf_done = await reconf_flow.async_step_reconfigure(
+                {
+                    "total_sensor": "sensor.power_clamp_meter_power",
+                    "phase_sensors": ["sensor.power_clamp_meter_power_a"],
+                    "domains": ["light", "switch"],
+                    "hours": 240.0,
+                    "kwh_rate": 0.25,
+                    "reset_to_detected": False,
+                }
+            )
+            self.assertEqual(reconf_done["type"], "abort")
+            self.assertEqual(reconf_done["reason"], "reconfigure_successful")
+            self.assertEqual(entry.options["device_overrides"]["light.kitchen_main"], 95.0)
+            self.assertEqual(entry.options["kwh_rate"], 0.25)
+
+            # Clearing one override by leaving it blank removes only that device
+            opt_flow2 = WattologyOptionsFlow()
+            opt_flow2.hass = hass
+            opt_flow2.config_entry = entry
+            await opt_flow2.async_step_init()
+            ov_partial = await opt_flow2.async_step_init({"Unassigned": {l_lbl: 140.0}})
+            self.assertNotIn("light.kitchen_main", ov_partial["data"]["device_overrides"])
+            self.assertEqual(ov_partial["data"]["device_overrides"]["light.living_lamp"], 140.0)
 
             # 9. Anonymized diagnostics redact all entity names & GPS coordinates
             diag = build_anonymized_diagnostics(coord_boot)
