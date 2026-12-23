@@ -1,0 +1,1044 @@
+/* Wattology Dashboard Settings Card — native Web Component using HA theme variables. */
+
+class WattologySettingsCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._data = null;
+    this._loading = true;
+    this._saving = false;
+    this._relearning = false;
+    this._error = null;
+    this._toast = null;
+    this._screen = "main"; // "main" | "topology"
+    this._overrides = {};
+    this._dirtyOverrides = false;
+    this._topoDraft = null;
+    this._expandedRooms = {};
+    this._filterQuery = "";
+    this._openDropdown = null;
+    this._sensorSearch = "";
+    this._pollTimer = null;
+  }
+
+  setConfig(config) {
+    this._config = config || {};
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (first && hass) {
+      this._fetchConfig();
+    }
+  }
+
+  disconnectedCallback() {
+    if (this._pollTimer) {
+      clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
+  }
+
+  getCardSize() {
+    return 10;
+  }
+
+  async _fetchConfig(preserveDraft = false) {
+    if (!this._hass) return;
+    this._loading = !this._data;
+    this._error = null;
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: "wattology/get_config" });
+      this._data = res;
+      if (!preserveDraft || !this._dirtyOverrides) {
+        this._overrides = { ...(res.options.device_overrides || {}) };
+        this._dirtyOverrides = false;
+      }
+      if (!preserveDraft || !this._topoDraft) {
+        this._topoDraft = {
+          total_sensor: res.options.total_sensor || "",
+          phase_sensors: [...(res.options.phase_sensors || [])],
+          domains: [...(res.options.domains || [])],
+          hours: Number(res.options.hours || 240),
+          kwh_rate: Number(res.options.kwh_rate || 0.2),
+        };
+      }
+      // Auto-expand rooms that have active overrides (or first 2 rooms if none)
+      if (Object.keys(this._expandedRooms).length === 0) {
+        const rooms = res.rooms || [];
+        let anyOv = false;
+        for (const r of rooms) {
+          const hasOv = r.items.some((i) => this._overrides[i.key] !== undefined);
+          if (hasOv) anyOv = true;
+          this._expandedRooms[r.room] = hasOv;
+        }
+        if (!anyOv) {
+          rooms.slice(0, 2).forEach((r) => {
+            this._expandedRooms[r.room] = true;
+          });
+        }
+      }
+      this._loading = false;
+      this._render();
+    } catch (err) {
+      this._loading = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  _showToast(msg) {
+    this._toast = msg;
+    this._render();
+  }
+
+  async _saveOverrides(relearn = false) {
+    if (!this._hass || this._saving) return;
+    this._saving = true;
+    this._relearning = relearn;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/save_overrides",
+        overrides: this._overrides,
+        relearn,
+      });
+      this._data = res;
+      this._overrides = { ...(res.options.device_overrides || {}) };
+      this._dirtyOverrides = false;
+      this._saving = false;
+      const n = Object.keys(this._overrides).length;
+      if (relearn) {
+        this._showToast(
+          `Saved ${n} clamped override${n === 1 ? "" : "s"} and started re-learning loads in the background…`
+        );
+        this._startRelearnPoll();
+      } else {
+        this._showToast(`Saved ${n} wattage override${n === 1 ? "" : "s"}.`);
+      }
+    } catch (err) {
+      this._saving = false;
+      this._relearning = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  _startRelearnPoll() {
+    if (this._pollTimer) clearInterval(this._pollTimer);
+    let ticks = 0;
+    const prevUpdated = this._data?.topology?.updated_at;
+    this._pollTimer = setInterval(async () => {
+      ticks += 1;
+      try {
+        const res = await this._hass.callWS({ type: "wattology/get_config" });
+        const curUpdated = res?.topology?.updated_at;
+        if ((curUpdated && curUpdated !== prevUpdated) || ticks >= 30) {
+          clearInterval(this._pollTimer);
+          this._pollTimer = null;
+          this._relearning = false;
+          this._data = res;
+          this._overrides = { ...(res.options.device_overrides || {}) };
+          this._dirtyOverrides = false;
+          this._showToast("Re-learning complete — inferred wattages updated.");
+        }
+      } catch (_e) {
+        // ignore transient poll errors
+      }
+    }, 3000);
+  }
+
+  async _resetTopology() {
+    if (!this._hass || this._saving) return;
+    this._saving = true;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/reset_topology",
+        apply: true,
+      });
+      this._data = res;
+      this._topoDraft = {
+        total_sensor: res.options.total_sensor || "",
+        phase_sensors: [...(res.options.phase_sensors || [])],
+        domains: [...(res.options.domains || [])],
+        hours: Number(res.options.hours || 240),
+        kwh_rate: Number(res.options.kwh_rate || 0.2),
+      };
+      this._saving = false;
+      const nOv = Object.keys(this._overrides).length;
+      const det = res.detected?.total_sensor || res.options.total_sensor || "auto";
+      this._showToast(
+        `Re-detected topology (${det}, ${this._topoDraft.phase_sensors.length} channel${
+          this._topoDraft.phase_sensors.length === 1 ? "" : "s"
+        }). Kept ${nOv} wattage override${nOv === 1 ? "" : "s"}.`
+      );
+    } catch (err) {
+      this._saving = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _saveTopology() {
+    if (!this._hass || this._saving || !this._topoDraft) return;
+    this._saving = true;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/save_topology",
+        total_sensor: this._topoDraft.total_sensor || "auto",
+        phase_sensors: this._topoDraft.phase_sensors || [],
+        domains: this._topoDraft.domains || [],
+        hours: Number(this._topoDraft.hours || 240),
+        kwh_rate: Number(this._topoDraft.kwh_rate || 0),
+      });
+      this._data = res;
+      this._topoDraft = {
+        total_sensor: res.options.total_sensor || "",
+        phase_sensors: [...(res.options.phase_sensors || [])],
+        domains: [...(res.options.domains || [])],
+        hours: Number(res.options.hours || 240),
+        kwh_rate: Number(res.options.kwh_rate || 0.2),
+      };
+      this._saving = false;
+      this._screen = "main";
+      this._openDropdown = null;
+      this._showToast("Saved Meter Topology & Model Settings (device overrides preserved).");
+    } catch (err) {
+      this._saving = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  _sensorName(id) {
+    const found = (this._data?.power_sensors || []).find((s) => s.entity_id === id);
+    return found ? found.name : id || "Auto-detect";
+  }
+
+  _esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  _render() {
+    const root = this.shadowRoot;
+    if (!root) return;
+
+    const styles = `
+      <style>
+        :host {
+          display: block;
+          box-sizing: border-box;
+          font-family: var(--paper-font-body1_-_font-family, Roboto, system-ui, -apple-system, sans-serif);
+          color: var(--primary-text-color, #212121);
+        }
+        * { box-sizing: border-box; }
+        .wrap {
+          max-width: 860px;
+          margin: 16px auto;
+          padding: 0 12px 32px;
+        }
+        .card {
+          background: var(--ha-card-background, var(--card-background-color, #fff));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.22));
+          border-radius: var(--ha-card-border-radius, 14px);
+          overflow: hidden;
+          box-shadow: var(--ha-card-box-shadow, 0 2px 8px rgba(0,0,0,0.08));
+        }
+        .header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 16px 20px;
+          border-bottom: 1px solid var(--divider-color, rgba(127,127,127,0.22));
+        }
+        .header-left {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          min-width: 0;
+        }
+        .icon-badge {
+          width: 34px;
+          height: 34px;
+          border-radius: 10px;
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.14);
+          color: var(--primary-color, #03a9f4);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+          font-size: 18px;
+        }
+        .title {
+          font-size: 17px;
+          font-weight: 600;
+          margin: 0;
+          line-height: 1.25;
+        }
+        .subtitle {
+          font-size: 12px;
+          color: var(--secondary-text-color, #727272);
+          margin-top: 2px;
+        }
+        .body {
+          padding: 20px;
+          display: flex;
+          flex-direction: column;
+          gap: 20px;
+        }
+        .footer {
+          padding: 14px 20px;
+          border-top: 1px solid var(--divider-color, rgba(127,127,127,0.22));
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .banner {
+          padding: 10px 16px;
+          border-radius: 10px;
+          font-size: 13px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          margin-bottom: 14px;
+        }
+        .banner-info {
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.12);
+          color: var(--primary-color, #03a9f4);
+          border: 1px solid rgba(var(--rgb-primary-color, 3, 169, 244), 0.28);
+        }
+        .banner-err {
+          background: rgba(244, 67, 54, 0.12);
+          color: var(--error-color, #db4437);
+          border: 1px solid rgba(244, 67, 54, 0.3);
+        }
+        .topo-box {
+          background: var(--secondary-background-color, rgba(127,127,127,0.06));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.22));
+          border-radius: 12px;
+          padding: 14px 16px;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .topo-meta {
+          font-size: 13px;
+          line-height: 1.55;
+          min-width: 0;
+        }
+        .topo-meta code {
+          font-family: var(--code-font-family, monospace);
+          font-size: 12px;
+          padding: 2px 6px;
+          border-radius: 6px;
+          background: var(--ha-card-background, rgba(127,127,127,0.12));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.2));
+        }
+        .btn-row {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 8px;
+        }
+        button {
+          font-family: inherit;
+          cursor: pointer;
+          border-radius: 8px;
+          font-size: 13px;
+          font-weight: 500;
+          padding: 7px 13px;
+          border: 1px solid transparent;
+          transition: opacity 0.15s, background 0.15s;
+        }
+        button:disabled { opacity: 0.55; cursor: not-allowed; }
+        .btn-primary {
+          background: var(--primary-color, #03a9f4);
+          color: var(--text-primary-color, #fff);
+        }
+        .btn-primary:hover:not(:disabled) { opacity: 0.9; }
+        .btn-secondary {
+          background: var(--secondary-background-color, rgba(127,127,127,0.12));
+          color: var(--primary-text-color);
+          border-color: var(--divider-color, rgba(127,127,127,0.28));
+        }
+        .btn-secondary:hover:not(:disabled) { background: rgba(127,127,127,0.2); }
+        .btn-accent {
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.14);
+          color: var(--primary-color, #03a9f4);
+          border-color: rgba(var(--rgb-primary-color, 3, 169, 244), 0.35);
+        }
+        .btn-accent:hover:not(:disabled) { background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.22); }
+        .btn-warn {
+          background: transparent;
+          color: var(--warning-color, #ff9800);
+          border-color: rgba(255, 152, 0, 0.45);
+        }
+        .btn-warn:hover:not(:disabled) { background: rgba(255, 152, 0, 0.12); }
+        .btn-ghost {
+          background: transparent;
+          color: var(--secondary-text-color);
+          padding: 6px 10px;
+        }
+        .btn-ghost:hover { background: rgba(127,127,127,0.12); color: var(--primary-text-color); }
+        .sec-header {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .sec-title { font-size: 15px; font-weight: 600; }
+        .sec-sub { font-size: 12px; color: var(--secondary-text-color); margin-top: 2px; }
+        .input-box {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.32));
+          border-radius: 9px;
+          padding: 8px 12px;
+          background: var(--primary-background-color, transparent);
+        }
+        .input-box:focus-within {
+          border-color: var(--primary-color, #03a9f4);
+          box-shadow: 0 0 0 1px var(--primary-color, #03a9f4);
+        }
+        .input-box input {
+          width: 100%;
+          border: none;
+          outline: none;
+          background: transparent;
+          color: var(--primary-text-color);
+          font-size: 14px;
+          font-family: inherit;
+        }
+        .room-card {
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.22));
+          border-radius: 11px;
+          overflow: hidden;
+        }
+        .room-hdr {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 10px 14px;
+          background: var(--secondary-background-color, rgba(127,127,127,0.06));
+          border: none;
+          border-radius: 0;
+          color: var(--primary-text-color);
+          text-align: left;
+        }
+        .room-hdr:hover { background: rgba(127,127,127,0.12); }
+        .room-left { display: flex; align-items: center; gap: 8px; }
+        .pill {
+          font-size: 11px;
+          padding: 2px 8px;
+          border-radius: 999px;
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.16);
+          color: var(--primary-color, #03a9f4);
+          font-weight: 600;
+        }
+        .dev-row {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 10px 14px;
+          border-top: 1px solid var(--divider-color, rgba(127,127,127,0.16));
+        }
+        .dev-name { font-size: 14px; font-weight: 500; }
+        .dev-sub { font-size: 12px; color: var(--secondary-text-color); margin-top: 2px; }
+        .dev-ctrl { display: flex; align-items: center; gap: 6px; }
+        .w-input {
+          width: 124px;
+          padding: 5px 10px;
+        }
+        .w-input.clamped {
+          border-color: var(--primary-color, #03a9f4);
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.06);
+        }
+        .w-input input { text-align: right; font-variant-numeric: tabular-nums; }
+        .unit { font-size: 12px; color: var(--secondary-text-color); flex-shrink: 0; }
+        .clear-btn {
+          width: 26px;
+          height: 26px;
+          padding: 0;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          border-radius: 6px;
+          background: transparent;
+          color: var(--secondary-text-color);
+        }
+        .clear-btn:hover { background: rgba(127,127,127,0.16); color: var(--primary-text-color); }
+        .field { display: flex; flex-direction: column; gap: 6px; position: relative; }
+        .field label { font-size: 12px; font-weight: 500; color: var(--secondary-text-color); }
+        .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .chip {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 4px 8px 4px 10px;
+          border-radius: 999px;
+          font-size: 12px;
+          background: var(--secondary-background-color, rgba(127,127,127,0.12));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.24));
+        }
+        .chip button {
+          padding: 0;
+          width: 18px;
+          height: 18px;
+          border-radius: 999px;
+          background: transparent;
+          color: var(--secondary-text-color);
+          font-size: 13px;
+          line-height: 1;
+        }
+        .chip button:hover { background: rgba(127,127,127,0.24); }
+        .dropdown {
+          position: absolute;
+          left: 0;
+          right: 0;
+          top: 100%;
+          margin-top: 4px;
+          z-index: 30;
+          background: var(--ha-card-background, var(--card-background-color, #fff));
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.35));
+          border-radius: 10px;
+          box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+          max-height: 220px;
+          overflow-y: auto;
+        }
+        .dd-item {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 8px 12px;
+          background: transparent;
+          border: none;
+          border-bottom: 1px solid var(--divider-color, rgba(127,127,127,0.12));
+          border-radius: 0;
+          text-align: left;
+          color: var(--primary-text-color);
+          font-size: 13px;
+        }
+        .dd-item:hover { background: rgba(127,127,127,0.12); }
+        .dd-sub { font-size: 11px; font-family: monospace; color: var(--secondary-text-color); }
+        .muted { color: var(--secondary-text-color); font-size: 13px; }
+      </style>
+    `;
+
+    if (this._loading) {
+      root.innerHTML = `${styles}<div class="wrap"><div class="card"><div class="body"><div class="muted">Loading Wattology settings…</div></div></div></div>`;
+      return;
+    }
+
+    const d = this._data || {};
+    const topo = d.topology || {};
+    const ovCount = Object.keys(this._overrides || {}).length;
+
+    const toastHtml = this._toast
+      ? `<div class="banner banner-info"><span>${this._esc(this._toast)}</span><button id="toast-x" class="btn-ghost" style="padding:2px 6px">✕</button></div>`
+      : "";
+    const errHtml = this._error
+      ? `<div class="banner banner-err"><span>${this._esc(this._error)}</span><button id="err-x" class="btn-ghost" style="padding:2px 6px">✕</button></div>`
+      : "";
+
+    if (this._screen === "main") {
+      const r2Text = topo.r2 !== null && topo.r2 !== undefined ? `R² ${topo.r2}` : "";
+      const maeText = topo.mae !== null && topo.mae !== undefined ? `±${Math.round(topo.mae)} W` : "";
+      const modelSub = [
+        topo.active_loads ? `${topo.active_loads} learned loads` : null,
+        topo.baseline_total ? `Baseline ${Math.round(topo.baseline_total)} W` : null,
+        r2Text,
+        maeText,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      const q = (this._filterQuery || "").trim().toLowerCase();
+      const roomsHtml = (d.rooms || [])
+        .map((r) => {
+          const filtered = q
+            ? r.items.filter(
+                (i) =>
+                  i.name.toLowerCase().includes(q) ||
+                  r.room.toLowerCase().includes(q) ||
+                  i.key.toLowerCase().includes(q)
+              )
+            : r.items;
+          if (!filtered.length) return "";
+          const open = q ? true : !!this._expandedRooms[r.room];
+          const roomOv = r.items.filter((i) => this._overrides[i.key] !== undefined).length;
+          return `
+            <div class="room-card">
+              <button type="button" class="room-hdr" data-room="${this._esc(r.room)}">
+                <div class="room-left">
+                  <span style="font-weight:600;font-size:14px">${this._esc(r.room)}</span>
+                  <span class="muted" style="font-size:12px">(${filtered.length})</span>
+                  ${roomOv ? `<span class="pill">${roomOv} clamped</span>` : ""}
+                </div>
+                <span style="font-size:12px;color:var(--secondary-text-color)">${open ? "▲" : "▼"}</span>
+              </button>
+              ${
+                open
+                  ? filtered
+                      .map((item) => {
+                        const ov = this._overrides[item.key];
+                        const isClamped = ov !== undefined;
+                        return `
+                          <div class="dev-row">
+                            <div style="min-width:0;flex:1">
+                              <div class="dev-name">${this._esc(item.name)}</div>
+                              <div class="dev-sub">
+                                Inferred: ${Math.round(item.inferred)} W
+                                ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
+                              </div>
+                            </div>
+                            <div class="dev-ctrl">
+                              <div class="input-box w-input ${isClamped ? "clamped" : ""}">
+                                <input type="number" min="0" max="20000" step="1"
+                                  placeholder="${Math.round(item.inferred)}"
+                                  value="${isClamped ? ov : ""}"
+                                  data-ov="${this._esc(item.key)}" />
+                                <span class="unit">W</span>
+                              </div>
+                              ${
+                                isClamped
+                                  ? `<button type="button" class="clear-btn" data-clear="${this._esc(item.key)}" title="Revert to inferred">✕</button>`
+                                  : `<span style="width:26px"></span>`
+                              }
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")
+                  : ""
+              }
+            </div>
+          `;
+        })
+        .join("");
+
+      const rateVal = Number(d.options?.kwh_rate ?? 0.2);
+
+      root.innerHTML = `
+        ${styles}
+        <div class="wrap">
+          ${toastHtml}
+          ${errHtml}
+          <div class="card">
+            <div class="header">
+              <div class="header-left">
+                <div class="icon-badge">⚡</div>
+                <div>
+                  <h1 class="title">Wattology Settings</h1>
+                  <div class="subtitle">${this._esc(modelSub || "Ready")}</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="body">
+              <div class="topo-box">
+                <div class="topo-meta">
+                  <div style="font-weight:600;margin-bottom:4px">Meter Topology</div>
+                  <div><strong>Detected:</strong> ${this._esc(topo.description || "Auto-detect")}</div>
+                  <div>
+                    <strong>Total:</strong> <code>${this._esc(topo.total_sensor || "auto")}</code>
+                    · <strong>Tariff:</strong> ${rateVal.toFixed(3)} ${this._esc(d.currency || "")}/kWh
+                  </div>
+                </div>
+                <div class="btn-row">
+                  <button type="button" id="open-topo" class="btn-secondary">Configure Topology…</button>
+                  <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""}>Reset &amp; Re-Detect</button>
+                </div>
+              </div>
+
+              <div style="display:flex;flex-direction:column;gap:12px">
+                <div class="sec-header">
+                  <div>
+                    <div class="sec-title">Device Wattage Overrides</div>
+                    <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the inferred value.</div>
+                  </div>
+                  <button type="button" id="relearn-btn" class="btn-accent" ${this._saving || this._relearning ? "disabled" : ""}>
+                    ${this._relearning ? "⏳ Re-learning…" : "✨ Re-learn Loads"}
+                  </button>
+                </div>
+
+                <div class="input-box">
+                  <span class="muted">🔍</span>
+                  <input id="filter-inp" type="text" value="${this._esc(this._filterQuery)}" placeholder="Filter devices or rooms…" />
+                  ${this._filterQuery ? `<button type="button" id="clear-filter" class="clear-btn">✕</button>` : ""}
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:10px">
+                  ${roomsHtml || `<div class="muted" style="text-align:center;padding:24px 0">No matching devices found.</div>`}
+                </div>
+              </div>
+            </div>
+
+            <div class="footer">
+              <div class="muted">
+                ${ovCount} device${ovCount === 1 ? "" : "s"} clamped${this._dirtyOverrides ? " · unsaved changes" : ""}
+              </div>
+              <div class="btn-row">
+                <button type="button" id="save-ov" class="btn-primary" ${this._saving ? "disabled" : ""}>
+                  ${this._saving ? "Saving…" : "Save Overrides"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      this._bindMainEvents();
+    } else {
+      // Topology sub-screen
+      const draft = this._topoDraft;
+      const sensors = d.power_sensors || [];
+      const remPhases = sensors.filter((s) => !draft.phase_sensors.includes(s.entity_id));
+      const remDomains = (d.all_domains || []).filter((dom) => !draft.domains.includes(dom));
+      const sq = (this._sensorSearch || "").toLowerCase();
+      const filteredTotal = sq
+        ? sensors.filter((s) => s.name.toLowerCase().includes(sq) || s.entity_id.toLowerCase().includes(sq))
+        : sensors;
+
+      root.innerHTML = `
+        ${styles}
+        <div class="wrap">
+          ${toastHtml}
+          ${errHtml}
+          <div class="card">
+            <div class="header">
+              <div class="header-left">
+                <button type="button" id="back-main" class="btn-ghost" title="Back">←</button>
+                <div class="icon-badge">⚡</div>
+                <div>
+                  <h1 class="title">Meter Topology &amp; Model Settings</h1>
+                  <div class="subtitle">Manual power sensors, tracked domains, lookback window &amp; tariff</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="body">
+              <div class="field">
+                <label>Whole-house total power sensor</label>
+                <button type="button" id="dd-total-btn" class="input-box" style="width:100%;justify-content:space-between;background:var(--primary-background-color,transparent);color:var(--primary-text-color)">
+                  <div style="text-align:left;min-width:0">
+                    <div style="font-weight:500">${this._esc(this._sensorName(draft.total_sensor))}</div>
+                    <div class="dd-sub">${this._esc(draft.total_sensor || "auto")}</div>
+                  </div>
+                  <span class="muted">▼</span>
+                </button>
+                ${
+                  this._openDropdown === "total"
+                    ? `
+                    <div class="dropdown">
+                      <div style="padding:8px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,0.2))">
+                        <input id="dd-total-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search power sensors…"
+                          style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
+                      </div>
+                      ${filteredTotal
+                        .map(
+                          (s) => `
+                          <button type="button" class="dd-item" data-pick-total="${this._esc(s.entity_id)}">
+                            <div><div>${this._esc(s.name)}</div><div class="dd-sub">${this._esc(s.entity_id)}</div></div>
+                            <span class="dd-sub">${this._esc(s.state)}</span>
+                          </button>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : ""
+                }
+              </div>
+
+              <div class="field">
+                <label>Phase or circuit power sensors</label>
+                <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
+                  <div class="chips">
+                    ${
+                      draft.phase_sensors
+                        .map(
+                          (id) => `
+                          <span class="chip">
+                            <span>⚡ ${this._esc(this._sensorName(id))}</span>
+                            <button type="button" data-rm-phase="${this._esc(id)}">×</button>
+                          </span>
+                        `
+                        )
+                        .join("") || `<span class="muted">None selected</span>`
+                    }
+                  </div>
+                  ${remPhases.length ? `<button type="button" id="dd-phase-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add power sensor</button>` : ""}
+                </div>
+                ${
+                  this._openDropdown === "phases"
+                    ? `
+                    <div class="dropdown">
+                      ${remPhases
+                        .map(
+                          (s) => `
+                          <button type="button" class="dd-item" data-add-phase="${this._esc(s.entity_id)}">
+                            <div><div>${this._esc(s.name)}</div><div class="dd-sub">${this._esc(s.entity_id)}</div></div>
+                            <span class="dd-sub">${this._esc(s.state)}</span>
+                          </button>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : ""
+                }
+              </div>
+
+              <div class="field">
+                <label>Tracked controllable domains</label>
+                <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
+                  <div class="chips">
+                    ${draft.domains
+                      .map(
+                        (dom) => `
+                        <span class="chip" style="font-family:monospace">
+                          <span>${this._esc(dom)}</span>
+                          <button type="button" data-rm-dom="${this._esc(dom)}">×</button>
+                        </span>
+                      `
+                      )
+                      .join("")}
+                  </div>
+                  ${remDomains.length ? `<button type="button" id="dd-dom-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add domain</button>` : ""}
+                </div>
+                ${
+                  this._openDropdown === "domains"
+                    ? `
+                    <div class="dropdown" style="padding:8px;display:flex;flex-wrap:wrap;gap:6px">
+                      ${remDomains
+                        .map(
+                          (dom) => `<button type="button" class="btn-secondary" style="font-family:monospace;padding:4px 10px" data-add-dom="${this._esc(dom)}">+ ${this._esc(dom)}</button>`
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : ""
+                }
+              </div>
+
+              <div class="grid2">
+                <div class="field">
+                  <label>History lookback window</label>
+                  <div class="input-box">
+                    <input id="inp-hours" type="number" min="24" max="720" step="24" value="${draft.hours}" />
+                    <span class="unit">h</span>
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Electricity tariff (${this._esc(d.currency || "")}/kWh)</label>
+                  <div class="input-box">
+                    <input id="inp-rate" type="number" min="0" max="5" step="0.001" value="${draft.kwh_rate}" />
+                    <span class="unit">/kWh</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="footer">
+              <button type="button" id="reset-topo-sub" class="btn-warn" ${this._saving ? "disabled" : ""}>Reset &amp; Re-Detect Topology</button>
+              <div class="btn-row">
+                <button type="button" id="cancel-topo" class="btn-ghost">Back</button>
+                <button type="button" id="save-topo" class="btn-primary" ${this._saving ? "disabled" : ""}>
+                  ${this._saving ? "Saving…" : "Save Topology"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      this._bindTopologyEvents();
+    }
+
+    const tx = root.getElementById("toast-x");
+    if (tx) tx.addEventListener("click", () => { this._toast = null; this._render(); });
+    const ex = root.getElementById("err-x");
+    if (ex) ex.addEventListener("click", () => { this._error = null; this._render(); });
+  }
+
+  _bindMainEvents() {
+    const root = this.shadowRoot;
+    root.getElementById("open-topo")?.addEventListener("click", () => {
+      this._screen = "topology";
+      this._openDropdown = null;
+      this._render();
+    });
+    root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
+    root.getElementById("relearn-btn")?.addEventListener("click", () => this._saveOverrides(true));
+    root.getElementById("save-ov")?.addEventListener("click", () => this._saveOverrides(false));
+
+    const filterInp = root.getElementById("filter-inp");
+    if (filterInp) {
+      filterInp.addEventListener("input", (e) => {
+        this._filterQuery = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("filter-inp");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(next.value.length, next.value.length);
+        }
+      });
+    }
+    root.getElementById("clear-filter")?.addEventListener("click", () => {
+      this._filterQuery = "";
+      this._render();
+    });
+
+    root.querySelectorAll("[data-room]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const r = btn.dataset.room;
+        this._expandedRooms[r] = !this._expandedRooms[r];
+        this._render();
+      });
+    });
+
+    root.querySelectorAll("[data-ov]").forEach((inp) => {
+      inp.addEventListener("change", (e) => {
+        const k = inp.dataset.ov;
+        const raw = e.target.value.trim();
+        if (raw === "") {
+          delete this._overrides[k];
+        } else {
+          const val = Number(raw);
+          if (!isNaN(val) && val >= 0) {
+            this._overrides[k] = Math.round(val * 10) / 10;
+          }
+        }
+        this._dirtyOverrides = true;
+        this._render();
+      });
+    });
+
+    root.querySelectorAll("[data-clear]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        delete this._overrides[btn.dataset.clear];
+        this._dirtyOverrides = true;
+        this._render();
+      });
+    });
+  }
+
+  _bindTopologyEvents() {
+    const root = this.shadowRoot;
+    const goBack = () => {
+      this._screen = "main";
+      this._openDropdown = null;
+      this._render();
+    };
+    root.getElementById("back-main")?.addEventListener("click", goBack);
+    root.getElementById("cancel-topo")?.addEventListener("click", goBack);
+    root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology());
+    root.getElementById("save-topo")?.addEventListener("click", () => {
+      const h = Number(root.getElementById("inp-hours")?.value);
+      const r = Number(root.getElementById("inp-rate")?.value);
+      if (!isNaN(h)) this._topoDraft.hours = h;
+      if (!isNaN(r)) this._topoDraft.kwh_rate = r;
+      this._saveTopology();
+    });
+
+    root.getElementById("dd-total-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "total" ? null : "total";
+      this._sensorSearch = "";
+      this._render();
+      root.getElementById("dd-total-search")?.focus();
+    });
+    const ts = root.getElementById("dd-total-search");
+    if (ts) {
+      ts.addEventListener("input", (e) => {
+        this._sensorSearch = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("dd-total-search");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(next.value.length, next.value.length);
+        }
+      });
+    }
+    root.querySelectorAll("[data-pick-total]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._topoDraft.total_sensor = btn.dataset.pickTotal;
+        this._openDropdown = null;
+        this._render();
+      });
+    });
+
+    root.getElementById("dd-phase-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "phases" ? null : "phases";
+      this._render();
+    });
+    root.querySelectorAll("[data-add-phase]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._topoDraft.phase_sensors.push(btn.dataset.addPhase);
+        this._openDropdown = null;
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-rm-phase]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._topoDraft.phase_sensors = this._topoDraft.phase_sensors.filter(
+          (x) => x !== btn.dataset.rmPhase
+        );
+        this._render();
+      });
+    });
+
+    root.getElementById("dd-dom-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "domains" ? null : "domains";
+      this._render();
+    });
+    root.querySelectorAll("[data-add-dom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._topoDraft.domains.push(btn.dataset.addDom);
+        this._openDropdown = null;
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-rm-dom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._topoDraft.domains = this._topoDraft.domains.filter((x) => x !== btn.dataset.rmDom);
+        this._render();
+      });
+    });
+
+    root.getElementById("inp-hours")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      if (!isNaN(v)) this._topoDraft.hours = v;
+    });
+    root.getElementById("inp-rate")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      if (!isNaN(v)) this._topoDraft.kwh_rate = v;
+    });
+  }
+}
+
+if (!customElements.get("wattology-settings-card")) {
+  customElements.define("wattology-settings-card", WattologySettingsCard);
+}

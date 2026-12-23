@@ -17,7 +17,14 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Wattology from a config entry with instant persisted boot."""
     from .coordinator import WattologyCoordinator
-    from .dashboard import async_ensure_wattology_dashboard
+    from .dashboard import (
+        async_ensure_wattology_dashboard,
+        async_register_settings_card_frontend,
+    )
+    from .websocket_api import async_register_websocket_commands
+
+    async_register_websocket_commands(hass)
+    await async_register_settings_card_frontend(hass)
 
     coordinator = WattologyCoordinator(hass, entry)
 
@@ -93,5 +100,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload Wattology when options change."""
-    await hass.config_entries.async_reload(entry.entry_id)
+    """Refresh live room estimates immediately when options change (no entity flicker)."""
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        coordinator.compute_live_rooms(force=True)
+        coordinator.async_set_updated_data(coordinator._build_payload())
+    else:
+        await hass.config_entries.async_reload(entry.entry_id)

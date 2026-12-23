@@ -247,6 +247,7 @@ class FitConfig:
     domains: str = "light,switch,humidifier,fan,climate,media_player"
     use_ai_task: bool = False
     ai_task_entity: str = ""
+    device_overrides: dict[str, float] | None = None
 
 
 class PowerEstimator:
@@ -455,10 +456,45 @@ class PowerEstimator:
         priors_map = build_priors_map(device_ids, states_by_id, area_map, ai_priors=ai_priors)
         attach_group_priors(groups, priors_map)
 
+        # If the user clamped specific devices/groups to fixed wattages, subtract
+        # their known power series as virtual metered inputs before fitting the
+        # remaining free loads so their known draw sharpens the rest of the model.
+        overrides_map = {
+            str(k): float(v)
+            for k, v in (cfg.device_overrides or {}).items()
+            if v is not None and float(v) >= 0.0
+        }
+        clamped_entries: list[tuple[Any, float, str]] = []
+        free_indices: list[int] = []
+        free_groups: list[Any] = []
+        fit_metered_power = dict(metered_power)
+
+        if overrides_map and len(groups) > 0:
+            for gi, g in enumerate(groups):
+                members = list(g.members or [])
+                ov_val: float | None = None
+                if g.name in overrides_map:
+                    ov_val = overrides_map[g.name]
+                elif len(members) == 1 and members[0] in overrides_map:
+                    ov_val = overrides_map[members[0]]
+                if ov_val is not None:
+                    ckey = f"__clamped__:{gi}"
+                    clamped_entries.append((g, ov_val, ckey))
+                    if ov_val > 0.0:
+                        fit_metered_power[ckey] = ov_val * X_feat[:, gi]
+                else:
+                    free_indices.append(gi)
+                    free_groups.append(g)
+        else:
+            free_indices = list(range(len(groups)))
+            free_groups = list(groups)
+
+        X_fit = X_feat[:, free_indices] if free_indices else X_feat[:, :0]
+
         fit = fit_nnls_model(
-            X_feat, groups, y_phases, y_total, phase_sensors,
+            X_fit, free_groups, y_phases, y_total, phase_sensors,
             ridge=cfg.ridge, test_fraction=cfg.test_fraction,
-            metered_power=metered_power,
+            metered_power=fit_metered_power,
             min_metered_std=cfg.min_metered_std,
             regression=cfg.regression,
             timestamps=ts,
@@ -466,6 +502,28 @@ class PowerEstimator:
             half_life_hours=cfg.half_life_hours,
             dimmer_upper_sigma=cfg.dimmer_upper_sigma,
         )
+
+        # Restore clamped groups with their pinned wattage & routed phase split,
+        # and remove temporary virtual __clamped__:* entries from fit metadata.
+        if clamped_entries:
+            mpw = fit.get("metered_phase_weights") or {}
+            for g, ov_val, ckey in clamped_entries:
+                mw = mpw.pop(ckey, {})
+                g.watts_total = round(ov_val, 2)
+                if phase_sensors and ov_val > 0.0:
+                    w_sum = sum(max(0.0, float(mw.get(ps, 0.0))) for ps in phase_sensors)
+                    if w_sum > 1e-6:
+                        g.watts_by_phase = {
+                            ps: round(ov_val * max(0.0, float(mw.get(ps, 0.0))) / w_sum, 2)
+                            for ps in phase_sensors
+                        }
+                    else:
+                        g.watts_by_phase = {
+                            ps: round(ov_val / len(phase_sensors), 2) for ps in phase_sensors
+                        }
+                else:
+                    g.watts_by_phase = {ps: 0.0 for ps in phase_sensors}
+            groups = free_groups + [g for g, _, _ in clamped_entries]
 
         metered_consumers = build_metered_consumers_summary(
             metered_sensors, metered_power, states_by_id, area_map, fit,

@@ -14,9 +14,17 @@ sidebar title `Wattology`) featuring:
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 
-from .const import DASHBOARD_ICON, DASHBOARD_TITLE, DASHBOARD_URL_PATH, DOMAIN
+from .const import (
+    DASHBOARD_ICON,
+    DASHBOARD_SCHEMA_VERSION,
+    DASHBOARD_TITLE,
+    DASHBOARD_URL_PATH,
+    DOMAIN,
+    SETTINGS_CARD_URL,
+)
 from .ha_native import find_companion_energy_sensor, state_obj_to_dict
 
 _LOGGER = logging.getLogger(__name__)
@@ -500,14 +508,56 @@ def build_wattology_dashboard_config(
     return {
         "views": [
             {
-                "title": DASHBOARD_TITLE,
+                "title": "Overview",
                 "path": "overview",
+                "icon": "mdi:flash",
                 "type": "sections",
                 "max_columns": 3,
                 "sections": sections,
-            }
+            },
+            {
+                "title": "Settings",
+                "path": "settings",
+                "icon": "mdi:cog",
+                "type": "panel",
+                "cards": [
+                    {
+                        "type": "custom:wattology-settings-card",
+                    }
+                ],
+            },
         ]
     }
+
+
+async def async_register_settings_card_frontend(hass: Any) -> bool:
+    """Serve `wattology-settings-card.js` statically and auto-load it in HA's frontend."""
+    if hass.data.get(f"{DOMAIN}_frontend_registered"):
+        return True
+    js_path = Path(__file__).resolve().parent / "frontend" / "wattology-settings-card.js"
+    if not js_path.exists():
+        return False
+    try:
+        http = getattr(hass, "http", None)
+        if http is not None:
+            if hasattr(http, "async_register_static_paths"):
+                from homeassistant.components.http import StaticPathConfig
+
+                await http.async_register_static_paths(
+                    [StaticPathConfig(SETTINGS_CARD_URL, str(js_path), cache_headers=False)]
+                )
+            elif hasattr(http, "register_static_path"):
+                http.register_static_path(SETTINGS_CARD_URL, str(js_path), cache_headers=False)
+
+        from homeassistant.components.frontend import add_extra_js_url
+
+        add_extra_js_url(hass, f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}")
+        hass.data[f"{DOMAIN}_frontend_registered"] = True
+        _LOGGER.info("Registered Wattology Settings card at %s", SETTINGS_CARD_URL)
+        return True
+    except Exception as exc:
+        _LOGGER.warning("Could not register Wattology Settings frontend JS: %s", exc)
+        return False
 
 
 def _discover_metered_energy_map(hass: Any, model: dict[str, Any] | None) -> dict[str, str]:

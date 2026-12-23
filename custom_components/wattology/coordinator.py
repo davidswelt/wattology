@@ -137,6 +137,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             domains_str = str(raw_domains or DEFAULT_DOMAINS)
 
+        raw_ov = self._get_opt(CONF_DEVICE_OVERRIDES, {}) or {}
+        clean_ov = (
+            {str(k): float(v) for k, v in raw_ov.items() if v is not None and float(v) >= 0.0}
+            if isinstance(raw_ov, dict)
+            else {}
+        )
+
         return FitConfig(
             total_sensor=str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR) or DEFAULT_TOTAL_SENSOR),
             phase_sensors=phase_str,
@@ -145,6 +152,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
             dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
             regression="delta",
+            device_overrides=clean_ov or None,
         )
 
     async def async_load_persisted(self) -> bool:

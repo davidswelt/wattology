@@ -425,7 +425,7 @@ class TestHAComponent(unittest.TestCase):
             hass._states.append({"entity_id": "ai_task.google_ai_task", "state": "2026-12-20T00:00:00Z", "attributes": {}})
             self.assertTrue(audit_btn.available)
 
-            # 8. Auto-generated Wattology dashboard includes all 5 sections + Long-Term SVG
+            # 8. Auto-generated Wattology dashboard includes Overview (5 sections) + Settings view
             self.assertIn("-", DASHBOARD_URL_PATH)
             dash = build_wattology_dashboard_config(
                 entities={
@@ -442,6 +442,9 @@ class TestHAComponent(unittest.TestCase):
                 },
                 model=coord_boot.model,
             )
+            self.assertEqual(len(dash["views"]), 2)
+            self.assertEqual(dash["views"][1]["path"], "settings")
+            self.assertEqual(dash["views"][1]["cards"][0]["type"], "custom:wattology-settings-card")
             sections = dash["views"][0]["sections"]
             headings = [s["cards"][0]["heading"] for s in sections]
             self.assertEqual(
@@ -514,6 +517,32 @@ class TestHAComponent(unittest.TestCase):
             ov_partial = await opt_flow2.async_step_init({"Unassigned": {l_lbl: 140.0}})
             self.assertNotIn("light.kitchen_main", ov_partial["data"]["device_overrides"])
             self.assertEqual(ov_partial["data"]["device_overrides"]["light.living_lamp"], 140.0)
+
+            # 8d. WebSocket settings payload + clamped wattage refit pins clamped load & refits others
+            from custom_components.wattology.websocket_api import build_settings_payload
+
+            entry.options = {"device_overrides": {"light.kitchen_main": 60.0}}
+            ws_payload = build_settings_payload(hass)
+            self.assertEqual(ws_payload["topology"]["topology"], "3-phase")
+            self.assertEqual(ws_payload["options"]["device_overrides"]["light.kitchen_main"], 60.0)
+            self.assertTrue(any(s["entity_id"] == "sensor.power_clamp_meter_power" for s in ws_payload["power_sensors"]))
+
+            coord_clamped = WattologyCoordinator(
+                hass,
+                entry,
+                store=_FakeStore(),
+                history_fn=lambda _h, _s, _e, ids: {i: hist_db.get(i, []) for i in ids},
+                stats_fn=lambda _h, _ids: fake_stats,
+                fetch_temps=False,
+            )
+            await coord_clamped.async_refresh()
+            by_member = {
+                f["members"][0]: f["watts_total"]
+                for f in (coord_clamped.model or {}).get("features", [])
+                if len(f.get("members") or []) == 1
+            }
+            self.assertAlmostEqual(by_member["light.kitchen_main"], 60.0, delta=0.1)
+            self.assertAlmostEqual(by_member["light.living_lamp"], 120.0, delta=4.0)
 
             # 9. Anonymized diagnostics redact all entity names & GPS coordinates
             diag = build_anonymized_diagnostics(coord_boot)
