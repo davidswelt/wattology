@@ -166,6 +166,12 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
     currency = str(getattr(getattr(hass, "config", None), "currency", "USD") or "USD")
     status_str = str(getattr(coord, "status", "initializing") or "initializing")
 
+    uncertain_names = [
+        str(u.get("name") or "")
+        for u in ((model or {}).get("uncertain_devices") or [])
+        if isinstance(u, dict) and u.get("name") and str(u.get("key") or "") not in overrides
+    ][:4]
+
     return {
         "topology": topo_info,
         "options": {
@@ -180,6 +186,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "power_sensors": _list_power_sensors(hass),
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
+        "uncertain_devices": uncertain_names,
         "currency": currency,
         "status": status_str,
         "learning": status_str in ("learning", "fitting", "refitting"),

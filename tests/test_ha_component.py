@@ -668,6 +668,110 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(pc_phases, [])
         self.assertEqual(pc_circuits, {"sensor.ct_1": [], "sensor.ct_2": []})
 
+    def test_incremental_kalman_warm_start_and_carry_forward(self) -> None:
+        from custom_components.wattology.core.model import (
+            FeatureGroup,
+            apply_incremental_warm_start,
+            extract_uncertain_devices,
+        )
+
+        prev_model = {
+            "features": [
+                {
+                    "name": "light.kitchen",
+                    "members": ["light.kitchen"],
+                    "area": "Kitchen",
+                    "watts_total": 150.0,
+                    "watts_by_phase": {"sensor.old_a": 150.0, "sensor.old_b": 0.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 16.0,
+                    "watts_se": 4.0,
+                    "transition_count": 20,
+                },
+                {
+                    "name": "light.guest_room",
+                    "members": ["light.guest_room"],
+                    "area": "Guest Room",
+                    "watts_total": 80.0,
+                    "watts_by_phase": {"sensor.old_a": 0.0, "sensor.old_b": 80.0},
+                    "dominant_phases": ["B"],
+                    "watts_var": 25.0,
+                    "watts_se": 5.0,
+                    "transition_count": 8,
+                },
+                {
+                    "name": "light.deleted_fixture",
+                    "members": ["light.deleted_fixture"],
+                    "area": "Hallway",
+                    "watts_total": 60.0,
+                    "watts_by_phase": {"sensor.old_a": 60.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 25.0,
+                    "watts_se": 5.0,
+                    "transition_count": 5,
+                },
+            ]
+        }
+
+        # New window: light.kitchen had 1 noisy toggle (100 W, var=900) on NEW meter channels;
+        # light.guest_room had 0 toggles (unobserved); light.deleted_fixture was removed from HA.
+        new_groups = [
+            FeatureGroup(
+                name="light.kitchen",
+                members=["light.kitchen"],
+                area="Kitchen",
+                watts_total=100.0,
+                watts_by_phase={"sensor.new_l1": 100.0, "sensor.new_l2": 0.0},
+                dominant_phases=["L1"],
+                watts_var=900.0,
+                watts_se=30.0,
+                transition_count=1,
+            ),
+        ]
+        states_by_id = {
+            "light.kitchen": {"entity_id": "light.kitchen", "state": "off", "attributes": {"friendly_name": "Kitchen"}},
+            "light.guest_room": {"entity_id": "light.guest_room", "state": "off", "attributes": {"friendly_name": "Guest Room"}},
+        }
+        merged, rem_unobs = apply_incremental_warm_start(
+            new_groups,
+            ["light.guest_room"],
+            prev_model,
+            states_by_id,
+            ["sensor.new_l1", "sensor.new_l2"],
+        )
+        by_name = {g.name: g for g in merged}
+
+        # 1. Noisy 1-toggle observation stays anchored close to strong 150 W prior and keeps new L1 phase
+        self.assertGreater(by_name["light.kitchen"].watts_total, 135.0)
+        self.assertAlmostEqual(
+            by_name["light.kitchen"].watts_by_phase["sensor.new_l1"],
+            by_name["light.kitchen"].watts_total,
+            delta=0.1,
+        )
+        self.assertLess(by_name["light.kitchen"].watts_se or 999.0, 20.0)
+
+        # 2. Unobserved guest_room is carried forward with watts_total=80W, but old phase split cleared on topology change
+        self.assertIn("light.guest_room", by_name)
+        self.assertTrue(by_name["light.guest_room"].carried_forward)
+        self.assertAlmostEqual(by_name["light.guest_room"].watts_total, 80.0, delta=0.1)
+        self.assertEqual(by_name["light.guest_room"].watts_by_phase, {})
+        self.assertNotIn("light.guest_room", rem_unobs)
+
+        # 3. Deleted HA entity is NOT carried forward
+        self.assertNotIn("light.deleted_fixture", by_name)
+
+        # 4. High-SE device surfaces in extract_uncertain_devices
+        noisy = FeatureGroup(
+            name="light.patio",
+            members=["light.patio"],
+            area="Patio",
+            watts_total=50.0,
+            watts_var=900.0,
+            watts_se=30.0,
+        )
+        unc = extract_uncertain_devices(merged + [noisy], states_by_id)
+        self.assertTrue(any(u["key"] == "light.patio" for u in unc))
+
 
 if __name__ == "__main__":
     unittest.main()

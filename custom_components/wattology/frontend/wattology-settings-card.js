@@ -737,6 +737,13 @@ class WattologySettingsCard extends HTMLElement {
                   <div>
                     <div class="sec-title">Device Wattage Overrides</div>
                     <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the inferred value.</div>
+                    ${
+                      (d.uncertain_devices || []).length
+                        ? `<div class="sec-sub" style="margin-top:4px;color:var(--primary-color)">More data needed from: ${this._esc(
+                            (d.uncertain_devices || []).join(", ")
+                          )}</div>`
+                        : ""
+                    }
                   </div>
                   <button type="button" id="relearn-btn" class="btn-accent" ${this._saving || this._relearning ? "disabled" : ""}>
                     ${this._relearning ? "⏳ Re-learning…" : "✨ Re-learn Loads"}

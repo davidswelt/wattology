@@ -39,6 +39,7 @@ from .ha_integration import (
     sync_room_sensors_to_ha,
 )
 from .model import (
+    apply_incremental_warm_start,
     attach_group_priors,
     build_event_dataset,
     build_features,
@@ -46,6 +47,7 @@ from .model import (
     build_priors_map,
     detect_momentary_power_triggers,
     estimate_current_room_power,
+    extract_uncertain_devices,
     fit_nnls_model,
     format_history_span_warning,
     suggest_active_learning_toggles,
@@ -250,6 +252,7 @@ class FitConfig:
     use_ai_task: bool = False
     ai_task_entity: str = ""
     device_overrides: dict[str, float] | None = None
+    fresh_start: bool = False
 
 
 class PowerEstimator:
@@ -553,6 +556,26 @@ class PowerEstimator:
                     g.dominant_phases = []
             groups = free_groups + [g for g, _, _ in clamped_entries]
 
+        # Incremental Kalman warm-start: blend newly observed loads with prior model
+        # by inverse variance and carry forward 0-transition devices still in HA.
+        if not cfg.fresh_start:
+            try:
+                prev_model = self.store.load()
+            except Exception:
+                prev_model = None
+            if isinstance(prev_model, dict):
+                clamped_key_set = set(overrides_map.keys())
+                groups, unobserved = apply_incremental_warm_start(
+                    groups,
+                    unobserved,
+                    prev_model,
+                    states_by_id,
+                    phase_sensors,
+                    clamped_keys=clamped_key_set,
+                )
+
+        uncertain_devices = extract_uncertain_devices(groups, states_by_id)
+
         metered_consumers = build_metered_consumers_summary(
             metered_sensors, metered_power, states_by_id, area_map, fit,
         )
@@ -585,6 +608,7 @@ class PowerEstimator:
             "member_areas": {eid: area_map.get(eid, "Unassigned") for eid in device_ids},
             "features": [asdict(g) for g in sorted(groups, key=lambda x: -x.watts_total)],
             "unobserved_devices": unobserved,
+            "uncertain_devices": uncertain_devices,
         }
         self.store.save(model)
         return model

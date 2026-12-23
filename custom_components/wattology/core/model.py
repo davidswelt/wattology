@@ -542,6 +542,9 @@ class FeatureGroup:
     brightness_members: list[str] = field(default_factory=list)
     unrecorded_brightness: bool = False
     watts_avg_observed: float | None = None
+    watts_se: float | None = None
+    watts_var: float | None = None
+    carried_forward: bool = False
     model_type: str = "binary"  # "dimmer" or "binary"
 
 def estimate_current_room_power(
@@ -2014,6 +2017,69 @@ def fit_nnls_model(
         for ms in active_metered_all
     }
 
+    # Per-feature parameter variance Cov(w) ≈ sigma^2 * diag((X^T X + ridge*I)^-1)
+    def _feature_variances(
+        X_mat: np.ndarray,
+        y_vec: np.ndarray,
+        w_full: np.ndarray,
+        bg_noise: float,
+        has_intercept: bool,
+    ) -> np.ndarray:
+        if n_feat == 0:
+            return np.zeros(0, dtype=float)
+        w_vec = w_full[1:]
+        if len(X_mat) == 0 or len(y_vec) != len(X_mat):
+            return np.full(n_feat, 2500.0, dtype=float)
+        pred = (float(w_full[0]) if has_intercept else 0.0) + (X_mat @ w_vec)
+        res = y_vec - pred
+        mad = float(np.median(np.abs(res))) if len(res) > 0 else 0.0
+        sigma2 = max(float(bg_noise) ** 2, (1.4826 * mad) ** 2, 16.0)
+        xtx = (X_mat.T @ X_mat) + max(float(ridge), 1e-3) * np.eye(n_feat, dtype=float)
+        try:
+            cov_diag = np.diag(np.linalg.pinv(xtx))
+        except Exception:
+            cov_diag = np.full(n_feat, 1.0, dtype=float)
+        return np.clip(sigma2 * np.maximum(cov_diag, 0.0), 4.0, 1e6)
+
+    if use_delta and len(dX_tr) > 0:
+        X_cov_mat = dX_tr
+        var_by_phase: dict[str, np.ndarray] = {
+            ps: _feature_variances(
+                X_cov_mat,
+                final_fit_ctx["dph_resid"].get(ps, np.zeros(0, dtype=float)),
+                phase_weights[ps],
+                bg_noise_by_phase.get(ps, 0.0),
+                has_intercept=False,
+            )
+            for ps in phase_weights
+        }
+        var_total_vec = _feature_variances(
+            X_cov_mat,
+            final_fit_ctx["dtot_resid"],
+            w_tot,
+            bg_noise_total,
+            has_intercept=False,
+        )
+    else:
+        X_cov_mat = X_final
+        var_by_phase = {
+            ps: _feature_variances(
+                X_cov_mat,
+                final_fit_ctx["yp_resid"][ps],
+                phase_weights[ps],
+                bg_noise_by_phase.get(ps, 0.0),
+                has_intercept=True,
+            )
+            for ps in phase_weights
+        }
+        var_total_vec = _feature_variances(
+            X_cov_mat,
+            final_fit_ctx["ytot_resid"],
+            w_tot,
+            bg_noise_total,
+            has_intercept=True,
+        )
+
     for j, grp in enumerate(groups):
         if len(phase_weights) == len(phase_sensors) and phase_sensors:
             w_by_p = {ps: round(float(phase_weights[ps][j + 1]), 2) for ps in phase_sensors}
@@ -2076,6 +2142,18 @@ def fit_nnls_model(
 
         grp.watts_by_phase = w_by_p
         grp.watts_total = w_sum
+        if w_by_p and var_by_phase:
+            active_ps = [ps for ps, val in w_by_p.items() if val > 0.0 and ps in var_by_phase]
+            if active_ps:
+                v_j = float(sum(float(var_by_phase[ps][j]) for ps in active_ps))
+            else:
+                v_j = float(min(float(var_by_phase[ps][j]) for ps in var_by_phase))
+        elif len(var_total_vec) > j:
+            v_j = float(var_total_vec[j])
+        else:
+            v_j = 2500.0
+        grp.watts_var = round(v_j, 2)
+        grp.watts_se = round(math.sqrt(max(0.0, v_j)), 1)
         if w_sum > 1.0 and w_by_p:
             thresh = max(2.0, 0.15 * w_sum)
             grp.dominant_phases = [
@@ -2326,3 +2404,198 @@ def suggest_active_learning_toggles(
 
     suggestions.sort(key=lambda s: (s["priority"], -s["group_watts"], s["entity_id"]))
     return suggestions[:max_suggestions]
+
+
+def apply_incremental_warm_start(
+    groups: list[FeatureGroup],
+    unobserved: list[str],
+    prev_model: dict[str, Any] | None,
+    states_by_id: dict[str, dict[str, Any]],
+    phase_sensors: list[str],
+    *,
+    clamped_keys: set[str] | None = None,
+) -> tuple[list[FeatureGroup], list[str]]:
+    """Combine a newly fitted model with `prev_model` via inverse-variance (Kalman) updates.
+
+    1. **Observed loads (not manually clamped)**:
+       Blends `(w_prev, var_prev)` with `(w_obs, var_obs)` using precision weights
+       `1 / prior_var` and `1 / obs_var`, with gentle process-noise inflation on
+       `var_prev` (`max(1.5 * prev_var, (0.10 * w_prev)^2, 9.0)`) so swapped bulbs
+       adapt smoothly over a few refits. New meter phase proportions are always
+       preserved even if the meter topology changed.
+    2. **Unobserved loads (0 transitions in the new window)**:
+       Carries forward previously learned loads (`watts_total >= 1 W`) whose members
+       still exist in `states_by_id` (drops deleted HA entities). If the meter
+       topology changed (previous phase keys are not in the new `phase_sensors`),
+       `watts_total` is preserved while `watts_by_phase` / `dominant_phases` are
+       cleared until the device next toggles on the new meter.
+    """
+    if not isinstance(prev_model, dict):
+        return groups, unobserved
+    prev_feats = prev_model.get("features") or []
+    if not prev_feats:
+        return groups, unobserved
+
+    clamped = clamped_keys or set()
+    by_members: dict[tuple[str, ...], dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+    by_single: dict[str, dict[str, Any]] = {}
+    for pf in prev_feats:
+        if not isinstance(pf, dict):
+            continue
+        pm = tuple(sorted(str(m) for m in (pf.get("members") or []) if m))
+        if pm:
+            by_members[pm] = pf
+            if len(pm) == 1:
+                by_single[pm[0]] = pf
+        pname = str(pf.get("name") or "")
+        if pname:
+            by_name[pname] = pf
+
+    # 1. Precision-weighted Kalman update for newly observed, non-clamped loads
+    for grp in groups:
+        members = tuple(sorted(str(m) for m in (grp.members or []) if m))
+        if grp.name in clamped or (len(members) == 1 and members[0] in clamped):
+            continue
+        pf = by_members.get(members) or by_name.get(grp.name)
+        if pf is None and len(members) == 1:
+            pf = by_single.get(members[0])
+        if pf is None:
+            continue
+
+        prev_w = float(pf.get("watts_total") or 0.0)
+        if prev_w < 1.0:
+            continue
+        raw_prev_var = pf.get("watts_var")
+        if raw_prev_var is not None and math.isfinite(float(raw_prev_var)) and float(raw_prev_var) > 0.0:
+            prev_var = float(raw_prev_var)
+        else:
+            prev_n = max(1, int(pf.get("transition_count") or 1))
+            prev_var = max(25.0, (25.0 ** 2) / prev_n)
+
+        # Process-noise inflation prevents getting stuck if a bulb/appliance is replaced
+        prior_var = max(prev_var * 1.5, (0.10 * prev_w) ** 2, 9.0)
+        obs_var = max(float(grp.watts_var or 400.0), 4.0)
+        p_prior = 1.0 / prior_var
+        p_obs = 1.0 / obs_var
+        w_merged = (p_prior * prev_w + p_obs * float(grp.watts_total)) / (p_prior + p_obs)
+        var_merged = 1.0 / (p_prior + p_obs)
+
+        if grp.watts_by_phase and grp.watts_total > 1e-6:
+            scale = w_merged / float(grp.watts_total)
+            grp.watts_by_phase = {ps: round(float(v) * scale, 2) for ps, v in grp.watts_by_phase.items()}
+        grp.watts_total = round(w_merged, 2)
+        grp.watts_var = round(var_merged, 2)
+        grp.watts_se = round(math.sqrt(max(0.0, var_merged)), 1)
+        grp.transition_count = int(grp.transition_count) + int(pf.get("transition_count") or 0)
+
+    # 2. Carry forward previously learned loads with 0 transitions in the new window
+    active_members = {str(m) for g in groups for m in (g.members or [])}
+    new_phase_set = set(phase_sensors)
+    carried_members: set[str] = set()
+    carried_groups: list[FeatureGroup] = []
+
+    for pf in prev_feats:
+        if not isinstance(pf, dict):
+            continue
+        pm = [str(m) for m in (pf.get("members") or []) if m]
+        prev_w = float(pf.get("watts_total") or 0.0)
+        if not pm or prev_w < 1.0:
+            continue
+        if any(m in active_members or m in carried_members for m in pm):
+            continue
+        # Only carry forward if all member entities still exist in Home Assistant
+        if any(m not in states_by_id for m in pm):
+            continue
+
+        prev_by_phase = {
+            str(ps): float(v)
+            for ps, v in (pf.get("watts_by_phase") or {}).items()
+            if float(v or 0.0) > 0.0
+        }
+        if prev_by_phase and set(prev_by_phase.keys()).issubset(new_phase_set):
+            kept_by_phase = {ps: round(float(prev_by_phase.get(ps, 0.0)), 2) for ps in phase_sensors}
+            kept_dom = list(pf.get("dominant_phases") or [])
+        else:
+            # Topology changed: keep physical watts_total, clear incompatible phase split
+            kept_by_phase = {}
+            kept_dom = []
+
+        raw_prev_var = pf.get("watts_var")
+        prev_var = (
+            float(raw_prev_var)
+            if (raw_prev_var is not None and math.isfinite(float(raw_prev_var)) and float(raw_prev_var) > 0.0)
+            else max(25.0, (25.0 ** 2) / max(1, int(pf.get("transition_count") or 1)))
+        )
+        aged_var = min(1e6, prev_var * 1.15)
+        carried_groups.append(
+            FeatureGroup(
+                name=str(pf.get("name") or pm[0]),
+                members=pm,
+                area=str(pf.get("area") or "Unassigned"),
+                is_colinear_group=bool(pf.get("is_colinear_group", len(pm) > 1)),
+                watts_total=round(prev_w, 2),
+                watts_by_phase=kept_by_phase,
+                dominant_phases=kept_dom,
+                mean_activation=float(pf.get("mean_activation") or 0.0),
+                std_activation=float(pf.get("std_activation") or 0.0),
+                transition_count=int(pf.get("transition_count") or 0),
+                prior_w=pf.get("prior_w"),
+                prior_low_w=pf.get("prior_low_w"),
+                prior_high_w=pf.get("prior_high_w"),
+                prior_source=str(pf.get("prior_source") or ""),
+                brightness_members=list(pf.get("brightness_members") or []),
+                unrecorded_brightness=bool(pf.get("unrecorded_brightness", False)),
+                watts_avg_observed=pf.get("watts_avg_observed"),
+                watts_var=round(aged_var, 2),
+                watts_se=round(math.sqrt(max(0.0, aged_var)), 1),
+                carried_forward=True,
+                model_type=str(pf.get("model_type") or "binary"),
+            )
+        )
+        carried_members.update(pm)
+
+    merged_groups = list(groups) + carried_groups
+    remaining_unobserved = [eid for eid in unobserved if eid not in carried_members]
+    return merged_groups, remaining_unobserved
+
+
+def extract_uncertain_devices(
+    groups: list[FeatureGroup],
+    states_by_id: dict[str, dict[str, Any]],
+    *,
+    max_items: int = 5,
+) -> list[dict[str, Any]]:
+    """Return top devices with high estimate uncertainty (`watts_se`) needing more toggle data."""
+    def _fname(eid: str) -> str:
+        st = states_by_id.get(eid) or {}
+        fn = str((st.get("attributes") or {}).get("friendly_name") or "").strip()
+        return fn or eid.split(".", 1)[-1].replace("_", " ").title()
+
+    cands: list[tuple[float, dict[str, Any]]] = []
+    for g in groups:
+        if g.watts_total < 5.0 or g.watts_se is None:
+            continue
+        se = float(g.watts_se)
+        rel = se / max(float(g.watts_total), 10.0)
+        if se >= 15.0 and rel >= 0.20:
+            members = g.members or []
+            if len(members) >= 4:
+                kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
+                disp = f"Group of {len(members)} {kind} ({g.area})"
+            elif len(members) == 1:
+                disp = _fname(members[0])
+            else:
+                disp = " & ".join(dict.fromkeys(_fname(m) for m in members))
+            cands.append((
+                se,
+                {
+                    "key": members[0] if len(members) == 1 else g.name,
+                    "name": disp,
+                    "area": g.area,
+                    "watts_total": round(float(g.watts_total), 1),
+                    "watts_se": round(se, 1),
+                },
+            ))
+    cands.sort(key=lambda x: -x[0])
+    return [item for _, item in cands[:max_items]]
