@@ -359,6 +359,47 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(t8["total_sensor"], "sensor.clamp_power")
         self.assertEqual(len(t8["phase_sensors"]), 3)
 
+        # 9. Hybrid 2-phase + 3 monitored panel circuits (1 on L1, 1 on L2, 1 240V across L1+L2)
+        #    plus an unrelated standalone smart plug (different device_id) -> topology='hybrid'
+        c_kit = 40.0 + 60.0 * (rng.random(n) < 0.4) + 1200.0 * (rng.random(n) < 0.08)  # L1
+        c_off = 30.0 + 180.0 * (rng.random(n) < 0.4)                                  # L2
+        c_hvac = 2000.0 * (rng.random(n) < 0.25)                                      # 240V (50/50 L1+L2)
+        unmon_l1 = 120.0 + 90.0 * (rng.random(n) < 0.4)
+        unmon_l2 = 100.0 + 70.0 * (rng.random(n) < 0.4)
+        l1_h = c_kit + 0.5 * c_hvac + unmon_l1
+        l2_h = c_off + 0.5 * c_hvac + unmon_l2
+        tot_h = l1_h + l2_h
+        s9, h9 = _make({
+            "sensor.vue_total": tot_h,
+            "sensor.vue_l1": l1_h,
+            "sensor.vue_l2": l2_h,
+            "sensor.vue_kitchen_ct": c_kit,
+            "sensor.vue_office_ct": c_off,
+            "sensor.vue_hvac_ct": c_hvac,
+            "sensor.standalone_plug": 5.0 + 80.0 * (rng.random(n) < 0.3),
+        })
+        dev9 = {
+            "sensor.vue_total": "dev_vue",
+            "sensor.vue_l1": "dev_vue",
+            "sensor.vue_l2": "dev_vue",
+            "sensor.vue_kitchen_ct": "dev_vue",
+            "sensor.vue_office_ct": "dev_vue",
+            "sensor.vue_hvac_ct": "dev_vue",
+            "sensor.standalone_plug": "dev_other_plug",
+        }
+        t9 = pnf.discover_power_meter_topology(s9, history_by_entity=h9, device_map=dev9)
+        self.assertEqual(t9["topology"], "hybrid")
+        self.assertEqual(t9["total_sensor"], "sensor.vue_total")
+        self.assertEqual(sorted(t9["monitored_circuits"]), ["sensor.vue_hvac_ct", "sensor.vue_kitchen_ct", "sensor.vue_office_ct"])
+        self.assertNotIn("sensor.standalone_plug", t9["monitored_circuits"])
+        v_res = t9["virtual_phase_residuals"]
+        self.assertEqual(len(v_res), 2)
+        # Verify kitchen routed to L1, office to L2, and HVAC split across both
+        self.assertIn("sensor.vue_kitchen_ct", v_res["virtual:unmonitored_L1"]["subtract"])
+        self.assertIn("sensor.vue_office_ct", v_res["virtual:unmonitored_L2"]["subtract"])
+        self.assertIn("sensor.vue_hvac_ct", v_res["virtual:unmonitored_L1"]["subtract"])
+        self.assertIn("sensor.vue_hvac_ct", v_res["virtual:unmonitored_L2"]["subtract"])
+
 
 if __name__ == "__main__":
     unittest.main()

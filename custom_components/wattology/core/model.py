@@ -100,7 +100,7 @@ def _channel_short_label(entity_id: str) -> str:
         return entity_id.split(":", 1)[1]
     raw = entity_id.split(".", 1)[-1]
     tail = raw.split("_")[-1].lower()
-    if len(tail) <= 2 and tail.isalpha():
+    if len(tail) <= 2 and (tail.isalpha() or tail in ("l1", "l2", "l3")):
         return tail.upper()
     for suffix in ("_power", "_watts", "_watt"):
         if raw.lower().endswith(suffix):
@@ -285,6 +285,7 @@ def build_event_dataset(
     phase_align_tolerance: float = 2.0,
     metered_sensors: list[str] | None = None,
     blackout_windows: list[tuple[float, float]] | None = None,
+    virtual_phase_residuals: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], np.ndarray, dict[str, int], dict[str, np.ndarray]]:
     """Build (timestamps, X, y_phases, y_total, stats, metered_power) aligned on meter events.
 
@@ -292,17 +293,33 @@ def build_event_dataset(
     last known state strictly before `t`, and DROP any row within `guard_seconds`
     after any device state change (to avoid relay/driver/meter transients).
     Continuous `metered_sensors` (W) are aligned via zero-order hold on the same rows.
+
+    Any `virtual:*` entries in `phase_sensors` are synthesized cleanly on the fly:
+    - If `virtual_phase_residuals` supplies a recipe `{"parent": eid, "subtract": {c: w}}`,
+      `y_virtual(t) = max(0, y_parent(t) - sum(w * y_c(t)))` (handles both per-phase
+      hybrid residuals and single whole-house partial-panel residuals uniformly).
+    - Otherwise, legacy `virtual:unmonitored` defaults to `max(0, y_total - sum(real_phases))`.
     """
     metered_sensors = list(metered_sensors or ())
+    v_recipes = dict(virtual_phase_residuals or {})
     total_pts = _extract_series(
         history_by_entity.get(total_sensor, []),
         lambda r: _safe_float(r.get("state")),
     )
-    has_virtual_residual = VIRTUAL_UNMONITORED_CHANNEL in phase_sensors
-    real_phase_sensors = [ps for ps in phase_sensors if ps != VIRTUAL_UNMONITORED_CHANNEL]
+    virtual_phase_sensors = [ps for ps in phase_sensors if ps.startswith("virtual:")]
+    real_phase_sensors = [ps for ps in phase_sensors if not ps.startswith("virtual:")]
+    # Also track any parent-phase sensors referenced by virtual residual recipes
+    extra_parent_sensors = sorted(
+        {
+            str(r.get("parent") or "")
+            for r in v_recipes.values()
+            if r.get("parent") and str(r.get("parent")) != total_sensor and str(r.get("parent")) not in real_phase_sensors
+        }
+    )
+    all_real_channel_ids = list(dict.fromkeys(real_phase_sensors + extra_parent_sensors))
     phase_pts = {
         ps: _extract_watts_series(history_by_entity.get(ps, []))
-        for ps in real_phase_sensors
+        for ps in all_real_channel_ids
     }
     metered_pts = {
         ms: _extract_watts_series(history_by_entity.get(ms, []))
@@ -326,7 +343,7 @@ def build_event_dataset(
     dev_seen = [False] * n_d
     last_any_change = -1e18
 
-    ph_idx = {ps: 0 for ps in real_phase_sensors}
+    ph_idx = {ps: 0 for ps in all_real_channel_ids}
     ph_val: dict[str, float] = {}
     ph_ts: dict[str, float] = {}
 
@@ -364,8 +381,8 @@ def build_event_dataset(
                 idx += 1
             dev_idx[j] = idx
 
-        # Advance each real phase/circuit reading up to t + tiny skew (A/B/C arrive within ~0.3s)
-        for ps in real_phase_sensors:
+        # Advance each real phase/circuit/parent reading up to t + tiny skew (A/B/C arrive within ~0.3s)
+        for ps in all_real_channel_ids:
             pts = phase_pts[ps]
             idx = ph_idx[ps]
             while idx < len(pts) and pts[idx][0] <= t + 0.5:
@@ -393,11 +410,11 @@ def build_event_dataset(
             dropped_transient += 1
             continue
 
-        # Ensure real phase/circuit values exist and aren't wildly stale relative to total
-        if real_phase_sensors:
+        # Ensure real phase/circuit/parent values exist and aren't wildly stale relative to total
+        if all_real_channel_ids:
             # We still keep a phase if its value hasn't changed (HA skips identical states);
             # only drop if we haven't seen ANY reading for that phase yet.
-            if any(ps not in ph_val for ps in real_phase_sensors):
+            if any(ps not in ph_val for ps in all_real_channel_ids):
                 dropped_unaligned_phase += 1
                 continue
 
@@ -406,9 +423,19 @@ def build_event_dataset(
         kept_tot.append(y_tot)
         for ps in real_phase_sensors:
             kept_ph[ps].append(ph_val[ps])
-        if has_virtual_residual:
-            real_sum = sum(ph_val[ps] for ps in real_phase_sensors)
-            kept_ph[VIRTUAL_UNMONITORED_CHANNEL].append(max(0.0, y_tot - real_sum))
+        for v_ch in virtual_phase_sensors:
+            recipe = v_recipes.get(v_ch)
+            if recipe:
+                p_eid = str(recipe.get("parent") or "")
+                p_val = y_tot if (not p_eid or p_eid == total_sensor) else ph_val.get(p_eid, 0.0)
+                sub_sum = sum(
+                    float(wt) * ph_val.get(str(c_eid), 0.0)
+                    for c_eid, wt in (recipe.get("subtract") or {}).items()
+                )
+                kept_ph[v_ch].append(max(0.0, p_val - sub_sum))
+            else:
+                real_sum = sum(ph_val[ps] for ps in real_phase_sensors)
+                kept_ph[v_ch].append(max(0.0, y_tot - real_sum))
         for ms in metered_sensors:
             kept_m[ms].append(m_val[ms])
 
@@ -570,6 +597,12 @@ def estimate_current_room_power(
                 "entity_id": ms,
             })
 
+    # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
+    monitored_circuits = list(model.get("monitored_circuits") or [])
+    monitored_set = set(monitored_circuits)
+    circuit_smart_sum: dict[str, float] = {c: 0.0 for c in monitored_circuits}
+    circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
+
     for grp in model.get("features", []):
         w = float(grp.get("watts_total") or 0.0)
         if w <= 0.5:
@@ -596,6 +629,12 @@ def estimate_current_room_power(
             level = max(_live_level(e, use_brightness=not has_b_key) for e in members)
         cur_load = w * level
         rooms[area] = rooms.get(area, 0.0) + cur_load
+        if monitored_set and level > 0.0:
+            w_by_p = grp.get("watts_by_phase") or {}
+            for c_eid in monitored_circuits:
+                wc = float(w_by_p.get(c_eid) or 0.0)
+                if wc > 0.0:
+                    circuit_smart_sum[c_eid] += wc * level
         if cur_load >= 1.0:
             active_consumers.append({
                 "name": _group_label(list(members), area),
@@ -606,10 +645,43 @@ def estimate_current_room_power(
                 "entity_id": members[0] if len(members) == 1 else "",
             })
 
+    # Unified live circuit residual: R_k(t) = max(0, C_k(t) - sum(smart loads on C_k)).
+    # Unifies dedicated appliance clamps, pure smart circuits, and mixed smart+dumb circuits
+    # with zero double-counting.
+    for c_eid in monitored_circuits:
+        c_live = _safe_float_watts(states_by_id.get(c_eid, {}))
+        if c_live is None:
+            continue
+        rem_w = max(0.0, float(c_live) - circuit_smart_sum.get(c_eid, 0.0))
+        if rem_w >= 1.0:
+            c_area = circuit_areas.get(c_eid) or "Unassigned"
+            rooms[c_area] = rooms.get(c_area, 0.0) + rem_w
+            c_label = _friendly_name(c_eid)
+            if circuit_smart_sum.get(c_eid, 0.0) >= 1.0:
+                c_label = f"{c_label} (other)"
+            active_consumers.append({
+                "name": c_label,
+                "area": c_area,
+                "area_slug": slugify_area(c_area),
+                "watts": round(rem_w, 1),
+                "kind": "circuit_residual",
+                "entity_id": c_eid,
+            })
+
     active_consumers.sort(key=lambda c: -float(c["watts"]))
     rooms_rounded = {area: round(val, 1) for area, val in sorted(rooms.items(), key=lambda kv: -kv[1])}
     b_by_phase = model.get("baseline_by_phase") or {}
-    baseline_w = round(sum(float(v) for v in b_by_phase.values()) if b_by_phase else float(model.get("baseline_total") or 0.0), 1)
+    if monitored_set and b_by_phase:
+        # Standby draw on monitored circuits is already captured in live R_k(t),
+        # so House Baseline only sums the unmonitored residual channels.
+        baseline_w = round(
+            sum(float(v) for ps, v in b_by_phase.items() if ps not in monitored_set),
+            1,
+        )
+    elif b_by_phase:
+        baseline_w = round(sum(float(v) for v in b_by_phase.values()), 1)
+    else:
+        baseline_w = round(float(model.get("baseline_total") or 0.0), 1)
     estimated_total_w = round(baseline_w + sum(rooms_rounded.values()), 1)
     total_sensor = model.get("total_sensor", "")
     actual_total_w = _safe_float_watts(states_by_id.get(total_sensor, {})) if total_sensor else None

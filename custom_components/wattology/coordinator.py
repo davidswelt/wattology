@@ -566,6 +566,10 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eid = str(mc.get("entity_id") or "")
             if eid:
                 tracked.add(eid)
+        for cid in self.model.get("monitored_circuits") or []:
+            eid = str(cid or "")
+            if eid and not eid.startswith("virtual:"):
+                tracked.add(eid)
         for feat in self.model.get("features") or []:
             for m in feat.get("members") or []:
                 tracked.add(str(m))

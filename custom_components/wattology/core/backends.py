@@ -356,9 +356,15 @@ class PowerEstimator:
         self._log(f"  Total/alignment sensor: {total_sensor}")
         self._log(f"  Dependent variables ({len(dep_vars)}): {', '.join(dep_vars)}")
 
+        parent_phase_sensors = list(meter_topology.get("parent_phase_sensors") or [])
+        virtual_phase_residuals = dict(meter_topology.get("virtual_phase_residuals") or {})
+        monitored_circuits = list(meter_topology.get("monitored_circuits") or [])
+
         ms_arg = cfg.metered_sensors.strip()
         if ms_arg.lower() == "auto":
-            metered_sensors = discover_metered_power_sensors(states, total_sensor, phase_sensors)
+            metered_sensors = discover_metered_power_sensors(
+                states, total_sensor, phase_sensors + parent_phase_sensors
+            )
         elif ms_arg.lower() in ("none", ""):
             metered_sensors = []
         else:
@@ -371,7 +377,7 @@ class PowerEstimator:
         if metered_sensors:
             self._log(f"Metered power sensors: {', '.join(metered_sensors)}")
 
-        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + metered_sensors + device_ids))
+        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + metered_sensors + device_ids))
         remaining_ids = [
             eid for eid in all_ids
             if eid not in prefetched_history and not eid.startswith("virtual:")
@@ -404,6 +410,7 @@ class PowerEstimator:
             guard_seconds=cfg.guard_seconds,
             metered_sensors=metered_sensors,
             blackout_windows=blackout_windows,
+            virtual_phase_residuals=virtual_phase_residuals,
         )
         history_span = summarize_history_span(ts, cfg.hours)
         self._log(f"Dataset stats: {json.dumps(dstats)}")
@@ -468,6 +475,10 @@ class PowerEstimator:
             "updated_at": end.isoformat(),
             "total_sensor": total_sensor,
             "phase_sensors": phase_sensors,
+            "parent_phase_sensors": parent_phase_sensors,
+            "monitored_circuits": monitored_circuits,
+            "circuit_areas": {c: area_map.get(c, "Unassigned") for c in monitored_circuits},
+            "virtual_phase_residuals": virtual_phase_residuals,
             "meter_topology": meter_topology,
             "metered_sensors": metered_sensors,
             "hours": cfg.hours,

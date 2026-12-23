@@ -17,6 +17,7 @@ from .model import (
     VIRTUAL_UNMONITORED_CHANNEL,
     _NON_DIMMABLE_COLOR_MODES,
     _POWER_UNIT_TO_W,
+    _channel_short_label,
     _extract_series,
     _safe_float_watts,
     slugify_area,
@@ -216,9 +217,16 @@ def _discover_topology_from_history(
                 j = idxs[b_pos]
                 if j in dropped:
                     continue
-                med_scale = max(float(np.median(np.abs(Y[:, i]))), float(np.median(np.abs(Y[:, j]))), 1.0)
-                med_diff = float(np.median(np.abs(Y[:, i] - Y[:, j])))
-                if med_diff <= max(2.0, 0.02 * med_scale):
+                # Use 95th percentile (not median) so two intermittent appliances on
+                # the same panel device (both off >50% of the time) are never confused
+                # for identical mirror entities.
+                p95_scale = max(
+                    float(np.percentile(np.abs(Y[:, i]), 95)),
+                    float(np.percentile(np.abs(Y[:, j]), 95)),
+                    1.0,
+                )
+                p95_diff = float(np.percentile(np.abs(Y[:, i] - Y[:, j]), 95))
+                if p95_diff <= max(2.0, 0.02 * p95_scale):
                     ei, ej = active_ids[i], active_ids[j]
                     # Prefer *_power over *_instantaneous_demand; otherwise keep earlier name.
                     if "instantaneous_demand" in ei and "instantaneous_demand" not in ej:
@@ -403,8 +411,122 @@ def _discover_topology_from_history(
             chan_idxs, r2, med_err = part
             chan_eids = [active_ids[i] for i in chan_idxs]
             topo_name, label = _topo_label(len(chan_eids))
+
+            # Check for hybrid panel: main phases (2-phase or 3-phase) PLUS partial
+            # sub-circuit clamps sharing the same panel device_id.
+            if topo_name in ("2-phase", "3-phase"):
+                panel_devs = {dev_map.get(t_eid, "")} | {dev_map.get(pe, "") for pe in chan_eids}
+                panel_devs.discard("")
+                rem_panel = [
+                    i
+                    for i in other_idxs
+                    if i not in chan_idxs and dev_map.get(active_ids[i], "") in panel_devs
+                ]
+                if rem_panel:
+                    # Route each panel sub-circuit to 1 or 2 parent phases via delta/level NNLS
+                    Y_phases_mat = Y[:, chan_idxs]
+                    dY_phases = np.diff(Y_phases_mat, axis=0) if n_samples > 2 else Y_phases_mat
+                    valid_circs: list[int] = []
+                    circ_weights: dict[int, dict[int, float]] = {}
+                    for c_idx in rem_panel:
+                        yc = Y[:, c_idx]
+                        if float(np.max(np.abs(yc))) <= 2.0:
+                            continue
+                        tol_c = np.maximum(20.0, 0.05 * np.maximum(np.abs(t_y), np.abs(yc)))
+                        if float(np.mean(yc <= t_y + tol_c)) < 0.90:
+                            continue
+                        # Estimate each parent phase's share using robust median jump ratio
+                        # on timestamps where circuit `c` itself actually changed (immune to
+                        # large coincident jumps from unrelated appliances on other circuits).
+                        dyc = np.diff(yc) if n_samples > 2 else yc
+                        jump_thresh = max(10.0, 0.20 * float(np.max(np.abs(dyc)))) if len(dyc) > 0 else 10.0
+                        jump_mask = np.abs(dyc) >= jump_thresh
+                        w_by_p: dict[int, float] = {}
+                        for p_pos, p_idx in enumerate(chan_idxs):
+                            dyp = dY_phases[:, p_pos]
+                            if int(np.sum(jump_mask)) >= 2:
+                                ratios = dyp[jump_mask] / dyc[jump_mask]
+                                slope = float(np.median(ratios))
+                            else:
+                                denom = float(np.dot(dyc, dyc))
+                                slope = float(np.dot(dyc, dyp) / denom) if denom > 25.0 else 0.0
+                            yp = Y[:, p_idx]
+                            tol_p = np.maximum(20.0, 0.05 * np.maximum(np.abs(yp), np.abs(yc)))
+                            if slope > 0.15 and float(np.mean(0.5 * yc <= yp + tol_p)) >= 0.90:
+                                w_by_p[p_idx] = min(1.0, slope)
+                        if not w_by_p:
+                            # Fallback for steady/flat circuits: assign to the phase with max headroom
+                            best_p = max(
+                                chan_idxs,
+                                key=lambda p_i: float(np.mean(Y[:, p_i] >= yc - 15.0)),
+                            )
+                            if float(np.mean(Y[:, best_p] >= yc - 20.0)) >= 0.90:
+                                w_by_p[best_p] = 1.0
+                        if not w_by_p:
+                            continue
+                        # Snap cleanly to 1-phase (1.0) or 2-phase split (normalized to sum=1.0)
+                        ordered_p = sorted(w_by_p.items(), key=lambda kv: -kv[1])
+                        top_p, top_s = ordered_p[0]
+                        if len(ordered_p) == 1 or top_s >= 0.70 or (len(ordered_p) >= 2 and top_s >= 2.0 * ordered_p[1][1]):
+                            snapped = {top_p: 1.0}
+                        else:
+                            p1, s1 = ordered_p[0]
+                            p2, s2 = ordered_p[1]
+                            s_tot = s1 + s2
+                            snapped = {p1: round(s1 / s_tot, 4), p2: round(s2 / s_tot, 4)}
+                        valid_circs.append(c_idx)
+                        circ_weights[c_idx] = snapped
+
+                    # Verify per-phase conservation: sum(circuits on phase p) <= phase_p on >= 90%
+                    if valid_circs:
+                        phase_ok = True
+                        for p_idx in chan_idxs:
+                            sub_sum = np.zeros(n_samples, dtype=float)
+                            for c_idx in valid_circs:
+                                w_cp = circ_weights[c_idx].get(p_idx, 0.0)
+                                if w_cp > 0.0:
+                                    sub_sum += w_cp * Y[:, c_idx]
+                            yp = Y[:, p_idx]
+                            tol_p = np.maximum(20.0, 0.05 * np.maximum(np.abs(yp), np.abs(sub_sum)))
+                            if float(np.mean(sub_sum <= yp + tol_p)) < 0.90:
+                                phase_ok = False
+                                break
+                        if phase_ok:
+                            circ_eids = sorted(active_ids[i] for i in valid_circs)
+                            eid_to_idx = {active_ids[i]: i for i in valid_circs}
+                            v_residuals: dict[str, dict[str, Any]] = {}
+                            for p_idx, p_eid in zip(chan_idxs, chan_eids):
+                                v_name = f"virtual:unmonitored_{_channel_short_label(p_eid)}"
+                                sub_map = {
+                                    c_eid: round(circ_weights[eid_to_idx[c_eid]][p_idx], 4)
+                                    for c_eid in circ_eids
+                                    if circ_weights[eid_to_idx[c_eid]].get(p_idx, 0.0) > 0.0
+                                }
+                                v_residuals[v_name] = {"parent": p_eid, "subtract": sub_map}
+                            return {
+                                "topology": "hybrid",
+                                "total_sensor": t_eid,
+                                "phase_sensors": circ_eids + list(v_residuals.keys()),
+                                "parent_phase_sensors": chan_eids,
+                                "monitored_circuits": circ_eids,
+                                "virtual_phase_residuals": v_residuals,
+                                "description": (
+                                    f"Hybrid {topo_name} + {len(circ_eids)} monitored circuit(s) "
+                                    f"[verified from history: phases R²={r2:.4f}, median residual={med_err:.1f}W]"
+                                ),
+                                "verification": {
+                                    "method": "history_hybrid_panel",
+                                    "r2": round(r2, 6),
+                                    "median_residual_w": round(med_err, 3),
+                                    "dominance": round(best_dom, 4),
+                                    "monitored_circuits": len(circ_eids),
+                                    "parent_phases": len(chan_eids),
+                                    "samples": n_samples,
+                                },
+                            }
+
             ch_note = f"{label} ({len(chan_eids)} channels)" if topo_name != "per-circuit" else label
-            return {
+            res_dict: dict[str, Any] = {
                 "topology": topo_name,
                 "total_sensor": t_eid,
                 "phase_sensors": chan_eids,
@@ -420,6 +542,9 @@ def _discover_topology_from_history(
                     "samples": n_samples,
                 },
             }
+            if topo_name == "per-circuit":
+                res_dict["monitored_circuits"] = list(chan_eids)
+            return res_dict
 
         # Partial-panel per-circuit monitor (e.g. Emporia Vue without Balance sensor
         # or AMPds2 without UNE): >= 4 non-overlapping circuits covering >= 50% of T
@@ -469,7 +594,14 @@ def _discover_topology_from_history(
                         "topology": "per-circuit",
                         "total_sensor": t_eid,
                         "phase_sensors": chan_eids + [VIRTUAL_UNMONITORED_CHANNEL],
+                        "monitored_circuits": chan_eids,
                         "virtual_residual_channel": VIRTUAL_UNMONITORED_CHANNEL,
+                        "virtual_phase_residuals": {
+                            VIRTUAL_UNMONITORED_CHANNEL: {
+                                "parent": t_eid,
+                                "subtract": {c: 1.0 for c in chan_eids},
+                            }
+                        },
                         "description": (
                             f"Per-circuit monitor ({len(chan_eids)} circuits + virtual unmonitored residual) "
                             f"[verified from history: coverage={cov * 100:.0f}%, corr={corr:.3f}, "

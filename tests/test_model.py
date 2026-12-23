@@ -905,6 +905,120 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(splits["b"], 0.0)
         self.assertEqual(splits["c"], 0.0)
 
+    def test_hybrid_panel_per_phase_residuals_and_live_circuit_residual(self) -> None:
+        # Hybrid 2-phase panel (L1, L2) + 1 monitored Kitchen circuit (on L1) that feeds
+        # BOTH a smart light (60 W) AND a dumb unmonitored 1200 W kettle!
+        # Plus unmonitored Living Room light (90 W, on L1) and Bedroom light (45 W, on L2).
+        rng = np.random.default_rng(77)
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        n = 260
+        ts_iso = [(t0 + dt.timedelta(seconds=20 * i)).isoformat() for i in range(n)]
+
+        x_kit = np.zeros(n, dtype=float)
+        x_liv = np.zeros(n, dtype=float)
+        x_bed = np.zeros(n, dtype=float)
+        kettle = np.zeros(n, dtype=float)
+        for s in range(15, n - 20, 45):
+            x_kit[s : s + 20] = 1.0
+        for s in range(25, n - 20, 55):
+            x_liv[s : s + 22] = 1.0
+        for s in range(10, n - 20, 50):
+            x_bed[s : s + 18] = 1.0
+        # 2 brief 1200 W kettle boils on the monitored kitchen circuit
+        kettle[70:76] = 1200.0
+        kettle[180:186] = 1200.0
+
+        y_c_kit = 25.0 + 60.0 * x_kit + kettle + rng.normal(0.0, 0.4, n)
+        y_l1 = y_c_kit + 100.0 + 90.0 * x_liv + rng.normal(0.0, 0.5, n)
+        y_l2 = 80.0 + 45.0 * x_bed + rng.normal(0.0, 0.5, n)
+        y_tot = y_l1 + y_l2
+
+        def _rows(eid: str, vals: np.ndarray, is_dev: bool = False) -> list[dict]:
+            return [
+                {
+                    "entity_id": eid,
+                    "state": ("on" if v > 0.5 else "off") if is_dev else f"{float(v):.2f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {} if is_dev else {"unit_of_measurement": "W"},
+                }
+                for i, v in enumerate(vals)
+            ]
+
+        hist = {
+            "sensor.panel_total": _rows("sensor.panel_total", y_tot),
+            "sensor.panel_l1": _rows("sensor.panel_l1", y_l1),
+            "sensor.panel_l2": _rows("sensor.panel_l2", y_l2),
+            "sensor.circuit_kitchen": _rows("sensor.circuit_kitchen", y_c_kit),
+            "light.kitchen_pendants": _rows("light.kitchen_pendants", x_kit, is_dev=True),
+            "light.living_lamp": _rows("light.living_lamp", x_liv, is_dev=True),
+            "light.bedroom_lamp": _rows("light.bedroom_lamp", x_bed, is_dev=True),
+        }
+        v_recipes = {
+            "virtual:unmonitored_L1": {"parent": "sensor.panel_l1", "subtract": {"sensor.circuit_kitchen": 1.0}},
+            "virtual:unmonitored_L2": {"parent": "sensor.panel_l2", "subtract": {}},
+        }
+        phase_sensors = ["sensor.circuit_kitchen", "virtual:unmonitored_L1", "virtual:unmonitored_L2"]
+        dev_ids = ["light.kitchen_pendants", "light.living_lamp", "light.bedroom_lamp"]
+
+        ts, X, y_ph, y_t, _stats, _m = pnf.build_event_dataset(
+            hist, dev_ids, "sensor.panel_total", phase_sensors,
+            guard_seconds=5.0, virtual_phase_residuals=v_recipes,
+        )
+        groups = [
+            pnf.FeatureGroup("light.kitchen_pendants", ["light.kitchen_pendants"], "Kitchen"),
+            pnf.FeatureGroup("light.living_lamp", ["light.living_lamp"], "Living Room"),
+            pnf.FeatureGroup("light.bedroom_lamp", ["light.bedroom_lamp"], "Bedroom"),
+        ]
+        fit = pnf.fit_nnls_model(
+            X, groups, y_ph, y_t, phase_sensors, ridge=0.01, regression="delta", timestamps=ts
+        )
+        by_name = {g.name: g for g in groups}
+        self.assertAlmostEqual(by_name["light.kitchen_pendants"].watts_total, 60.0, delta=3.0)
+        self.assertEqual(by_name["light.kitchen_pendants"].dominant_phases, ["circuit_kitchen"])
+        self.assertAlmostEqual(by_name["light.living_lamp"].watts_total, 90.0, delta=3.0)
+        self.assertEqual(by_name["light.living_lamp"].dominant_phases, ["unmonitored_L1"])
+        self.assertAlmostEqual(by_name["light.bedroom_lamp"].watts_total, 45.0, delta=3.0)
+        self.assertEqual(by_name["light.bedroom_lamp"].dominant_phases, ["unmonitored_L2"])
+
+        # Live inference WITH dumb 1200 W kettle boiling on monitored kitchen circuit:
+        # R_k = max(0, 1285 - 60) = 1225 W credited to Kitchen, zero double-counting!
+        model = {
+            "total_sensor": "sensor.panel_total",
+            "monitored_circuits": ["sensor.circuit_kitchen"],
+            "circuit_areas": {"sensor.circuit_kitchen": "Kitchen"},
+            "baseline_by_phase": fit["baseline_by_phase"],
+            "baseline_total": fit["baseline_total"],
+            "features": [
+                {
+                    "name": g.name,
+                    "members": g.members,
+                    "area": g.area,
+                    "watts_total": g.watts_total,
+                    "watts_by_phase": g.watts_by_phase,
+                    "brightness_members": [],
+                }
+                for g in groups
+            ],
+            "metered_consumers": [],
+        }
+        live_boil = pnf.estimate_current_room_power(
+            model,
+            {
+                "sensor.panel_total": {"state": "1600.0", "attributes": {"unit_of_measurement": "W"}},
+                "sensor.circuit_kitchen": {"state": "1285.0", "attributes": {"unit_of_measurement": "W", "friendly_name": "Kitchen Circuit"}},
+                "light.kitchen_pendants": {"state": "on", "attributes": {"friendly_name": "Kitchen Pendants"}},
+                "light.living_lamp": {"state": "on", "attributes": {"friendly_name": "Living Lamp"}},
+                "light.bedroom_lamp": {"state": "on", "attributes": {"friendly_name": "Bedroom Lamp"}},
+            },
+        )
+        self.assertAlmostEqual(live_boil["rooms"]["Kitchen"], 1285.0, delta=3.0)
+        self.assertAlmostEqual(live_boil["rooms"]["Living Room"], 90.0, delta=3.0)
+        self.assertAlmostEqual(live_boil["rooms"]["Bedroom"], 45.0, delta=3.0)
+        self.assertAlmostEqual(live_boil["baseline_w"], 180.0, delta=8.0)
+        self.assertAlmostEqual(live_boil["unaccounted_w"], 0.0, delta=10.0)
+        top_names = [c["name"] for c in live_boil["active_consumers"]]
+        self.assertIn("Kitchen Circuit (other)", top_names)
+
 
 if __name__ == "__main__":
     unittest.main()

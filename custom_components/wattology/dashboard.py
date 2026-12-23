@@ -94,7 +94,7 @@ def build_wattology_dashboard_config(
     model = model or {}
     topo = model.get("meter_topology") or {}
     topo_kind = str(topo.get("topology") or "")
-    is_per_circuit = topo_kind == "per-circuit"
+    is_per_circuit = topo_kind in ("per-circuit", "hybrid")
 
     total_sensor = str(model.get("total_sensor") or "")
     if total_sensor.startswith("virtual:"):
