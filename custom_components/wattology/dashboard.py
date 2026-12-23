@@ -531,29 +531,58 @@ def build_wattology_dashboard_config(
 
 
 async def async_register_settings_card_frontend(hass: Any) -> bool:
-    """Serve `wattology-settings-card.js` statically and auto-load it in HA's frontend."""
-    if hass.data.get(f"{DOMAIN}_frontend_registered"):
-        return True
+    """Serve `wattology-settings-card.js` statically and register it as a Lovelace module resource."""
     js_path = Path(__file__).resolve().parent / "frontend" / "wattology-settings-card.js"
     if not js_path.exists():
         return False
+    versioned_url = f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}"
     try:
-        http = getattr(hass, "http", None)
-        if http is not None:
-            if hasattr(http, "async_register_static_paths"):
-                from homeassistant.components.http import StaticPathConfig
+        if not hass.data.get(f"{DOMAIN}_static_registered"):
+            http = getattr(hass, "http", None)
+            if http is not None:
+                if hasattr(http, "async_register_static_paths"):
+                    from homeassistant.components.http import StaticPathConfig
 
-                await http.async_register_static_paths(
-                    [StaticPathConfig(SETTINGS_CARD_URL, str(js_path), cache_headers=False)]
+                    await http.async_register_static_paths(
+                        [StaticPathConfig(SETTINGS_CARD_URL, str(js_path), cache_headers=False)]
+                    )
+                elif hasattr(http, "register_static_path"):
+                    http.register_static_path(SETTINGS_CARD_URL, str(js_path), cache_headers=False)
+            hass.data[f"{DOMAIN}_static_registered"] = True
+
+        # Register as an official Lovelace storage resource (awaited by Lovelace before
+        # rendering custom cards, eliminating race-condition "Configuration error" on reload).
+        lovelace_data = hass.data.get("lovelace")
+        resources = (
+            lovelace_data.get("resources")
+            if isinstance(lovelace_data, dict)
+            else getattr(lovelace_data, "resources", None)
+        )
+        if resources is not None and hasattr(resources, "async_items"):
+            if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
+                await resources.async_load()
+            existing = next(
+                (
+                    r
+                    for r in resources.async_items()
+                    if str(r.get("url") or "").startswith(SETTINGS_CARD_URL)
+                ),
+                None,
+            )
+            if existing is None:
+                await resources.async_create_item({"res_type": "module", "url": versioned_url})
+            elif existing.get("url") != versioned_url:
+                await resources.async_update_item(
+                    existing["id"], {"res_type": "module", "url": versioned_url}
                 )
-            elif hasattr(http, "register_static_path"):
-                http.register_static_path(SETTINGS_CARD_URL, str(js_path), cache_headers=False)
+        else:
+            # YAML-mode Lovelace fallback
+            from homeassistant.components.frontend import add_extra_js_url
 
-        from homeassistant.components.frontend import add_extra_js_url
+            add_extra_js_url(hass, versioned_url)
 
-        add_extra_js_url(hass, f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}")
         hass.data[f"{DOMAIN}_frontend_registered"] = True
-        _LOGGER.info("Registered Wattology Settings card at %s", SETTINGS_CARD_URL)
+        _LOGGER.info("Registered Wattology Settings card resource at %s", versioned_url)
         return True
     except Exception as exc:
         _LOGGER.warning("Could not register Wattology Settings frontend JS: %s", exc)
