@@ -1040,11 +1040,15 @@ def discover_dimmable_entities(states: list[dict[str, Any]]) -> set[str]:
     return dimmable
 
 def extract_leaf_light_groups(states: list[dict[str, Any]]) -> list[list[str]]:
-    """Extract leaf HA Light/Switch groups (ignoring mega-groups that nest other groups)."""
+    """Extract leaf HA Light/Switch groups and ZHA groups (ignoring nested mega-groups)."""
     group_members: dict[str, list[str]] = {}
     for st in states:
         eid = st.get("entity_id", "")
-        members = (st.get("attributes") or {}).get("entity_id")
+        attrs = st.get("attributes") or {}
+        # Standard HA helper groups use `entity_id`; ZHA Zigbee groups use `group_entities`.
+        members = attrs.get("entity_id")
+        if not (isinstance(members, list) and len(members) >= 2 and all(isinstance(x, str) for x in members)):
+            members = attrs.get("group_entities")
         if eid and isinstance(members, list) and len(members) >= 2 and all(isinstance(x, str) for x in members):
             group_members[eid] = list(members)
 
@@ -1072,8 +1076,10 @@ def discover_entity_ids(
         if domain not in domains:
             continue
         attrs = st.get("attributes") or {}
-        if isinstance(attrs.get("entity_id"), list) and attrs.get("entity_id"):
-            continue  # skip groups
+        if (isinstance(attrs.get("entity_id"), list) and attrs.get("entity_id")) or (
+            isinstance(attrs.get("group_entities"), list) and attrs.get("group_entities")
+        ):
+            continue  # skip HA helper groups & ZHA Zigbee groups
         lower = eid.lower()
         name_lower = str(attrs.get("friendly_name") or "").lower()
         if any(sub in lower for sub in DEFAULT_EXCLUDE_SUBSTRINGS) or "uncalibrated" in name_lower:

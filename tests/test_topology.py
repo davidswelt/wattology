@@ -96,6 +96,35 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(pendant_rec.brightness_members, ["light.pendant"])
         self.assertFalse(pendant_rec.unrecorded_brightness)
 
+    def test_zha_group_entities_extracted_and_excluded_from_leaf_discovery(self) -> None:
+        states = [
+            {
+                "entity_id": "light.felt_tape",
+                "state": "on",
+                "attributes": {
+                    "group_entities": [
+                        "light.entrance_area_felt_light_tape_1",
+                        "light.felt_light_tape_2",
+                        "light.felt_light_tape_3",
+                    ]
+                },
+            },
+            {"entity_id": "light.entrance_area_felt_light_tape_1", "state": "on", "attributes": {}},
+            {"entity_id": "light.felt_light_tape_2", "state": "on", "attributes": {}},
+            {"entity_id": "light.felt_light_tape_3", "state": "on", "attributes": {}},
+        ]
+        leaf_groups = pnf.extract_leaf_light_groups(states)
+        self.assertEqual(
+            leaf_groups,
+            [["light.entrance_area_felt_light_tape_1", "light.felt_light_tape_2", "light.felt_light_tape_3"]],
+        )
+        discovered = pnf.discover_entity_ids(states)
+        self.assertNotIn("light.felt_tape", discovered)
+        self.assertEqual(
+            discovered,
+            ["light.entrance_area_felt_light_tape_1", "light.felt_light_tape_2", "light.felt_light_tape_3"],
+        )
+
     def test_discover_power_meter_topology_all_four_layouts(self) -> None:
         def _pwr(eid: str, w: str = "100.0") -> dict:
             return {
