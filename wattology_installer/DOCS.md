@@ -5,17 +5,15 @@ Installs and updates the **Wattology** custom integration (`custom_components/wa
 ## First-Time Setup
 
 1. Install this app and click **Start**.
-2. Wait a few seconds for it to finish (it runs once and exits cleanly).
-3. **Restart Home Assistant** (**Settings → System → Restart**).
-4. Go to **Settings → Devices & Services → Add Integration** and search for **Wattology**.
+2. Wait ~10 seconds — it copies `custom_components/wattology` and automatically restarts Home Assistant (unless you disable `auto_restart` in Configuration).
+3. Once Home Assistant is back up, go to **Settings → Devices & Services → Add Integration** and search for **Wattology**.
 
 ## Updating
 
 When a new beta release is published, Home Assistant will show an **Update** notification for this app:
 
 1. Click **Update**.
-2. Click **Start** to copy the new integration files into `custom_components/wattology`.
-3. **Restart Home Assistant**.
+2. Click **Start** — the new files are installed and Home Assistant restarts automatically.
 
 ## Reporting Bugs & Feedback
 
@@ -28,4 +26,4 @@ If you run into an issue or inaccurate estimates:
 
 | Option | Default | Description |
 |---|---|---|
-| `auto_restart` | `false` | If `true`, automatically restarts Home Assistant Core after installing/updating Wattology. |
+| `auto_restart` | `true` | Automatically restarts Home Assistant Core after installing/updating Wattology. Set to `false` if you prefer to restart manually. |
