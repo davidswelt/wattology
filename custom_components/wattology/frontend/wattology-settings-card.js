@@ -21,6 +21,35 @@ class WattologySettingsCard extends HTMLElement {
     this._openDropdown = null;
     this._sensorSearch = "";
     this._pollTimer = null;
+    this._onDocKeyDown = (e) => {
+      if (e.key === "Escape" && this._openDropdown) {
+        this._openDropdown = null;
+        this._render();
+      }
+    };
+    this._onDocClick = (e) => {
+      if (!this._openDropdown) return;
+      const path = e.composedPath ? e.composedPath() : [];
+      const insidePicker = path.some(
+        (el) =>
+          el &&
+          el.classList &&
+          (el.classList.contains("dropdown") ||
+            el.id === "dd-total-btn" ||
+            el.id === "dd-phase-btn" ||
+            el.id === "dd-circ-btn" ||
+            el.id === "dd-dom-btn")
+      );
+      if (!insidePicker) {
+        this._openDropdown = null;
+        this._render();
+      }
+    };
+  }
+
+  connectedCallback() {
+    document.addEventListener("keydown", this._onDocKeyDown);
+    document.addEventListener("click", this._onDocClick);
   }
 
   setConfig(config) {
@@ -36,6 +65,8 @@ class WattologySettingsCard extends HTMLElement {
   }
 
   disconnectedCallback() {
+    document.removeEventListener("keydown", this._onDocKeyDown);
+    document.removeEventListener("click", this._onDocClick);
     if (this._pollTimer) {
       clearInterval(this._pollTimer);
       this._pollTimer = null;
@@ -702,15 +733,20 @@ class WattologySettingsCard extends HTMLElement {
                           <div class="dev-row">
                             <div style="min-width:0;flex:1">
                               <div class="dev-name">${this._esc(item.name)}</div>
+                              ${
+                                item.subtext
+                                  ? `<div class="dd-sub" style="margin-top:1px">${this._esc(item.subtext)}</div>`
+                                  : ""
+                              }
                               <div class="dev-sub">
-                                Inferred: ${Math.round(item.inferred)} W
+                                ${item.inferred > 0 ? `Inferred: ${Math.round(item.inferred)} W` : "Not yet observed"}
                                 ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
                               </div>
                             </div>
                             <div class="dev-ctrl">
                               <div class="input-box w-input ${isClamped ? "clamped" : ""}">
                                 <input type="number" min="0" max="20000" step="1"
-                                  placeholder="${Math.round(item.inferred)}"
+                                  placeholder="Auto"
                                   value="${isClamped ? ov : ""}"
                                   data-ov="${this._esc(item.key)}" />
                                 <span class="unit">W</span>
@@ -754,15 +790,15 @@ class WattologySettingsCard extends HTMLElement {
               <div class="topo-box">
                 <div class="topo-meta">
                   <div style="font-weight:600;margin-bottom:4px">Meter Topology</div>
-                  <div><strong>Detected:</strong> ${this._esc(topo.description || "Auto-detect")}</div>
-                  <div>
-                    <strong>Total:</strong> <code>${this._esc(topo.total_sensor || "auto")}</code>
-                    · <strong>Tariff:</strong> ${rateVal.toFixed(3)} ${this._esc(d.currency || "")}/kWh
+                  <div><strong>Active:</strong> ${this._esc(topo.description || "Auto-detect")}</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:2px">
+                    <span><strong>Total:</strong> <code>${this._esc(topo.total_sensor || "auto")}</code></span>
+                    <span><strong>Tariff:</strong> ${rateVal.toFixed(3)} ${this._esc(d.currency || "")}/kWh</span>
                   </div>
                 </div>
                 <div class="btn-row">
-                  <button type="button" id="open-topo" class="btn-secondary">Configure Topology…</button>
-                  <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""}>Reset &amp; Re-Detect</button>
+                  <button type="button" id="open-topo" class="btn-secondary" title="Manually choose power meters, phase-to-circuit mapping, domains, lookback window, or tariff">Configure Topology…</button>
+                  <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""} title="Re-detect meter topology &amp; defaults (keeps all device wattage overrides)">Reset &amp; Re-Detect</button>
                 </div>
               </div>
 
@@ -779,7 +815,7 @@ class WattologySettingsCard extends HTMLElement {
                         : ""
                     }
                   </div>
-                  <button type="button" id="relearn-btn" class="btn-accent" ${this._saving || this._relearning ? "disabled" : ""}>
+                  <button type="button" id="relearn-btn" class="btn-accent" ${this._saving || this._relearning ? "disabled" : ""} title="Save clamped wattages and re-fit the remaining loads from history (runs in background)">
                     ${this._relearning ? "⏳ Re-learning…" : "✨ Re-learn Loads"}
                   </button>
                 </div>
@@ -798,8 +834,8 @@ class WattologySettingsCard extends HTMLElement {
 
             <div class="footer">
               <div class="btn-row">
-                <button type="button" id="export-replay" class="btn-secondary" ${this._exporting ? "disabled" : ""} title="Download anonymized states &amp; history bundle for beta debugging / regression tests">
-                  ${this._exporting ? "⏳ Exporting…" : "⬇ Export Replay Bundle"}
+                <button type="button" id="export-replay" class="btn-secondary" ${this._exporting ? "disabled" : ""} title="Download an anonymized .json.gz snapshot of states &amp; history for bug reports or regression tests (no names or GPS)">
+                  ${this._exporting ? "⏳ Exporting…" : "⬇ Export Debug Snapshot"}
                 </button>
                 <span class="muted" id="ov-count-label">
                   ${ovCount} device${ovCount === 1 ? "" : "s"} clamped${this._dirtyOverrides ? " · unsaved changes" : ""}
@@ -917,7 +953,12 @@ class WattologySettingsCard extends HTMLElement {
                   this._openDropdown === "phases"
                     ? `
                     <div class="dropdown">
+                      <div style="padding:8px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,0.2))">
+                        <input id="dd-phase-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search power sensors…"
+                          style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
+                      </div>
                       ${remPhases
+                        .filter((s) => !sq || s.name.toLowerCase().includes(sq) || s.entity_id.toLowerCase().includes(sq))
                         .map(
                           (s) => `
                           <button type="button" class="dd-item" data-add-phase="${this._esc(s.entity_id)}">
@@ -971,7 +1012,12 @@ class WattologySettingsCard extends HTMLElement {
                   this._openDropdown === "circuits"
                     ? `
                     <div class="dropdown">
+                      <div style="padding:8px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,0.2))">
+                        <input id="dd-circ-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search power sensors…"
+                          style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
+                      </div>
                       ${remCircuits
+                        .filter((s) => !sq || s.name.toLowerCase().includes(sq) || s.entity_id.toLowerCase().includes(sq))
                         .map(
                           (s) => `
                           <button type="button" class="dd-item" data-add-circ="${this._esc(s.entity_id)}">
@@ -1003,20 +1049,20 @@ class WattologySettingsCard extends HTMLElement {
                       .join("")}
                   </div>
                   ${remDomains.length ? `<button type="button" id="dd-dom-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add domain</button>` : ""}
+                  ${
+                    this._openDropdown === "domains" && remDomains.length
+                      ? `
+                      <div class="chips" style="padding-top:4px;border-top:1px solid var(--divider-color,rgba(127,127,127,0.18));width:100%">
+                        ${remDomains
+                          .map(
+                            (dom) => `<button type="button" class="btn-secondary" style="font-family:monospace;padding:4px 10px" data-add-dom="${this._esc(dom)}">+ ${this._esc(dom)}</button>`
+                          )
+                          .join("")}
+                      </div>
+                    `
+                      : ""
+                  }
                 </div>
-                ${
-                  this._openDropdown === "domains"
-                    ? `
-                    <div class="dropdown" style="padding:8px;display:flex;flex-wrap:wrap;gap:6px">
-                      ${remDomains
-                        .map(
-                          (dom) => `<button type="button" class="btn-secondary" style="font-family:monospace;padding:4px 10px" data-add-dom="${this._esc(dom)}">+ ${this._esc(dom)}</button>`
-                        )
-                        .join("")}
-                    </div>
-                  `
-                    : ""
-                }
               </div>
 
               <div class="grid2">
@@ -1176,8 +1222,19 @@ class WattologySettingsCard extends HTMLElement {
 
     root.getElementById("dd-phase-btn")?.addEventListener("click", () => {
       this._openDropdown = this._openDropdown === "phases" ? null : "phases";
+      this._sensorSearch = "";
       this._render();
+      root.getElementById("dd-phase-search")?.focus();
     });
+    const psInp = root.getElementById("dd-phase-search");
+    if (psInp) {
+      psInp.addEventListener("input", (e) => {
+        this._sensorSearch = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("dd-phase-search");
+        if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); }
+      });
+    }
     root.querySelectorAll("[data-add-phase]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this._topoDraft.phase_sensors.push(btn.dataset.addPhase);
@@ -1201,8 +1258,19 @@ class WattologySettingsCard extends HTMLElement {
 
     root.getElementById("dd-circ-btn")?.addEventListener("click", () => {
       this._openDropdown = this._openDropdown === "circuits" ? null : "circuits";
+      this._sensorSearch = "";
       this._render();
+      root.getElementById("dd-circ-search")?.focus();
     });
+    const csInp = root.getElementById("dd-circ-search");
+    if (csInp) {
+      csInp.addEventListener("input", (e) => {
+        this._sensorSearch = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("dd-circ-search");
+        if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); }
+      });
+    }
     root.querySelectorAll("[data-add-circ]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cid = btn.dataset.addCirc;

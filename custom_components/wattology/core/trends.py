@@ -425,9 +425,20 @@ def render_long_term_energy_svg(
         fill = "#38bdf8" if is_partial else "#3b82f6"
         opacity = "0.55" if is_partial else "0.88"
         els.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{fill}" opacity="{opacity}"/>')
+        temp_y: float | None = None
+        if m.get("avg_temp") is not None:
+            temp_y = pad_t + ch - ((float(m["avg_temp"]) - t_lo) / (t_hi - t_lo)) * ch
+            temp_pts.append((cx, temp_y))
         if n <= 16:
+            lbl_y = by - 4.0
+            # Avoid overlapping the temperature curve/dot at the same column
+            if temp_y is not None and abs(lbl_y - temp_y) < 13.0:
+                if bh >= 22.0 and (by + 14.0 - temp_y) > 9.0:
+                    lbl_y = by + 13.0
+                else:
+                    lbl_y = max(pad_t + 8.0, min(by - 4.0, temp_y - 11.0))
             els.append(
-                f'<text class="bar-lbl" x="{cx:.1f}" y="{by - 4:.1f}" text-anchor="middle" '
+                f'<text class="bar-lbl" x="{cx:.1f}" y="{lbl_y:.1f}" text-anchor="middle" '
                 f'font-family="system-ui,-apple-system,sans-serif" font-size="10">{kwh:.0f}</text>'
             )
         lbl = m["label"] + ("*" if is_partial else "")
@@ -436,9 +447,6 @@ def render_long_term_energy_svg(
                 f'<text class="axis" x="{cx:.1f}" y="{pad_t + ch + 18:.1f}" text-anchor="middle" '
                 f'font-family="system-ui,-apple-system,sans-serif" font-size="11">{html.escape(lbl)}</text>'
             )
-        if m.get("avg_temp") is not None:
-            ty = pad_t + ch - ((float(m["avg_temp"]) - t_lo) / (t_hi - t_lo)) * ch
-            temp_pts.append((cx, ty))
 
     # Smooth outside temperature curve
     if len(temp_pts) >= 2:

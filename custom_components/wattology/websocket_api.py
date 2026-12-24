@@ -149,6 +149,24 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             "updated_at": model.get("updated_at"),
         }
 
+    # Build group member previews so Settings rows can disambiguate duplicates & show group contents
+    group_member_preview: dict[str, str] = {}
+    if isinstance(model, dict):
+        states_by_id = {}
+        if hass is not None and getattr(hass, "states", None) is not None:
+            for st in hass.states.async_all():
+                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+                if eid:
+                    attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+                    states_by_id[eid] = str((attrs or {}).get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ").title())
+        for f in model.get("features") or []:
+            members = [str(m) for m in (f.get("members") or []) if m]
+            if len(members) > 1:
+                gkey = str(f.get("name") or members[0])
+                names = [states_by_id.get(m, m) for m in members]
+                preview = ", ".join(names[:3]) + (f", +{len(names) - 3} more" if len(names) > 3 else "")
+                group_member_preview[gkey] = preview
+
     raw_groups = _build_override_groups(hass, coord, overrides)
     rooms_out: list[dict[str, Any]] = []
     for room_name, items in raw_groups.items():
@@ -158,6 +176,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                 {
                     "key": it["key"],
                     "name": it["label"].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
+                    "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
                     "override": float(it["override"]) if it.get("override") is not None else None,
                 }

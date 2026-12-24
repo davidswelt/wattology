@@ -1076,6 +1076,8 @@ def discover_entity_ids(
         if domain not in domains:
             continue
         attrs = st.get("attributes") or {}
+        if attrs.get("wattology_role"):
+            continue  # skip Wattology's own entities (e.g. Show AC Phases switch)
         if (isinstance(attrs.get("entity_id"), list) and attrs.get("entity_id")) or (
             isinstance(attrs.get("group_entities"), list) and attrs.get("group_entities")
         ):

@@ -371,7 +371,9 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
             "topology_description": topo.get("description"),
             "total_sensor": model.get("total_sensor"),
             "dependent_channels": len(model.get("phase_sensors") or []) or (1 if model.get("total_sensor") else 0),
-            "active_features": len(model.get("features") or []),
+            "active_features": sum(
+                1 for f in (model.get("features") or []) if float(f.get("watts_total") or 0.0) >= 1.0
+            ),
             "updated_at": model.get("updated_at"),
             "test_r2": tot_m.get("r2"),
             "test_mae_w": tot_m.get("mae_w"),
