@@ -177,7 +177,7 @@ class WattologySettingsCard extends HTMLElement {
       const ents = res.stats?.history_entities || 0;
       const rows = res.stats?.history_rows || 0;
       this._showToast(
-        `Downloaded anonymized replay bundle (${kb} KB · ${ents} entities · ${rows.toLocaleString()} history rows).`
+        `Downloaded anonymized bug report (${kb} KB · ${ents} entities · ${rows.toLocaleString()} history rows). Post it to https://groups.google.com/g/wattology-beta or attach it to a GitHub issue (if you have repo access).`
       );
     } catch (err) {
       this._exporting = false;
@@ -924,7 +924,7 @@ class WattologySettingsCard extends HTMLElement {
                   </ul>
                 </div>
                 <div class="privacy-warn">
-                  <strong>Heads up:</strong> Timestamps and on/off activity patterns remain in the snapshot so we can reproduce your power curve. Only share this file with people you trust to help debug Wattology.
+                  <strong>Heads up:</strong> Timestamps and on/off activity patterns remain in the snapshot so we can reproduce your power curve. Only share this file with people you trust to help debug Wattology. To report a bug, post it to the <a href="https://groups.google.com/g/wattology-beta" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:600">wattology-beta mailing list</a> or attach it to a GitHub issue (if you have repository access).
                 </div>
                 <div class="modal-actions">
                   <button type="button" id="export-cancel" class="btn-secondary">Cancel</button>

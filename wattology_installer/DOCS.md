@@ -17,6 +17,13 @@ When a new beta release is published, Home Assistant will show an **Update** not
 2. Click **Start** to copy the new integration files into `custom_components/wattology`.
 3. **Restart Home Assistant**.
 
+## Reporting Bugs & Feedback
+
+If you run into an issue or inaccurate estimates:
+
+1. In the Wattology dashboard, open **Settings** and click **⬇ Export Debug Snapshot** (downloads an anonymized `.json.gz` file with your power history and fitted topology/model — no entity names, room names, or GPS).
+2. Post the file and a brief description on the **[wattology-beta mailing list](https://groups.google.com/g/wattology-beta)**, or attach it to a **GitHub issue** (if you have access to the private repository).
+
 ## Options
 
 | Option | Default | Description |
