@@ -10,6 +10,7 @@ class WattologySettingsCard extends HTMLElement {
     this._saving = false;
     this._relearning = false;
     this._exporting = false;
+    this._confirmExport = false;
     this._error = null;
     this._toast = null;
     this._screen = "main"; // "main" | "topology"
@@ -22,8 +23,9 @@ class WattologySettingsCard extends HTMLElement {
     this._sensorSearch = "";
     this._pollTimer = null;
     this._onDocKeyDown = (e) => {
-      if (e.key === "Escape" && this._openDropdown) {
+      if (e.key === "Escape" && (this._openDropdown || this._confirmExport)) {
         this._openDropdown = null;
+        this._confirmExport = false;
         this._render();
       }
     };
@@ -621,6 +623,47 @@ class WattologySettingsCard extends HTMLElement {
           max-height: 220px;
           overflow-y: auto;
         }
+        .modal-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 999;
+          background: rgba(0,0,0,0.55);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 16px;
+        }
+        .modal-box {
+          width: 100%;
+          max-width: 500px;
+          background: var(--ha-card-background, var(--card-background-color, #fff));
+          color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, rgba(127,127,127,0.3));
+          border-radius: 14px;
+          box-shadow: 0 16px 40px rgba(0,0,0,0.35);
+          padding: 18px 20px;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .modal-title { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+        .modal-sec-hdr { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--secondary-text-color); margin-bottom: 4px; }
+        .modal-list { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.5; }
+        .modal-list li { margin-bottom: 3px; }
+        .privacy-warn {
+          font-size: 12.5px;
+          line-height: 1.45;
+          padding: 10px 12px;
+          border-radius: 8px;
+          background: rgba(255, 152, 0, 0.12);
+          border: 1px solid rgba(255, 152, 0, 0.35);
+        }
+        .modal-actions {
+          display: flex;
+          justify-content: flex-end;
+          gap: 8px;
+          margin-top: 4px;
+        }
         .dd-item {
           width: 100%;
           display: flex;
@@ -847,7 +890,7 @@ class WattologySettingsCard extends HTMLElement {
 
             <div class="footer">
               <div class="btn-row">
-                <button type="button" id="export-replay" class="btn-secondary" ${this._exporting ? "disabled" : ""} title="Download an anonymized .json.gz snapshot of states &amp; history for bug reports or regression tests (no names or GPS)">
+                <button type="button" id="export-replay" class="btn-secondary" ${this._exporting ? "disabled" : ""} title="Download an anonymized .json.gz snapshot of states, history, and fitted topology/model for bug reports (no names or GPS)">
                   ${this._exporting ? "⏳ Exporting…" : "⬇ Export Debug Snapshot"}
                 </button>
                 <span class="muted" id="ov-count-label">
@@ -861,6 +904,35 @@ class WattologySettingsCard extends HTMLElement {
               </div>
             </div>
           </div>
+          ${this._confirmExport ? `
+            <div class="modal-backdrop" id="export-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+              <div class="modal-box">
+                <div class="modal-title" id="export-modal-title">⚠️ Privacy Notice — Export Bug Report</div>
+                <div>
+                  <div class="modal-sec-hdr">Included in the file (.json.gz)</div>
+                  <ul class="modal-list">
+                    <li>Anonymized entity states, area/device groupings, and power history</li>
+                    <li>Fitted meter topology, channel verification, regression metrics (R²/MAE), and learned wattage model</li>
+                    <li>Wattology settings (meter roles, clamped overrides) and Home Assistant timezone/currency</li>
+                  </ul>
+                </div>
+                <div>
+                  <div class="modal-sec-hdr">Removed / Anonymized</div>
+                  <ul class="modal-list">
+                    <li>All real entity IDs, device IDs, friendly names, and room/area names (replaced with aliases like <code>light.ent_001</code>, <code>Area 01</code>)</li>
+                    <li>GPS coordinates (latitude/longitude), IP addresses, tokens, and unrelated attributes</li>
+                  </ul>
+                </div>
+                <div class="privacy-warn">
+                  <strong>Heads up:</strong> Timestamps and on/off activity patterns remain in the snapshot so we can reproduce your power curve. Only share this file with people you trust to help debug Wattology.
+                </div>
+                <div class="modal-actions">
+                  <button type="button" id="export-cancel" class="btn-secondary">Cancel</button>
+                  <button type="button" id="export-confirm" class="btn-primary">Download Snapshot</button>
+                </div>
+              </div>
+            </div>
+          ` : ""}
         </div>
       `;
 
@@ -1119,7 +1191,25 @@ class WattologySettingsCard extends HTMLElement {
     root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
     root.getElementById("relearn-btn")?.addEventListener("click", () => this._saveOverrides(true));
     root.getElementById("save-ov")?.addEventListener("click", () => this._saveOverrides(false));
-    root.getElementById("export-replay")?.addEventListener("click", () => this._exportReplayBundle());
+    root.getElementById("export-replay")?.addEventListener("click", () => {
+      if (this._exporting) return;
+      this._confirmExport = true;
+      this._render();
+    });
+    root.getElementById("export-cancel")?.addEventListener("click", () => {
+      this._confirmExport = false;
+      this._render();
+    });
+    root.getElementById("export-modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target && e.target.id === "export-modal-backdrop") {
+        this._confirmExport = false;
+        this._render();
+      }
+    });
+    root.getElementById("export-confirm")?.addEventListener("click", () => {
+      this._confirmExport = false;
+      this._exportReplayBundle();
+    });
 
     const filterInp = root.getElementById("filter-inp");
     if (filterInp) {

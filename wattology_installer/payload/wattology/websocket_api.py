@@ -387,12 +387,20 @@ def async_register_websocket_commands(hass: Any) -> None:
             inner = NativeHAInterface(hass, snapshot, history_fn=coord._history_fn)
             rec = RecordingHAInterface(inner)
             est = PowerEstimator(ha=rec, store=MemoryModelStore())
+            fitted_model: dict[str, Any] | None = None
+            fit_error: str | None = None
             try:
-                est.fit(cfg, now=now_utc)
+                fitted_model = est.fit(cfg, now=now_utc)
             except Exception as exc:
+                fit_error = str(exc)
                 # Still export whatever states/history were read before failing so failures are debuggable!
                 _LOGGER.debug("Replay bundle capture fit raised (still exporting reads): %s", exc)
-            return rec.to_bundle(fit_config=cfg, now=now_utc)
+            return rec.to_bundle(
+                fit_config=cfg,
+                now=now_utc,
+                fitted_model=fitted_model or coord.model,
+                fit_error=fit_error,
+            )
 
         try:
             raw_bundle = await coord._async_run_recorder_job(_capture_sync)

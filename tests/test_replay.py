@@ -106,7 +106,12 @@ class TestReplayBundle(unittest.TestCase):
         rec_ha = RecordingHAInterface(_FakeHomeHA(states, area_map, device_map, hist))
         orig_model = PowerEstimator(ha=rec_ha, store=MemoryModelStore()).fit(cfg, now=now)
 
-        raw_bundle = rec_ha.to_bundle(fit_config=cfg, now=now)
+        raw_bundle = rec_ha.to_bundle(
+            fit_config=cfg,
+            now=now,
+            fitted_model=orig_model,
+            fit_error="test error on light.alice_bedroom_lamp in Alice Master Bedroom",
+        )
         # Unrelated attributes and GPS coordinates are never recorded
         raw_str = json.dumps(raw_bundle)
         self.assertNotIn("secret_attr", raw_str)
@@ -118,6 +123,18 @@ class TestReplayBundle(unittest.TestCase):
         anon_str = json.dumps(anon_bundle)
         for pii in ("davids_clamp", "alice_bedroom", "bob_kitchen", "Master Bedroom", "Gourmet Kitchen", "real_device_uuid_123", "David Total"):
             self.assertNotIn(pii, anon_str)
+
+        # Fitted topology & model are included, anonymized with the same entity IDs as states/history
+        fm = anon_bundle["fitted_model"]
+        self.assertEqual(fm["meter_topology"]["topology"], orig_model["meter_topology"]["topology"])
+        self.assertAlmostEqual(fm["baseline_total"], orig_model["baseline_total"], delta=0.01)
+        self.assertEqual(len(fm["features"]), len(orig_model["features"]))
+        self.assertIn(fm["total_sensor"], anon_bundle["history"])
+        for ps in fm["phase_sensors"]:
+            self.assertIn(ps, anon_bundle["history"])
+        self.assertIn("fit_error", anon_bundle)
+        self.assertNotIn("alice_bedroom", anon_bundle["fit_error"])
+        self.assertNotIn("Master Bedroom", anon_bundle["fit_error"])
 
         with tempfile.TemporaryDirectory() as tmp:
             gz_path = save_replay_bundle(anon_bundle, Path(tmp) / "beta_home.json.gz")

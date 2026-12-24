@@ -13,13 +13,15 @@ import copy
 import datetime as dt
 import gzip
 import json
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
 from .backends import FitConfig, HAInterface
 
-REPLAY_SCHEMA_VERSION = 1
+REPLAY_SCHEMA_VERSION = 2
+_ENTITY_ID_RE = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
 
 # Strictly the attributes Wattology reads during topology detection & model fitting
 _KEEP_STATE_ATTRS = frozenset({
@@ -123,8 +125,10 @@ class RecordingHAInterface(HAInterface):
         *,
         fit_config: FitConfig | dict[str, Any] | None = None,
         now: dt.datetime | None = None,
+        fitted_model: dict[str, Any] | None = None,
+        fit_error: str | None = None,
     ) -> dict[str, Any]:
-        """Serialize all recorded reads into a self-contained replay bundle dict."""
+        """Serialize all recorded reads (plus optional fitted topology/model) into a replay bundle."""
         known_eids = {s["entity_id"] for s in self.recorded_states if s.get("entity_id")}
         known_eids.update(self.recorded_history.keys())
 
@@ -134,7 +138,7 @@ class RecordingHAInterface(HAInterface):
         elif isinstance(fit_config, dict):
             cfg_dict = copy.deepcopy(fit_config)
 
-        return {
+        bundle: dict[str, Any] = {
             "schema_version": REPLAY_SCHEMA_VERSION,
             "anonymized": False,
             "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -148,6 +152,11 @@ class RecordingHAInterface(HAInterface):
             "linked_groups": copy.deepcopy(self.recorded_linked_groups),
             "history": copy.deepcopy(self.recorded_history),
         }
+        if fitted_model is not None:
+            bundle["fitted_model"] = copy.deepcopy(fitted_model)
+        if fit_error:
+            bundle["fit_error"] = str(fit_error)
+        return bundle
 
 
 def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
@@ -166,8 +175,12 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
 
     def _map_eid(raw: str) -> str:
         s = str(raw or "").strip()
-        if not s or s.lower() in ("auto", "none") or s.startswith("virtual:"):
+        if not s or s.lower() in ("auto", "none"):
             return s
+        if s.startswith("virtual:"):
+            parts = s.split(":")
+            mapped = [_map_eid(p) if "." in p else p for p in parts]
+            return ":".join(mapped)
         if s not in eid_map:
             dom = s.split(".", 1)[0] if "." in s else "entity"
             domain_counters[dom] = domain_counters.get(dom, 0) + 1
@@ -271,7 +284,53 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
         if k not in ("latitude", "longitude")
     }
 
-    return {
+    def _redact_text(text: str) -> str:
+        out = _ENTITY_ID_RE.sub(lambda m: _map_eid(m.group(0)), text)
+        for real_area in sorted(area_alias.keys(), key=len, reverse=True):
+            if real_area and real_area != "Unassigned":
+                out = out.replace(real_area, area_alias[real_area])
+        return out
+
+    def _anonymize_model_obj(obj: Any, parent_key: str = "") -> Any:
+        if isinstance(obj, dict):
+            if parent_key in ("circuit_areas", "member_areas"):
+                return {_map_eid(str(k)): _map_area(str(v)) for k, v in obj.items()}
+            res: dict[str, Any] = {}
+            for k, v in obj.items():
+                sk = str(k)
+                new_k = _map_eid(sk) if (sk in eid_map or sk.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(sk)) else sk
+                if sk == "area" and isinstance(v, str):
+                    res[new_k] = _map_area(v)
+                elif sk == "friendly_name" and isinstance(v, str):
+                    eid_ref = obj.get("entity_id") or obj.get("name") or ""
+                    if isinstance(eid_ref, str) and eid_ref:
+                        mapped_ref = _map_eid(eid_ref)
+                        dom = mapped_ref.split(".", 1)[0].replace("_", " ").title()
+                        num = mapped_ref.split("_")[-1]
+                        res[new_k] = f"{dom} {num}"
+                    else:
+                        res[new_k] = "Entity"
+                elif sk in ("description", "reason", "note", "error") and isinstance(v, str):
+                    res[new_k] = _redact_text(v)
+                elif sk == "name" and isinstance(v, str):
+                    if v in eid_map or _ENTITY_ID_RE.fullmatch(v):
+                        res[new_k] = _map_eid(v)
+                    else:
+                        res[new_k] = _redact_text(v)
+                else:
+                    res[new_k] = _anonymize_model_obj(v, parent_key=sk)
+            return res
+        if isinstance(obj, list):
+            return [_anonymize_model_obj(item, parent_key=parent_key) for item in obj]
+        if isinstance(obj, str):
+            if obj in eid_map or obj.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(obj):
+                return _map_eid(obj)
+            if obj in area_alias:
+                return area_alias[obj]
+            return obj
+        return copy.deepcopy(obj)
+
+    out_bundle: dict[str, Any] = {
         "schema_version": REPLAY_SCHEMA_VERSION,
         "anonymized": True,
         "recorded_at": bundle.get("recorded_at"),
@@ -285,6 +344,11 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
         "linked_groups": anon_linked,
         "history": anon_history,
     }
+    if isinstance(bundle.get("fitted_model"), dict):
+        out_bundle["fitted_model"] = _anonymize_model_obj(bundle["fitted_model"])
+    if bundle.get("fit_error"):
+        out_bundle["fit_error"] = _redact_text(str(bundle["fit_error"]))
+    return out_bundle
 
 
 def serialize_replay_bundle_gzip(bundle: dict[str, Any]) -> bytes:
