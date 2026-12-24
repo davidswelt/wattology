@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Wattology (Zero-Config Setup)",
+        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, hybrid, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
+        "data": {}
+      },
+      "reconfigure": {
+        "title": "Meter & Model Settings",
+        "description": "{topology_overview}",
+        "data": {
+          "total_sensor": "Whole-house total power sensor",
+          "phase_sensors": "Phase or circuit power sensors",
+          "domains": "Tracked controllable domains",
+          "kwh_rate": "Electricity tariff (per kWh)",
+          "reset_to_detected": "Reset & re-detect topology (re-populates detected meters; keeps device overrides)"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Wattology is already configured.",
+      "reconfigure_successful": "Wattology meter & model settings updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Override Device Power Consumption",
+        "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their inferred values. Leave a box blank (or clear an existing number) to use the inferred wattage.\n\n**Current overrides:**\n{current_overrides}"
+      }
+    }
+  }
+}

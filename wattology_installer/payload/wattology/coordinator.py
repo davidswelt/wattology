@@ -1,0 +1,717 @@
+"""DataUpdateCoordinator for Wattology: persisted startup, background refits, live cache, and cold-start safety."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+from typing import Any, Callable
+
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_interval,
+)
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+from .const import (
+    CONF_CIRCUIT_SENSORS,
+    CONF_DEVICE_OVERRIDES,
+    CONF_DIMMER_GAMMA,
+    CONF_DOMAINS,
+    CONF_HALF_LIFE_HOURS,
+    CONF_HOURS,
+    CONF_KWH_RATE,
+    CONF_PHASE_SENSORS,
+    CONF_REFIT_INTERVAL_HOURS,
+    CONF_TOTAL_SENSOR,
+    DEFAULT_DIMMER_GAMMA,
+    DEFAULT_DOMAINS,
+    DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_HOURS,
+    DEFAULT_PHASE_SENSORS,
+    DEFAULT_REFIT_INTERVAL_HOURS,
+    DEFAULT_TOTAL_SENSOR,
+    DOMAIN,
+)
+from .core.audit import (
+    build_ai_audit_prompt,
+    build_rate_lookup_prompt,
+    discover_ha_kwh_rate,
+    parse_rate_from_llm_response,
+)
+from .core.backends import FitConfig, PowerEstimator
+from .core.model import estimate_current_room_power
+from .core.trends import build_long_term_trend, render_long_term_energy_svg
+from .ha_native import (
+    BufferedModelStore,
+    NativeHAInterface,
+    create_ha_store,
+    fetch_monthly_long_term_stats,
+    find_companion_energy_sensor,
+    snapshot_ha_context,
+    state_obj_to_dict,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Manages periodic background NNLS fitting, `.storage` persistence, and cached live inference."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: Any,
+        *,
+        store: Any | None = None,
+        history_fn: Any | None = None,
+        stats_fn: Any | None = None,
+        fetch_temps: bool = True,
+    ) -> None:
+        self.entry = entry
+        self._store = store or create_ha_store(hass, entry.entry_id)
+        self._history_fn = history_fn
+        self._stats_fn = stats_fn
+        self._fetch_temps = fetch_temps
+        self.model: dict[str, Any] | None = None
+        self.last_audit: dict[str, Any] | None = None
+        self.audit_running: bool = False
+        self.audit_updated_at: str | None = None
+        self.long_term_trend: dict[str, Any] | None = None
+        self.long_term_svg: bytes | None = None
+        self.long_term_updated_at: dt.datetime | None = None
+        self.status: str = "initializing"
+        self.last_error: str | None = None
+
+        # Centralized live-state tracking & cache (1 listener instead of N per sensor)
+        self._live_rooms_cache: dict[str, Any] | None = None
+        self._live_listeners: list[Callable[[dict[str, Any] | None], None]] = []
+        self._energy_reset_listeners: list[Callable[[], None]] = []
+        self._unsub_state_listener: Any = None
+        self._unsub_energy_timer: Any = None
+        self._unsub_warmup_retry: Any = None
+        self._tracked_ids: set[str] = set()
+        self.show_ac_phases: bool = False
+
+        refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
+        super().__init__(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=dt.timedelta(hours=refit_h) if refit_h > 0.0 else None,
+        )
+
+    def _get_opt(self, key: str, default: Any) -> Any:
+        opts = getattr(self.entry, "options", None) or {}
+        data = getattr(self.entry, "data", None) or {}
+        if key in opts:
+            return opts[key]
+        if key in data:
+            return data[key]
+        return default
+
+    async def _async_run_recorder_job(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run DB-touching work on HA's recorder executor when available (avoids frame warnings)."""
+        try:
+            from homeassistant.components.recorder import get_instance
+
+            rec = get_instance(self.hass)
+            if rec is not None and hasattr(rec, "async_add_executor_job"):
+                return await rec.async_add_executor_job(func, *args)
+        except Exception:
+            pass
+        return await self.hass.async_add_executor_job(func, *args)
+
+    def build_fit_config(self) -> FitConfig:
+        """Build a `FitConfig` from zero-conf defaults + any user options."""
+        tot_str = str(self._get_opt(CONF_TOTAL_SENSOR, DEFAULT_TOTAL_SENSOR) or DEFAULT_TOTAL_SENSOR)
+        raw_phases = self._get_opt(CONF_PHASE_SENSORS, DEFAULT_PHASE_SENSORS)
+        if isinstance(raw_phases, list):
+            clean_p = [str(x).strip() for x in raw_phases if str(x).strip()]
+            if clean_p:
+                phase_str = ",".join(clean_p)
+            else:
+                # Empty list only forces single-meter ("none") when total_sensor is explicitly chosen
+                phase_str = "none" if tot_str.lower() != "auto" else "auto"
+        else:
+            phase_str = str(raw_phases or DEFAULT_PHASE_SENSORS)
+
+        raw_domains = self._get_opt(CONF_DOMAINS, DEFAULT_DOMAINS)
+        if isinstance(raw_domains, list):
+            clean_d = [str(x).strip() for x in raw_domains if str(x).strip()]
+            domains_str = ",".join(clean_d) if clean_d else DEFAULT_DOMAINS
+        else:
+            domains_str = str(raw_domains or DEFAULT_DOMAINS)
+
+        raw_ov = self._get_opt(CONF_DEVICE_OVERRIDES, {}) or {}
+        clean_ov = (
+            {str(k): float(v) for k, v in raw_ov.items() if v is not None and float(v) >= 0.0}
+            if isinstance(raw_ov, dict)
+            else {}
+        )
+
+        raw_circuits = self._get_opt(CONF_CIRCUIT_SENSORS, None)
+        clean_circuits: dict[str, list[str]] | None = None
+        if isinstance(raw_circuits, dict) and raw_circuits:
+            clean_circuits = {
+                str(c).strip(): [str(p).strip() for p in (ps or []) if str(p).strip()]
+                for c, ps in raw_circuits.items()
+                if str(c).strip()
+            }
+
+        return FitConfig(
+            total_sensor=tot_str,
+            phase_sensors=phase_str,
+            circuit_sensors=clean_circuits,
+            hours=DEFAULT_HOURS,
+            domains=domains_str,
+            half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
+            dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
+            regression="delta",
+            device_overrides=clean_ov or None,
+        )
+
+    async def async_load_persisted(self) -> bool:
+        """Load a previously fitted model from HA `.storage` so sensors work immediately at boot."""
+        try:
+            saved = await self._store.async_load()
+        except Exception as exc:
+            _LOGGER.warning("Could not load persisted Wattology model: %s", exc)
+            return False
+        if isinstance(saved, dict) and "features" in saved:
+            self.model = saved
+            lt_saved = saved.get("_long_term_trend")
+            if isinstance(lt_saved, dict) and lt_saved.get("months"):
+                self.long_term_trend = lt_saved
+                try:
+                    self.long_term_svg = render_long_term_energy_svg(lt_saved)
+                    self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                except Exception:
+                    pass
+            audit_saved = saved.get("_last_audit")
+            if isinstance(audit_saved, dict) and "findings" in audit_saved:
+                self.last_audit = audit_saved
+                self.audit_updated_at = saved.get("_audit_updated_at")
+            self.status = "ready"
+            self._refresh_live_subscription()
+            self.data = self._build_payload()
+            return True
+        self.status = "warming_up"
+        self.data = self._build_payload()
+        return False
+
+    def _build_payload(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "last_error": self.last_error,
+            "model": self.model,
+            "audit": self.last_audit,
+            "audit_running": self.audit_running,
+            "long_term_trend": self.long_term_trend,
+        }
+
+    async def async_save_model(self) -> None:
+        """Persist current `self.model` to HA `.storage`."""
+        if isinstance(self.model, dict):
+            await self._store.async_save(self.model)
+
+    def _schedule_warmup_retry(self, delay_seconds: float = 900.0) -> None:
+        """Schedule a one-shot retry when cold-start has insufficient history yet."""
+        if self._unsub_warmup_retry is not None:
+            return
+        try:
+            from homeassistant.helpers.event import async_call_later
+
+            @callback
+            def _on_retry(_now: Any) -> None:
+                self._unsub_warmup_retry = None
+                if self.model is None:
+                    self.hass.async_create_task(self.async_request_refresh())
+
+            self._unsub_warmup_retry = async_call_later(self.hass, delay_seconds, _on_retry)
+        except Exception:
+            pass
+
+    async def _async_compute_long_term(
+        self,
+        snapshot: dict[str, Any],
+        total_sensor: str,
+        phase_sensors: list[str] | None = None,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        if not total_sensor:
+            return None
+        real_phases = [p for p in (phase_sensors or []) if p and not str(p).startswith("virtual:")]
+        is_virtual_total = total_sensor.startswith("virtual:")
+        if is_virtual_total and not real_phases:
+            return None
+
+        if is_virtual_total:
+            stat_ids = list(real_phases)
+            energy_sensor = None
+        else:
+            energy_sensor = find_companion_energy_sensor(
+                snapshot.get("states") or [],
+                total_sensor,
+                snapshot.get("device_map") or {},
+            )
+            stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
+
+        # 1. Recorder DB query runs strictly on the recorder executor
+        if self._stats_fn is not None:
+            stats_map = await self._async_run_recorder_job(self._stats_fn, self.hass, stat_ids)
+        else:
+            stats_map = await self._async_run_recorder_job(fetch_monthly_long_term_stats, self.hass, stat_ids)
+
+        if is_virtual_total:
+            # Sum monthly mean power across phases for no-total-sensor setups
+            by_start: dict[float, float] = {}
+            for ps in real_phases:
+                for row in stats_map.get(ps) or []:
+                    st_val = row.get("start")
+                    m_val = row.get("mean")
+                    if st_val is not None and m_val is not None:
+                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val)
+            power_rows = [{"start": k, "mean": v} for k, v in sorted(by_start.items())]
+            energy_rows = None
+        else:
+            power_rows = stats_map.get(total_sensor) or []
+            energy_rows = stats_map.get(energy_sensor) if energy_sensor else None
+
+        if not power_rows and not energy_rows:
+            return None
+
+        # 2. Optional Open-Meteo network fetch & SVG rendering run on the general executor (not recorder!)
+        def _build_svg() -> tuple[dict[str, Any], bytes]:
+            trend = build_long_term_trend(
+                power_rows,
+                energy_rows,
+                ha_config=snapshot.get("ha_config"),
+                fetch_temps=self._fetch_temps,
+            )
+            return trend, render_long_term_energy_svg(trend)
+
+        return await self.hass.async_add_executor_job(_build_svg)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Run a non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
+        self.status = "learning"
+        self.async_set_updated_data(self._build_payload())
+
+        snapshot = snapshot_ha_context(self.hass)
+        cfg = self.build_fit_config()
+        prev_model = self.model if isinstance(self.model, dict) else {}
+
+        def _fit_sync() -> dict[str, Any]:
+            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+            buf = BufferedModelStore(self.model)
+            est = PowerEstimator(ha=ha, store=buf, log_cb=lambda m: _LOGGER.debug("%s", m))
+            return est.fit(cfg)
+
+        try:
+            new_model = await self._async_run_recorder_job(_fit_sync)
+        except ValueError as exc:
+            # Cold-start or sparse history: keep existing model (if any) and auto-retry later
+            self.last_error = str(exc)
+            self.status = "ready" if self.model is not None else "warming_up"
+            if self.model is None:
+                self._schedule_warmup_retry()
+            _LOGGER.info("Wattology waiting for more history: %s", exc)
+            return self._build_payload()
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.status = "error" if self.model is None else "ready"
+            _LOGGER.warning("Wattology refit failed: %s", exc)
+            return self._build_payload()
+
+        if self._unsub_warmup_retry is not None:
+            try:
+                self._unsub_warmup_retry()
+            except Exception:
+                pass
+            self._unsub_warmup_retry = None
+
+        # Preserve persisted audit report, cached tariff rate, and dashboard version across refits
+        for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
+            if carry_key in prev_model and carry_key not in new_model:
+                new_model[carry_key] = prev_model[carry_key]
+
+        self.model = new_model
+        self.status = "ready"
+        self.last_error = None
+        self._live_rooms_cache = None
+        self._refresh_live_subscription()
+        # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
+        try:
+            tot_s = str(new_model.get("total_sensor") or "")
+            ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
+            lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
+            if lt is not None:
+                self.long_term_trend, self.long_term_svg = lt
+                self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                new_model["_long_term_trend"] = self.long_term_trend
+        except Exception as exc:
+            _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
+
+        try:
+            await self._store.async_save(new_model)
+        except Exception as exc:
+            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
+
+        # Send a concise HA persistent notification summarizing what was learned
+        await self._async_notify_model_learned(new_model)
+
+        return self._build_payload()
+
+    async def _async_notify_model_learned(self, model: dict[str, Any]) -> None:
+        """Post a user-friendly HA notification summarizing recognized meters and learned loads."""
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return
+        try:
+            topo = model.get("meter_topology") or {}
+            topo_desc = str(topo.get("description") or topo.get("topology") or "Unknown meter")
+            total_s = str(model.get("total_sensor") or "")
+            phases = [str(p) for p in (model.get("phase_sensors") or []) if p]
+            feats = [f for f in (model.get("features") or []) if float(f.get("watts_total") or 0.0) >= 1.0]
+            areas = sorted({str(f.get("area") or "Unassigned") for f in feats})
+            fit = model.get("fit") or {}
+            tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
+            r2 = tot_m.get("r2")
+            mae = tot_m.get("mae_w")
+            base_w = float(model.get("baseline_total") or 0.0)
+
+            lines = [
+                f"**Meter:** {topo_desc}",
+                f"**Total sensor:** `{total_s}`" if total_s else "",
+                f"**Channels ({len(phases)}):** " + ", ".join(f"`{p}`" for p in phases) if phases else "",
+                f"**Estimated loads:** {len(feats)} controllable loads across {len(areas)} rooms (Baseline: {base_w:.0f} W)",
+            ]
+            if r2 is not None and mae is not None:
+                lines.append(f"**Accuracy:** R² = {float(r2):.2f}, ±{float(mae):.0f} W MAE")
+            msg = "\n".join(line for line in lines if line)
+            await services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "Wattology: Power Loads Learned",
+                    "message": msg,
+                    "notification_id": f"{DOMAIN}_learn_loads",
+                },
+            )
+        except Exception as exc:
+            _LOGGER.debug("Could not post Wattology learn notification: %s", exc)
+
+    def get_ai_task_entity_id(self) -> str | None:
+        """Return the first available `ai_task.*` entity_id configured in Home Assistant, or None."""
+        if self.hass is None or getattr(self.hass, "states", None) is None:
+            return None
+        try:
+            for st in self.hass.states.async_all():
+                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+                if not eid.startswith("ai_task."):
+                    continue
+                val = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else "")).lower()
+                if val != "unavailable":
+                    return eid
+        except Exception:
+            return None
+        return None
+
+    async def async_run_audit(self) -> dict[str, Any] | None:
+        """Run a deterministic energy audit + native HA `ai_task` coaching report."""
+        if self.model is None or self.audit_running:
+            return None
+        ai_ent = self.get_ai_task_entity_id()
+        if not ai_ent:
+            _LOGGER.warning("Cannot run AI Audit: no available ai_task.* entity configured.")
+            return None
+
+        self.audit_running = True
+        self.async_set_updated_data(self._build_payload())
+
+        snapshot = snapshot_ha_context(self.hass)
+        hours = DEFAULT_HOURS
+        kwh_raw = float(self._get_opt(CONF_KWH_RATE, 0.0) or 0.0)
+        kwh_rate: float | None = kwh_raw if kwh_raw > 0.0 else None
+        rate_source: str | None = "user_override" if kwh_rate is not None else None
+
+        # Check HA's Energy Dashboard preferences + tariff sensors before asking the LLM
+        energy_prefs: dict[str, Any] | None = None
+        if kwh_rate is None:
+            try:
+                from homeassistant.components.energy.data import async_get_manager
+
+                mgr = await async_get_manager(self.hass)
+                if mgr is not None and isinstance(mgr.data, dict):
+                    energy_prefs = mgr.data
+            except Exception:
+                pass
+            states_by_id = {str(s.get("entity_id") or ""): s for s in (snapshot.get("states") or [])}
+            ha_rate = discover_ha_kwh_rate(states_by_id, energy_prefs)
+            if ha_rate is not None:
+                kwh_rate, rate_source = ha_rate
+
+        # If no HA tariff is configured, use cached or freshly LLM-estimated local $/kWh
+        services = getattr(self.hass, "services", None)
+        if kwh_rate is None and isinstance(self.model, dict):
+            cached = self.model.get("_cached_kwh_rate")
+            if isinstance(cached, dict) and cached.get("rate"):
+                try:
+                    cached_ts = dt.datetime.fromisoformat(str(cached.get("updated_at") or ""))
+                    if (dt.datetime.now(dt.timezone.utc) - cached_ts).days < 30:
+                        kwh_rate = float(cached["rate"])
+                        rate_source = "llm_estimated"
+                except Exception:
+                    pass
+
+        if kwh_rate is None and services is not None and hasattr(services, "async_call"):
+            try:
+                rate_prompt = build_rate_lookup_prompt(snapshot.get("ha_config"))
+                rate_resp = await services.async_call(
+                    "ai_task",
+                    "generate_data",
+                    {
+                        "entity_id": ai_ent,
+                        "task_name": "Wattology Local Electricity Rate",
+                        "instructions": rate_prompt,
+                    },
+                    blocking=True,
+                    return_response=True,
+                )
+                raw_txt = (
+                    str(rate_resp.get("data") or rate_resp.get("text") or "")
+                    if isinstance(rate_resp, dict)
+                    else str(rate_resp or "")
+                )
+                parsed_rate = parse_rate_from_llm_response(raw_txt)
+                if parsed_rate is not None:
+                    kwh_rate = parsed_rate
+                    rate_source = "llm_estimated"
+                    if isinstance(self.model, dict):
+                        self.model["_cached_kwh_rate"] = {
+                            "rate": parsed_rate,
+                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        }
+            except Exception as exc:
+                _LOGGER.debug("LLM electricity rate lookup skipped: %s", exc)
+
+        def _audit_sync() -> dict[str, Any]:
+            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+            buf = BufferedModelStore(self.model)
+            est = PowerEstimator(ha=ha, store=buf)
+            return est.run_audit(
+                model=self.model,
+                hours=hours,
+                kwh_rate=kwh_rate,
+                rate_source=rate_source,
+                energy_prefs=energy_prefs,
+                use_ai=False,
+            )
+
+        try:
+            audit = await self._async_run_recorder_job(_audit_sync)
+            prompt = build_ai_audit_prompt(audit)
+            ai_advice = ""
+            if services is not None and hasattr(services, "async_call"):
+                resp = await services.async_call(
+                    "ai_task",
+                    "generate_data",
+                    {
+                        "entity_id": ai_ent,
+                        "task_name": "Wattology Energy Audit",
+                        "instructions": prompt,
+                    },
+                    blocking=True,
+                    return_response=True,
+                )
+                if isinstance(resp, dict):
+                    ai_advice = str(resp.get("data") or resp.get("text") or "").strip()
+                elif resp is not None:
+                    ai_advice = str(resp).strip()
+            audit["ai_task_entity"] = ai_ent
+            if ai_advice:
+                audit["ai_advice"] = ai_advice
+
+            self.last_audit = audit
+            self.audit_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
+            if isinstance(self.model, dict):
+                self.model["_last_audit"] = self.last_audit
+                self.model["_audit_updated_at"] = self.audit_updated_at
+                try:
+                    await self._store.async_save(self.model)
+                except Exception:
+                    pass
+                await self._async_notify_audit_complete(self.last_audit)
+            return self.last_audit
+        except Exception as exc:
+            _LOGGER.warning("Wattology AI energy audit failed: %s", exc)
+            return None
+        finally:
+            self.audit_running = False
+            self.async_set_updated_data(self._build_payload())
+
+    async def _async_notify_audit_complete(self, audit: dict[str, Any]) -> None:
+        """Post a concise HA notification with the AI Energy Audit report."""
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return
+        try:
+            ai_advice = str(audit.get("ai_advice") or "").strip()
+            if ai_advice:
+                msg = ai_advice
+            else:
+                findings = audit.get("findings") or []
+                sym = str((audit.get("location") or {}).get("currency_symbol") or "$")
+                if not findings:
+                    msg = "No notable energy waste detected in recent history."
+                else:
+                    lines = [f"Found **{len(findings)}** potential energy savings opportunities:"]
+                    for f in findings[:5]:
+                        s_yr = f.get("potential_savings_year")
+                        k_yr = f.get("potential_kwh_year")
+                        tail = f" (~{sym}{float(s_yr):.0f}/yr, {float(k_yr):.0f} kWh/yr)" if s_yr and k_yr else ""
+                        lines.append(f"- {f.get('summary') or f.get('entity')}{tail}")
+                    msg = "\n".join(lines)
+            await services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "Wattology: AI Energy Audit Complete",
+                    "message": msg,
+                    "notification_id": f"{DOMAIN}_energy_audit",
+                },
+            )
+        except Exception as exc:
+            _LOGGER.debug("Could not post Wattology audit notification: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Centralized live state tracking, caching, and cumulative energy hooks
+    # ------------------------------------------------------------------
+    def async_add_live_listener(
+        self, listener: Callable[[dict[str, Any] | None], None]
+    ) -> Callable[[], None]:
+        """Subscribe a live power/energy sensor to centralized state ticks."""
+        self._live_listeners.append(listener)
+        self._refresh_live_subscription()
+
+        @callback
+        def _unsub() -> None:
+            if listener in self._live_listeners:
+                self._live_listeners.remove(listener)
+
+        return _unsub
+
+    def async_add_energy_reset_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        """Subscribe a cumulative kWh sensor to Reset Cumulative Energy events."""
+        self._energy_reset_listeners.append(listener)
+
+        @callback
+        def _unsub() -> None:
+            if listener in self._energy_reset_listeners:
+                self._energy_reset_listeners.remove(listener)
+
+        return _unsub
+
+    @callback
+    def async_reset_cumulative_energy(self) -> None:
+        """Reset all native Wattology cumulative kWh sensors to 0.0."""
+        for listener in list(self._energy_reset_listeners):
+            listener()
+
+    @callback
+    def async_shutdown_listeners(self) -> None:
+        """Clean up centralized state and timer listeners on unload."""
+        if self._unsub_state_listener is not None:
+            self._unsub_state_listener()
+            self._unsub_state_listener = None
+        if self._unsub_energy_timer is not None:
+            self._unsub_energy_timer()
+            self._unsub_energy_timer = None
+        if self._unsub_warmup_retry is not None:
+            self._unsub_warmup_retry()
+            self._unsub_warmup_retry = None
+        self._tracked_ids.clear()
+
+    @callback
+    def _refresh_live_subscription(self) -> None:
+        if self.hass is None:
+            return
+        new_ids = self.get_tracked_entity_ids()
+        if new_ids != self._tracked_ids or self._unsub_state_listener is None:
+            if self._unsub_state_listener is not None:
+                self._unsub_state_listener()
+                self._unsub_state_listener = None
+            self._tracked_ids = set(new_ids)
+            if new_ids:
+                try:
+                    self._unsub_state_listener = async_track_state_change_event(
+                        self.hass, sorted(new_ids), self._on_live_tick
+                    )
+                except Exception:
+                    pass
+        if self._unsub_energy_timer is None and self.model is not None:
+            try:
+                self._unsub_energy_timer = async_track_time_interval(
+                    self.hass, self._on_live_tick, dt.timedelta(seconds=60)
+                )
+            except Exception:
+                pass
+
+    @callback
+    def _on_live_tick(self, _event_or_now: Any = None) -> None:
+        self._live_rooms_cache = None
+        live = self.compute_live_rooms(force=True)
+        for listener in list(self._live_listeners):
+            listener(live)
+
+    def get_tracked_entity_ids(self) -> set[str]:
+        """Return all entity_ids whose live state changes affect room power estimates."""
+        if not self.model:
+            return set()
+        tracked: set[str] = set()
+        tot = str(self.model.get("total_sensor") or "")
+        if tot and not tot.startswith("virtual:"):
+            tracked.add(tot)
+        for mc in self.model.get("metered_consumers") or []:
+            eid = str(mc.get("entity_id") or "")
+            if eid:
+                tracked.add(eid)
+        for cid in self.model.get("monitored_circuits") or []:
+            eid = str(cid or "")
+            if eid and not eid.startswith("virtual:"):
+                tracked.add(eid)
+        for feat in self.model.get("features") or []:
+            for m in feat.get("members") or []:
+                tracked.add(str(m))
+        for ov_key in (self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}).keys():
+            if "." in str(ov_key):
+                tracked.add(str(ov_key))
+        return tracked
+
+    def compute_live_rooms(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Compute current live room power (W) using O(|tracked|) `hass.states.get()` with caching."""
+        if not self.model:
+            return None
+        if not force and self._live_rooms_cache is not None:
+            return self._live_rooms_cache
+
+        tracked = self.get_tracked_entity_ids()
+        states_by_id: dict[str, dict[str, Any]] = {}
+        get_fn = getattr(self.hass.states, "get", None)
+        if callable(get_fn) and tracked:
+            for eid in tracked:
+                st = get_fn(eid)
+                if st is not None:
+                    states_by_id[eid] = state_obj_to_dict(st)
+        else:
+            for s in self.hass.states.async_all():
+                eid = str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else ""))
+                if not tracked or eid in tracked:
+                    states_by_id[eid] = state_obj_to_dict(s)
+
+        overrides = self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}
+        self._live_rooms_cache = estimate_current_room_power(
+            self.model, states_by_id, device_overrides=overrides
+        )
+        return self._live_rooms_cache

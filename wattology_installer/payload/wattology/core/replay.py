@@ -1,0 +1,372 @@
+"""Privacy-safe Record, Anonymize, and Replay layer for Wattology (`HAInterface`).
+
+Captures strictly the exact states, registry maps, and recorder history rows
+read by `PowerEstimator.fit()` (nothing more), optionally anonymizes all entity
+IDs, device IDs, friendly names, and room names while preserving physics & group
+structure, and replays any saved `.json` / `.json.gz` bundle deterministically
+in offline regression tests.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import gzip
+import json
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable
+
+from .backends import FitConfig, HAInterface
+
+REPLAY_SCHEMA_VERSION = 1
+
+# Strictly the attributes Wattology reads during topology detection & model fitting
+_KEEP_STATE_ATTRS = frozenset({
+    "device_class",
+    "unit_of_measurement",
+    "friendly_name",
+    "entity_id",
+    "group_entities",
+    "supported_color_modes",
+    "brightness",
+    "wattology_role",
+})
+
+_KEEP_HISTORY_ATTRS = frozenset({
+    "unit_of_measurement",
+    "brightness",
+})
+
+
+def _trim_state(st: dict[str, Any]) -> dict[str, Any]:
+    attrs = st.get("attributes") or {}
+    kept_attrs = {k: copy.deepcopy(v) for k, v in attrs.items() if k in _KEEP_STATE_ATTRS}
+    return {
+        "entity_id": str(st.get("entity_id") or ""),
+        "state": str(st.get("state") or ""),
+        "last_changed": str(st.get("last_changed") or st.get("last_updated") or ""),
+        "attributes": kept_attrs,
+    }
+
+
+def _trim_history_row(row: dict[str, Any]) -> dict[str, Any]:
+    attrs = row.get("attributes") or {}
+    kept_attrs = {k: v for k, v in attrs.items() if k in _KEEP_HISTORY_ATTRS and v is not None}
+    out: dict[str, Any] = {
+        "state": str(row.get("state") or ""),
+        "last_changed": str(row.get("last_changed") or row.get("last_updated") or ""),
+    }
+    if kept_attrs:
+        out["attributes"] = kept_attrs
+    return out
+
+
+class RecordingHAInterface(HAInterface):
+    """Transparent `HAInterface` decorator that records only what `PowerEstimator` reads."""
+
+    def __init__(self, inner: HAInterface) -> None:
+        self._inner = inner
+        self.recorded_states: list[dict[str, Any]] = []
+        self.recorded_area_map: dict[str, str] = {}
+        self.recorded_device_map: dict[str, str] = {}
+        self.recorded_linked_groups: list[list[str]] = []
+        self.recorded_history: dict[str, list[dict[str, Any]]] = {}
+        self.recorded_config: dict[str, Any] = {}
+        self.history_window: tuple[str, str] | None = None
+
+    def get_states(self) -> list[dict[str, Any]]:
+        states = self._inner.get_states()
+        self.recorded_states = [_trim_state(s) for s in states]
+        return states
+
+    def get_area_map(self) -> dict[str, str]:
+        amap = self._inner.get_area_map()
+        self.recorded_area_map = {str(k): str(v) for k, v in amap.items()}
+        return amap
+
+    def get_device_map(self) -> dict[str, str]:
+        dmap = self._inner.get_device_map()
+        self.recorded_device_map = {str(k): str(v) for k, v in dmap.items()}
+        return dmap
+
+    def get_config(self) -> dict[str, Any]:
+        cfg = self._inner.get_config()
+        # Omit GPS coordinates from recorded config
+        self.recorded_config = {
+            k: v for k, v in (cfg or {}).items() if k not in ("latitude", "longitude")
+        }
+        return cfg
+
+    def get_linked_automation_groups(self, states: list[dict[str, Any]]) -> list[list[str]]:
+        groups = self._inner.get_linked_automation_groups(states)
+        self.recorded_linked_groups = [[str(e) for e in g] for g in groups]
+        return groups
+
+    def get_history(
+        self,
+        entity_ids: list[str],
+        start: dt.datetime,
+        end: dt.datetime,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        res = self._inner.get_history(entity_ids, start, end, progress_cb=progress_cb)
+        self.history_window = (start.isoformat(), end.isoformat())
+        for eid in entity_ids:
+            rows = res.get(eid) or []
+            if rows or eid not in self.recorded_history:
+                self.recorded_history[str(eid)] = [_trim_history_row(r) for r in rows]
+        return res
+
+    def to_bundle(
+        self,
+        *,
+        fit_config: FitConfig | dict[str, Any] | None = None,
+        now: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Serialize all recorded reads into a self-contained replay bundle dict."""
+        known_eids = {s["entity_id"] for s in self.recorded_states if s.get("entity_id")}
+        known_eids.update(self.recorded_history.keys())
+
+        cfg_dict: dict[str, Any] | None = None
+        if isinstance(fit_config, FitConfig):
+            cfg_dict = asdict(fit_config)
+        elif isinstance(fit_config, dict):
+            cfg_dict = copy.deepcopy(fit_config)
+
+        return {
+            "schema_version": REPLAY_SCHEMA_VERSION,
+            "anonymized": False,
+            "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "now": (now or dt.datetime.now(dt.timezone.utc)).isoformat(),
+            "history_window": list(self.history_window) if self.history_window else None,
+            "fit_config": cfg_dict,
+            "ha_config": copy.deepcopy(self.recorded_config),
+            "states": copy.deepcopy(self.recorded_states),
+            "area_map": {k: v for k, v in self.recorded_area_map.items() if k in known_eids},
+            "device_map": {k: v for k, v in self.recorded_device_map.items() if k in known_eids},
+            "linked_groups": copy.deepcopy(self.recorded_linked_groups),
+            "history": copy.deepcopy(self.recorded_history),
+        }
+
+
+def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically strip all personal entity IDs, room names, device IDs, and friendly names.
+
+    Preserves domain prefixes (`sensor.*`, `light.*`, `switch.*`, etc.), group
+    memberships (`entity_id`, `group_entities`, `linked_groups`), `device_id`
+    groupings, `device_class`, `unit_of_measurement`, `supported_color_modes`,
+    `brightness`, timestamps, and all numeric/state history values so topology
+    detection and NNLS fitting replay identically.
+    """
+    eid_map: dict[str, str] = {}
+    domain_counters: dict[str, int] = {}
+    dev_map: dict[str, str] = {}
+    area_alias: dict[str, str] = {}
+
+    def _map_eid(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s or s.lower() in ("auto", "none") or s.startswith("virtual:"):
+            return s
+        if s not in eid_map:
+            dom = s.split(".", 1)[0] if "." in s else "entity"
+            domain_counters[dom] = domain_counters.get(dom, 0) + 1
+            eid_map[s] = f"{dom}.ent_{domain_counters[dom]:03d}"
+        return eid_map[s]
+
+    def _map_dev(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        if s not in dev_map:
+            dev_map[s] = f"dev_{len(dev_map) + 1:03d}"
+        return dev_map[s]
+
+    def _map_area(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s or s == "Unassigned":
+            return "Unassigned"
+        if s not in area_alias:
+            area_alias[s] = f"Area {len(area_alias) + 1:02d}"
+        return area_alias[s]
+
+    # Seed aliases in deterministic sorted order
+    all_eids: set[str] = set()
+    for st in bundle.get("states") or []:
+        if st.get("entity_id"):
+            all_eids.add(str(st["entity_id"]))
+        attrs = st.get("attributes") or {}
+        for gk in ("entity_id", "group_entities"):
+            members = attrs.get(gk)
+            if isinstance(members, list):
+                all_eids.update(str(m) for m in members if isinstance(m, str))
+    all_eids.update(str(k) for k in (bundle.get("history") or {}).keys())
+    all_eids.update(str(k) for k in (bundle.get("area_map") or {}).keys())
+    all_eids.update(str(k) for k in (bundle.get("device_map") or {}).keys())
+    for grp in bundle.get("linked_groups") or []:
+        all_eids.update(str(m) for m in grp)
+    for eid in sorted(all_eids):
+        _map_eid(eid)
+
+    for did in sorted(set(str(v) for v in (bundle.get("device_map") or {}).values() if v)):
+        _map_dev(did)
+    for aname in sorted(set(str(v) for v in (bundle.get("area_map") or {}).values() if v)):
+        _map_area(aname)
+
+    anon_states: list[dict[str, Any]] = []
+    for st in bundle.get("states") or []:
+        new_eid = _map_eid(st.get("entity_id", ""))
+        attrs = dict(st.get("attributes") or {})
+        new_attrs: dict[str, Any] = {}
+        for k, v in attrs.items():
+            if k == "friendly_name":
+                dom = new_eid.split(".", 1)[0].replace("_", " ").title()
+                num = new_eid.split("_")[-1]
+                new_attrs[k] = f"{dom} {num}"
+            elif k in ("entity_id", "group_entities") and isinstance(v, list):
+                new_attrs[k] = [_map_eid(m) for m in v if isinstance(m, str)]
+            elif k in _KEEP_STATE_ATTRS:
+                new_attrs[k] = copy.deepcopy(v)
+        anon_states.append({
+            "entity_id": new_eid,
+            "state": str(st.get("state") or ""),
+            "last_changed": str(st.get("last_changed") or ""),
+            "attributes": new_attrs,
+        })
+
+    anon_area_map = {_map_eid(k): _map_area(v) for k, v in (bundle.get("area_map") or {}).items()}
+    anon_device_map = {_map_eid(k): _map_dev(v) for k, v in (bundle.get("device_map") or {}).items()}
+    anon_linked = [[_map_eid(m) for m in g] for g in (bundle.get("linked_groups") or [])]
+    anon_history = {
+        _map_eid(k): copy.deepcopy(rows) for k, rows in (bundle.get("history") or {}).items()
+    }
+
+    anon_cfg: dict[str, Any] | None = None
+    if isinstance(bundle.get("fit_config"), dict):
+        anon_cfg = copy.deepcopy(bundle["fit_config"])
+        if anon_cfg.get("total_sensor"):
+            anon_cfg["total_sensor"] = _map_eid(anon_cfg["total_sensor"])
+        ph_raw = str(anon_cfg.get("phase_sensors") or "")
+        if ph_raw and ph_raw.lower() not in ("auto", "none"):
+            anon_cfg["phase_sensors"] = ",".join(_map_eid(x) for x in ph_raw.split(",") if x.strip())
+        ms_raw = str(anon_cfg.get("metered_sensors") or "")
+        if ms_raw and ms_raw.lower() not in ("auto", "none"):
+            anon_cfg["metered_sensors"] = ",".join(_map_eid(x) for x in ms_raw.split(",") if x.strip())
+        if isinstance(anon_cfg.get("circuit_sensors"), dict):
+            anon_cfg["circuit_sensors"] = {
+                _map_eid(c): [_map_eid(p) for p in (ps or [])]
+                for c, ps in anon_cfg["circuit_sensors"].items()
+            }
+        if isinstance(anon_cfg.get("device_overrides"), dict):
+            anon_cfg["device_overrides"] = {
+                _map_eid(k): v for k, v in anon_cfg["device_overrides"].items() if "." in str(k)
+            }
+        if anon_cfg.get("areas"):
+            anon_cfg["areas"] = ",".join(_map_area(a.strip()) for a in str(anon_cfg["areas"]).split(",") if a.strip())
+        anon_cfg["ai_task_entity"] = ""
+
+    anon_ha_cfg = {
+        k: v
+        for k, v in (bundle.get("ha_config") or {}).items()
+        if k not in ("latitude", "longitude")
+    }
+
+    return {
+        "schema_version": REPLAY_SCHEMA_VERSION,
+        "anonymized": True,
+        "recorded_at": bundle.get("recorded_at"),
+        "now": bundle.get("now"),
+        "history_window": bundle.get("history_window"),
+        "fit_config": anon_cfg,
+        "ha_config": anon_ha_cfg,
+        "states": anon_states,
+        "area_map": anon_area_map,
+        "device_map": anon_device_map,
+        "linked_groups": anon_linked,
+        "history": anon_history,
+    }
+
+
+def serialize_replay_bundle_gzip(bundle: dict[str, Any]) -> bytes:
+    """Serialize a replay bundle dict to compact gzipped UTF-8 JSON bytes."""
+    raw = json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return gzip.compress(raw, compresslevel=6)
+
+
+def save_replay_bundle(bundle: dict[str, Any], path: str | Path) -> Path:
+    """Write a replay bundle to `.json` or `.json.gz`."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if str(p).lower().endswith(".gz"):
+        p.write_bytes(serialize_replay_bundle_gzip(bundle))
+    else:
+        p.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+    return p
+
+
+def load_replay_bundle(path: str | Path) -> dict[str, Any]:
+    """Load a replay bundle from `.json` or `.json.gz`."""
+    p = Path(path)
+    raw_bytes = p.read_bytes()
+    if raw_bytes[:2] == b"\x1f\x8b" or str(p).lower().endswith(".gz"):
+        text = gzip.decompress(raw_bytes).decode("utf-8")
+    else:
+        text = raw_bytes.decode("utf-8")
+    return json.loads(text)
+
+
+class ReplayHAInterface(HAInterface):
+    """Offline `HAInterface` backed by a serialized replay bundle for deterministic tests."""
+
+    def __init__(self, bundle: dict[str, Any]) -> None:
+        self.bundle = bundle
+        self._states = list(bundle.get("states") or [])
+        self._area_map = dict(bundle.get("area_map") or {})
+        self._device_map = dict(bundle.get("device_map") or {})
+        self._linked_groups = [list(g) for g in (bundle.get("linked_groups") or [])]
+        self._history = dict(bundle.get("history") or {})
+        self._ha_config = dict(bundle.get("ha_config") or {})
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "ReplayHAInterface":
+        return cls(load_replay_bundle(path))
+
+    def get_fit_config(self) -> FitConfig:
+        raw = self.bundle.get("fit_config")
+        if isinstance(raw, dict):
+            valid_fields = {f for f in FitConfig.__dataclass_fields__}
+            return FitConfig(**{k: v for k, v in raw.items() if k in valid_fields})
+        return FitConfig()
+
+    def get_now(self) -> dt.datetime | None:
+        raw = self.bundle.get("now")
+        if not raw:
+            return None
+        try:
+            return dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    def get_states(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._states)
+
+    def get_area_map(self) -> dict[str, str]:
+        return dict(self._area_map)
+
+    def get_device_map(self) -> dict[str, str]:
+        return dict(self._device_map)
+
+    def get_config(self) -> dict[str, Any]:
+        return dict(self._ha_config)
+
+    def get_linked_automation_groups(self, states: list[dict[str, Any]]) -> list[list[str]]:
+        return [list(g) for g in self._linked_groups]
+
+    def get_history(
+        self,
+        entity_ids: list[str],
+        start: dt.datetime,
+        end: dt.datetime,
+        progress_cb: Callable[[int, int, bool], None] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return {eid: copy.deepcopy(self._history.get(eid, [])) for eid in entity_ids}

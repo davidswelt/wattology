@@ -1,0 +1,21 @@
+name: Wattology Installer
+version: "0.1.0"
+slug: wattology_installer
+description: Installs and updates the Wattology custom integration in Home Assistant.
+url: https://github.com/davidswelt/wattology
+arch:
+  - aarch64
+  - amd64
+  - armhf
+  - armv7
+  - i386
+init: false
+startup: once
+boot: manual
+homeassistant_api: true
+map:
+  - homeassistant_config:rw
+options:
+  auto_restart: false
+schema:
+  auto_restart: bool
