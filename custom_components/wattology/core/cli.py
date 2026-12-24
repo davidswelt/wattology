@@ -126,6 +126,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional path to save the structured energy audit JSON",
     )
+    p.add_argument(
+        "--record-bundle",
+        default="",
+        help="Record all HA states/registries/history read during fit into a replay bundle (.json or .json.gz)",
+    )
+    p.add_argument(
+        "--anonymize",
+        action="store_true",
+        help="Anonymize all entity IDs, device IDs, friendly names, and room names when writing --record-bundle",
+    )
+    p.add_argument(
+        "--replay-bundle",
+        default="",
+        help="Replay a saved .json / .json.gz bundle completely offline (no HA URL/token required)",
+    )
     return p
 
 
@@ -166,12 +181,35 @@ def main(argv: list[str] | None = None) -> int:
         print("\nTip: toggle each listed device on/off independently for ~35 seconds, then re-run Wattology to separate colinear groups.")
         return 0
 
+    if args.replay_bundle:
+        from .replay import ReplayHAInterface
+
+        replay_ha = ReplayHAInterface.from_file(args.replay_bundle)
+        estimator = PowerEstimator(ha=replay_ha, store=store, log_cb=lambda msg: print(msg, flush=True))
+        cfg = replay_ha.get_fit_config()
+        cfg.fresh_start = True
+        model = estimator.fit(cfg, now=replay_ha.get_now())
+        Path(args.yaml_output).write_text(generate_room_yaml(model), encoding="utf-8")
+        print(
+            f"Replayed {args.replay_bundle}: topology={model['meter_topology']['topology']}, "
+            f"features={len(model['features'])}, baseline={model['baseline_total']:.0f} W"
+        )
+        return 0
+
     if not args.token:
         print("Error: set HA_TOKEN environment variable or pass --token.", file=sys.stderr)
         return 2
 
     client = HomeAssistantClient(args.url, args.token, verify_ssl=not args.insecure)
-    ha = RestHAInterface(client)
+    raw_ha = RestHAInterface(client)
+    recorder_ha = None
+    if args.record_bundle:
+        from .replay import RecordingHAInterface
+
+        recorder_ha = RecordingHAInterface(raw_ha)
+        ha: Any = recorder_ha
+    else:
+        ha = raw_ha
     estimator = PowerEstimator(ha=ha, store=store, log_cb=lambda msg: print(msg, flush=True))
 
     if args.show_rooms:
@@ -252,6 +290,18 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+    if recorder_ha is not None and args.record_bundle:
+        from .replay import anonymize_recording, save_replay_bundle
+
+        bundle = recorder_ha.to_bundle(fit_config=cfg)
+        if args.anonymize:
+            bundle = anonymize_recording(bundle)
+        out_p = save_replay_bundle(bundle, args.record_bundle)
+        print(
+            f"Saved {'anonymized ' if args.anonymize else ''}replay bundle to {out_p} "
+            f"({out_p.stat().st_size / 1024:.1f} KB)"
+        )
 
     Path(args.yaml_output).write_text(generate_room_yaml(model), encoding="utf-8")
 

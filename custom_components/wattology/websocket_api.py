@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import datetime as dt
 import logging
 from typing import Any
 
@@ -342,8 +344,65 @@ def async_register_websocket_commands(hass: Any) -> None:
         }
         connection.send_result(msg["id"], payload)
 
+    @websocket_api.websocket_command({vol.Required("type"): "wattology/export_replay_bundle"})
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_export_replay_bundle(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        """Record strictly what `PowerEstimator.fit()` reads, anonymize it, and return `.json.gz`."""
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is None:
+            connection.send_error(msg["id"], "not_found", "Wattology coordinator not found")
+            return
+        from .core.backends import MemoryModelStore, PowerEstimator
+        from .core.replay import (
+            RecordingHAInterface,
+            anonymize_recording,
+            serialize_replay_bundle_gzip,
+        )
+        from .ha_native import NativeHAInterface
+
+        snapshot = snapshot_ha_context(hass)
+        cfg = coord.build_fit_config()
+        cfg.fresh_start = True
+        now_utc = dt.datetime.now(dt.timezone.utc)
+
+        def _capture_sync() -> dict[str, Any]:
+            inner = NativeHAInterface(hass, snapshot, history_fn=coord._history_fn)
+            rec = RecordingHAInterface(inner)
+            est = PowerEstimator(ha=rec, store=MemoryModelStore())
+            try:
+                est.fit(cfg, now=now_utc)
+            except Exception as exc:
+                # Still export whatever states/history were read before failing so failures are debuggable!
+                _LOGGER.debug("Replay bundle capture fit raised (still exporting reads): %s", exc)
+            return rec.to_bundle(fit_config=cfg, now=now_utc)
+
+        try:
+            raw_bundle = await coord._async_run_recorder_job(_capture_sync)
+            anon_bundle = await hass.async_add_executor_job(anonymize_recording, raw_bundle)
+            gz_bytes = await hass.async_add_executor_job(serialize_replay_bundle_gzip, anon_bundle)
+            hist_rows = sum(len(v) for v in (anon_bundle.get("history") or {}).values())
+            fname = f"wattology-replay-{now_utc.strftime('%Y%m%d-%H%M')}.json.gz"
+            connection.send_result(
+                msg["id"],
+                {
+                    "filename": fname,
+                    "content_b64": base64.b64encode(gz_bytes).decode("ascii"),
+                    "stats": {
+                        "states": len(anon_bundle.get("states") or []),
+                        "history_entities": len(anon_bundle.get("history") or {}),
+                        "history_rows": hist_rows,
+                        "bytes_gz": len(gz_bytes),
+                    },
+                },
+            )
+        except Exception as exc:
+            _LOGGER.warning("Failed to export Wattology replay bundle: %s", exc)
+            connection.send_error(msg["id"], "export_failed", str(exc))
+
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
     websocket_api.async_register_command(hass, ws_reset_topology)
+    websocket_api.async_register_command(hass, ws_export_replay_bundle)
     hass.data[f"{DOMAIN}_ws_registered"] = True

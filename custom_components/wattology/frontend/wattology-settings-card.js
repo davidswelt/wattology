@@ -9,6 +9,7 @@ class WattologySettingsCard extends HTMLElement {
     this._loading = true;
     this._saving = false;
     this._relearning = false;
+    this._exporting = false;
     this._error = null;
     this._toast = null;
     this._screen = "main"; // "main" | "topology"
@@ -118,6 +119,39 @@ class WattologySettingsCard extends HTMLElement {
       if (low.endsWith(suf)) return lbl;
     }
     return `Phase ${idx + 1}`;
+  }
+
+  async _exportReplayBundle() {
+    if (!this._hass || this._exporting) return;
+    this._exporting = true;
+    this._error = null;
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: "wattology/export_replay_bundle" });
+      const bin = atob(res.content_b64 || "");
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/gzip" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "wattology-replay.json.gz";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      this._exporting = false;
+      const kb = ((res.stats?.bytes_gz || bytes.length) / 1024).toFixed(1);
+      const ents = res.stats?.history_entities || 0;
+      const rows = res.stats?.history_rows || 0;
+      this._showToast(
+        `Downloaded anonymized replay bundle (${kb} KB · ${ents} entities · ${rows.toLocaleString()} history rows).`
+      );
+    } catch (err) {
+      this._exporting = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
   }
 
   _showToast(msg) {
@@ -763,8 +797,13 @@ class WattologySettingsCard extends HTMLElement {
             </div>
 
             <div class="footer">
-              <div class="muted" id="ov-count-label">
-                ${ovCount} device${ovCount === 1 ? "" : "s"} clamped${this._dirtyOverrides ? " · unsaved changes" : ""}
+              <div class="btn-row">
+                <button type="button" id="export-replay" class="btn-secondary" ${this._exporting ? "disabled" : ""} title="Download anonymized states &amp; history bundle for beta debugging / regression tests">
+                  ${this._exporting ? "⏳ Exporting…" : "⬇ Export Replay Bundle"}
+                </button>
+                <span class="muted" id="ov-count-label">
+                  ${ovCount} device${ovCount === 1 ? "" : "s"} clamped${this._dirtyOverrides ? " · unsaved changes" : ""}
+                </span>
               </div>
               <div class="btn-row">
                 <button type="button" id="save-ov" class="btn-primary" ${this._saving ? "disabled" : ""}>
@@ -1030,6 +1069,7 @@ class WattologySettingsCard extends HTMLElement {
     root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
     root.getElementById("relearn-btn")?.addEventListener("click", () => this._saveOverrides(true));
     root.getElementById("save-ov")?.addEventListener("click", () => this._saveOverrides(false));
+    root.getElementById("export-replay")?.addEventListener("click", () => this._exportReplayBundle());
 
     const filterInp = root.getElementById("filter-inp");
     if (filterInp) {

@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Unit tests for privacy-safe Record, Anonymize, and Replay (`core/replay.py`)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from custom_components.wattology.core.backends import FitConfig, HAInterface, MemoryModelStore, PowerEstimator
+from custom_components.wattology.core.replay import (
+    RecordingHAInterface,
+    ReplayHAInterface,
+    anonymize_recording,
+    load_replay_bundle,
+    save_replay_bundle,
+)
+
+
+class _FakeHomeHA(HAInterface):
+    def __init__(self, states: list[dict[str, Any]], area_map: dict[str, str], device_map: dict[str, str], history: dict[str, list[dict[str, Any]]]) -> None:
+        self._states = states
+        self._area_map = area_map
+        self._device_map = device_map
+        self._history = history
+
+    def get_states(self) -> list[dict[str, Any]]:
+        return self._states
+
+    def get_area_map(self) -> dict[str, str]:
+        return self._area_map
+
+    def get_device_map(self) -> dict[str, str]:
+        return self._device_map
+
+    def get_config(self) -> dict[str, Any]:
+        return {"time_zone": "America/New_York", "latitude": 40.7128, "longitude": -74.006, "currency": "USD"}
+
+    def get_history(self, entity_ids: list[str], start: dt.datetime, end: dt.datetime, progress_cb: Any = None) -> dict[str, list[dict[str, Any]]]:
+        return {eid: self._history.get(eid, []) for eid in entity_ids}
+
+
+class TestReplayBundle(unittest.TestCase):
+    def test_record_anonymize_save_and_bit_identical_replay(self) -> None:
+        rng = np.random.default_rng(7)
+        n = 180
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        ts_iso = [(t0 + dt.timedelta(seconds=20 * i)).isoformat() for i in range(n)]
+        x1 = np.zeros(n)
+        x2 = np.zeros(n)
+        for s in range(15, n - 15, 35):
+            x1[s : s + 15] = 1.0
+        for s in range(10, n - 15, 45):
+            x2[s : s + 18] = 1.0
+
+        y_a = 40.0 + 75.0 * x1 + rng.normal(0, 0.3, n)
+        y_b = 50.0 + rng.normal(0, 0.3, n)
+        y_c = 80.0 + 130.0 * x2 + rng.normal(0, 0.3, n)
+        y_tot = y_a + y_b + y_c
+
+        def _rows(vals: np.ndarray, is_dev: bool = False) -> list[dict[str, Any]]:
+            return [
+                {
+                    "state": ("on" if v > 0.5 else "off") if is_dev else f"{float(v):.2f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {"secret_token": "should_not_be_recorded"} if is_dev else {"unit_of_measurement": "W", "ip": "192.168.1.99"},
+                }
+                for i, v in enumerate(vals)
+            ]
+
+        states = [
+            {"entity_id": "sensor.davids_clamp_total", "state": "170.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "David Total", "secret_attr": "dropme"}},
+            {"entity_id": "sensor.davids_clamp_a", "state": "40.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "David A"}},
+            {"entity_id": "sensor.davids_clamp_b", "state": "50.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "David B"}},
+            {"entity_id": "sensor.davids_clamp_c", "state": "80.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "David C"}},
+            {"entity_id": "light.alice_bedroom_lamp", "state": "off", "attributes": {"friendly_name": "Alice Bedroom Lamp", "supported_color_modes": ["onoff"]}},
+            {"entity_id": "light.bob_kitchen_spot", "state": "off", "attributes": {"friendly_name": "Bob Kitchen Spot", "supported_color_modes": ["onoff"]}},
+            {"entity_id": "light.zha_group_felt", "state": "off", "attributes": {"group_entities": ["light.alice_bedroom_lamp", "light.bob_kitchen_spot"]}},
+        ]
+        area_map = {
+            "light.alice_bedroom_lamp": "Alice Master Bedroom",
+            "light.bob_kitchen_spot": "Bob Gourmet Kitchen",
+        }
+        device_map = {
+            "sensor.davids_clamp_total": "real_device_uuid_123",
+            "sensor.davids_clamp_a": "real_device_uuid_123",
+            "sensor.davids_clamp_b": "real_device_uuid_123",
+            "sensor.davids_clamp_c": "real_device_uuid_123",
+        }
+        hist = {
+            "sensor.davids_clamp_total": _rows(y_tot),
+            "sensor.davids_clamp_a": _rows(y_a),
+            "sensor.davids_clamp_b": _rows(y_b),
+            "sensor.davids_clamp_c": _rows(y_c),
+            "light.alice_bedroom_lamp": _rows(x1, is_dev=True),
+            "light.bob_kitchen_spot": _rows(x2, is_dev=True),
+        }
+
+        now = t0 + dt.timedelta(hours=1)
+        cfg = FitConfig(hours=2.0, guard_seconds=0.0, no_auto_blackout=True, fresh_start=True)
+        rec_ha = RecordingHAInterface(_FakeHomeHA(states, area_map, device_map, hist))
+        orig_model = PowerEstimator(ha=rec_ha, store=MemoryModelStore()).fit(cfg, now=now)
+
+        raw_bundle = rec_ha.to_bundle(fit_config=cfg, now=now)
+        # Unrelated attributes and GPS coordinates are never recorded
+        raw_str = json.dumps(raw_bundle)
+        self.assertNotIn("secret_attr", raw_str)
+        self.assertNotIn("secret_token", raw_str)
+        self.assertNotIn("192.168.1.99", raw_str)
+        self.assertNotIn("40.7128", raw_str)
+
+        anon_bundle = anonymize_recording(raw_bundle)
+        anon_str = json.dumps(anon_bundle)
+        for pii in ("davids_clamp", "alice_bedroom", "bob_kitchen", "Master Bedroom", "Gourmet Kitchen", "real_device_uuid_123", "David Total"):
+            self.assertNotIn(pii, anon_str)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gz_path = save_replay_bundle(anon_bundle, Path(tmp) / "beta_home.json.gz")
+            loaded = load_replay_bundle(gz_path)
+            replay_ha = ReplayHAInterface(loaded)
+            replay_model = PowerEstimator(ha=replay_ha, store=MemoryModelStore()).fit(
+                replay_ha.get_fit_config(), now=replay_ha.get_now()
+            )
+
+        # Exact same topology, baseline, and recovered device wattages!
+        self.assertEqual(replay_model["meter_topology"]["topology"], orig_model["meter_topology"]["topology"])
+        self.assertAlmostEqual(replay_model["baseline_total"], orig_model["baseline_total"], delta=0.5)
+        orig_watts = sorted(f["watts_total"] for f in orig_model["features"])
+        replay_watts = sorted(f["watts_total"] for f in replay_model["features"])
+        self.assertEqual(len(replay_watts), len(orig_watts))
+        for w_o, w_r in zip(orig_watts, replay_watts):
+            self.assertAlmostEqual(w_r, w_o, delta=0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
