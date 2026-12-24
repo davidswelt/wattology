@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -283,6 +285,80 @@ def detect_momentary_power_triggers(
             merged[-1] = (merged[-1][0], max(merged[-1][1], e))
     return detected, merged
 
+def get_available_memory_bytes() -> int | None:
+    """Return available RAM in bytes (Linux `/proc/meminfo` + cgroup v2 limit, or macOS sysconf)."""
+    candidates: list[int] = []
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            avail_kb: int | None = None
+            free_kb: int | None = None
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                    break
+                if line.startswith("MemFree:"):
+                    free_kb = int(line.split()[1])
+            kb = avail_kb if avail_kb is not None else free_kb
+            if kb is not None and kb > 0:
+                candidates.append(kb * 1024)
+    except Exception:
+        pass
+
+    try:
+        cg_max = Path("/sys/fs/cgroup/memory.max")
+        cg_cur = Path("/sys/fs/cgroup/memory.current")
+        if cg_max.exists() and cg_cur.exists():
+            raw_max = cg_max.read_text(encoding="utf-8").strip()
+            if raw_max.isdigit():
+                headroom = max(0, int(raw_max) - int(cg_cur.read_text(encoding="utf-8").strip()))
+                if headroom > 0:
+                    candidates.append(headroom)
+    except Exception:
+        pass
+
+    if candidates:
+        return min(candidates)
+
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_sz > 0:
+            return int(pages * page_sz * 0.25)
+    except Exception:
+        pass
+    return None
+
+
+def compute_max_dataset_rows(
+    n_devices: int,
+    n_channels: int,
+    *,
+    avail_bytes: int | None = None,
+    ram_fraction: float = 0.15,
+    min_budget_mb: float = 32.0,
+    max_budget_mb: float = 256.0,
+    min_rows: int = 5000,
+) -> tuple[int, float]:
+    """Compute a safe upper bound on aligned dataset rows from available RAM.
+
+    Budgets at most `ram_fraction` (default 15%) of available RAM, clamped to
+    `[32 MB, 256 MB]`, accounting for `float64` matrix + temporary copy overhead
+    (~24 bytes per `(device + channel + 4)` column per row).
+    Returns `(max_rows, budget_mb)`.
+    """
+    avail = avail_bytes if avail_bytes is not None else get_available_memory_bytes()
+    if avail is None or avail <= 0:
+        avail = 512 * 1024 * 1024
+    min_b = int(min_budget_mb * 1024 * 1024)
+    max_b = int(max_budget_mb * 1024 * 1024)
+    budget = max(min_b, min(max_b, int(avail * ram_fraction)))
+    cols = max(1, int(n_devices) + int(n_channels) + 4)
+    bytes_per_row = cols * 24
+    max_rows = max(min_rows, budget // bytes_per_row)
+    return int(max_rows), round(budget / (1024 * 1024), 1)
+
+
 def build_event_dataset(
     history_by_entity: dict[str, list[dict[str, Any]]],
     device_ids: list[str],
@@ -293,7 +369,8 @@ def build_event_dataset(
     metered_sensors: list[str] | None = None,
     blackout_windows: list[tuple[float, float]] | None = None,
     virtual_phase_residuals: dict[str, dict[str, Any]] | None = None,
-) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], np.ndarray, dict[str, int], dict[str, np.ndarray]]:
+    max_rows: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """Build (timestamps, X, y_phases, y_total, stats, metered_power) aligned on meter events.
 
     Every reading of `total_sensor` is one candidate row. We attach each device's
@@ -364,6 +441,19 @@ def build_event_dataset(
         raise ValueError(f"No history samples found for meter sensor {total_sensor}")
 
     n_d = len(device_ids)
+    # Memory safeguard: stride-downsample ultra-high-frequency meter series so
+    # the aligned (N × D) matrix stays within available RAM while preserving the
+    # full time span (critical for 1-2s meters on 2 GB Raspberry Pi / HA Green).
+    raw_meter_events = len(total_pts)
+    eff_max_rows, budget_mb = (
+        (max(1, int(max_rows)), 0.0)
+        if max_rows is not None
+        else compute_max_dataset_rows(n_d, len(phase_sensors) + len(metered_sensors))
+    )
+    downsample_stride = 1
+    if len(total_pts) > eff_max_rows:
+        downsample_stride = int(math.ceil(len(total_pts) / eff_max_rows))
+        total_pts = total_pts[::downsample_stride]
     # Track last-seen value and last-change time for each device (zero-order hold)
     dev_idx = [0] * n_d
     dev_val = [0.0] * n_d
@@ -466,12 +556,14 @@ def build_event_dataset(
         for ms in metered_sensors:
             kept_m[ms].append(m_val[ms])
 
-    stats = {
-        "raw_meter_events": len(total_pts),
+    stats: dict[str, Any] = {
+        "raw_meter_events": raw_meter_events,
         "kept_rows": len(kept_t),
         "dropped_transient": dropped_transient,
         "dropped_blackout": dropped_blackout,
         "dropped_missing_phase": dropped_unaligned_phase,
+        "downsample_stride": downsample_stride,
+        "memory_budget_mb": budget_mb,
     }
     return (
         np.asarray(kept_t, dtype=float),

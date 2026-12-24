@@ -772,6 +772,40 @@ class TestHAComponent(unittest.TestCase):
         unc = extract_uncertain_devices(merged + [noisy], states_by_id)
         self.assertTrue(any(u["key"] == "light.patio" for u in unc))
 
+    def test_memory_aware_dataset_row_safeguard(self) -> None:
+        from custom_components.wattology.core.model import (
+            build_event_dataset,
+            compute_max_dataset_rows,
+        )
+
+        # Low-RAM Pi (300 MB avail) gets a smaller row budget than a 16 GB server
+        rows_pi, mb_pi = compute_max_dataset_rows(100, 3, avail_bytes=300 * 1024 * 1024)
+        rows_srv, mb_srv = compute_max_dataset_rows(100, 3, avail_bytes=16 * 1024 * 1024 * 1024)
+        self.assertGreater(rows_srv, rows_pi)
+        self.assertGreaterEqual(mb_pi, 32.0)
+        self.assertLessEqual(mb_srv, 256.0)
+
+        # Stride downsampling keeps <= max_rows while preserving the full time span
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        hist = {
+            "sensor.tot": [
+                {"state": str(100 + (i % 50)), "last_changed": (t0 + dt.timedelta(seconds=i)).isoformat(), "attributes": {"unit_of_measurement": "W"}}
+                for i in range(500)
+            ],
+            "light.a": [
+                {"state": "off", "last_changed": t0.isoformat(), "attributes": {}},
+                {"state": "on", "last_changed": (t0 + dt.timedelta(seconds=250)).isoformat(), "attributes": {}},
+            ],
+        }
+        ts, _X, _yp, _yt, stats, _ym = build_event_dataset(
+            hist, ["light.a"], "sensor.tot", [], guard_seconds=0.0, max_rows=50
+        )
+        self.assertLessEqual(len(ts), 50)
+        self.assertEqual(stats["raw_meter_events"], 500)
+        self.assertEqual(stats["downsample_stride"], 10)
+        # Full time span preserved (first ~0s, last ~490s)
+        self.assertGreater(float(ts[-1] - ts[0]), 450.0)
+
 
 if __name__ == "__main__":
     unittest.main()
