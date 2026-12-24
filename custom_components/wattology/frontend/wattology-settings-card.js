@@ -302,7 +302,7 @@ class WattologySettingsCard extends HTMLElement {
       this._saving = false;
       this._screen = "main";
       this._openDropdown = null;
-      this._showToast("Saved Meter Topology & Model Settings (device overrides preserved).");
+      this._showToast("Saved Energy Sensors & Settings (device overrides preserved).");
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -676,7 +676,22 @@ class WattologySettingsCard extends HTMLElement {
 
     const d = this._data || {};
     const topo = d.topology || {};
+    const opts = d.options || {};
     const ovCount = Object.keys(this._overrides || {}).length;
+
+    const curPhases = opts.phase_sensors || [];
+    const curCircuits = Object.keys(opts.circuit_sensors || {});
+    let channelsSummary = "Auto-detect";
+    if (curPhases.length && curCircuits.length) {
+      channelsSummary = `${curPhases.length} phase${curPhases.length === 1 ? "" : "s"} + ${curCircuits.length} circuit${curCircuits.length === 1 ? "" : "s"}`;
+    } else if (curPhases.length) {
+      const phLabels = curPhases.map((id, idx) => this._shortPhaseLabel(id, idx)).join(", ");
+      channelsSummary = `${curPhases.length} phase${curPhases.length === 1 ? "" : "s"} (${phLabels})`;
+    } else if (curCircuits.length) {
+      channelsSummary = `${curCircuits.length} circuit${curCircuits.length === 1 ? "" : "s"}`;
+    } else if (opts.total_sensor) {
+      channelsSummary = "Single meter (1 channel)";
+    }
 
     const toastHtml = this._toast
       ? `<div class="banner banner-info"><span>${this._esc(this._toast)}</span><button id="toast-x" class="btn-ghost" style="padding:2px 6px">✕</button></div>`
@@ -787,16 +802,16 @@ class WattologySettingsCard extends HTMLElement {
             <div class="body">
               <div class="topo-box">
                 <div class="topo-meta">
-                  <div style="font-weight:600;margin-bottom:4px">Meter Topology</div>
-                  <div><strong>Active:</strong> ${this._esc(topo.description || "Auto-detect")}</div>
+                  <div style="font-weight:600;margin-bottom:4px">Energy Sensors</div>
+                  <div><strong>Channels:</strong> ${this._esc(channelsSummary)}</div>
                   <div style="display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:2px">
-                    <span><strong>Total:</strong> <code>${this._esc(topo.total_sensor || "auto")}</code></span>
+                    <span><strong>Total:</strong> <code>${this._esc(opts.total_sensor || "auto")}</code></span>
                     <span><strong>Tariff:</strong> ${rateVal.toFixed(3)} ${this._esc(d.currency || "")}/kWh</span>
                   </div>
                 </div>
                 <div class="btn-row">
-                  <button type="button" id="open-topo" class="btn-secondary" title="Manually choose power meters, phase-to-circuit mapping, domains, lookback window, or tariff">Configure Topology…</button>
-                  <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""} title="Re-detect meter topology &amp; defaults (keeps all device wattage overrides)">Reset &amp; Re-Detect</button>
+                  <button type="button" id="open-topo" class="btn-secondary" title="Configure whole-house meter, phase/circuit sensors, tracked domains, and electricity tariff">Configure</button>
+                  <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""} title="Re-detect energy sensors &amp; defaults (keeps all device wattage overrides)">Reset &amp; Re-Detect</button>
                 </div>
               </div>
 
@@ -884,8 +899,8 @@ class WattologySettingsCard extends HTMLElement {
                 <button type="button" id="back-main" class="btn-ghost" title="Back">←</button>
                 <div class="icon-badge">⚡</div>
                 <div>
-                  <h1 class="title">Meter Topology &amp; Model Settings</h1>
-                  <div class="subtitle">Manual power sensors, tracked domains &amp; electricity tariff</div>
+                  <h1 class="title">Energy Sensors &amp; Settings</h1>
+                  <div class="subtitle">Whole-house meter, phase/circuit sensors, tracked domains &amp; electricity tariff</div>
                 </div>
               </div>
             </div>
@@ -1073,11 +1088,11 @@ class WattologySettingsCard extends HTMLElement {
             </div>
 
             <div class="footer">
-              <button type="button" id="reset-topo-sub" class="btn-warn" ${this._saving ? "disabled" : ""}>Reset &amp; Re-Detect Topology</button>
+              <button type="button" id="reset-topo-sub" class="btn-warn" ${this._saving ? "disabled" : ""}>Reset &amp; Re-Detect</button>
               <div class="btn-row">
                 <button type="button" id="cancel-topo" class="btn-ghost">Back</button>
                 <button type="button" id="save-topo" class="btn-primary" ${this._saving ? "disabled" : ""}>
-                  ${this._saving ? "Saving…" : "Save Topology"}
+                  ${this._saving ? "Saving…" : "Save"}
                 </button>
               </div>
             </div>
