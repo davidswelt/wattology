@@ -32,7 +32,7 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 ```text
 wattology/
 ├── hacs.json                                   # HACS repository metadata (HA >= 2025.1.0)
-├── LICENSE                                     # MIT license
+├── LICENSE                                     # All rights reserved
 ├── cli.py                                      # Single terminal entry point
 ├── benchmark.py                                # Hybrid multi-day / multi-household simulation benchmark
 ├── README.md
