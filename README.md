@@ -21,8 +21,11 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 **Optional features & privacy:**
 - **AI Energy Audit:** The **Run AI Audit** button stays hidden/unavailable until an `ai_task.*` integration (e.g., Google AI Task or OpenAI) is configured in Home Assistant.
 - **Outside temperature overlay (optional):** For the Long-Term Analysis chart, Wattology optionally fetches monthly mean outside temperatures from the free [Open-Meteo Archive API](https://open-meteo.com/) using your Home Assistant location **rounded to `0.1°` (~11 km)** for privacy. If offline or unreachable, the chart degrades cleanly to energy-only bars.
-- **Beta feedback & diagnostics:** If you hit an issue, go to **Settings → Devices & Services → Wattology → ⋮ → Download Diagnostics** and attach the JSON to a GitHub issue. Diagnostics automatically hash/strip all entity IDs, room names, and GPS coordinates.
+- **Beta feedback & diagnostics:** If you hit an issue, go to **Settings → Devices & Services → Wattology → ⋮ → Download Diagnostics** (or click **⬇ Export Replay Bundle** in **Wattology → Settings** for a full anonymized replayable snapshot) and attach the file to a GitHub issue. Both automatically strip all entity IDs, device IDs, room names, and GPS coordinates.
 - **Uninstalling:** Removing the integration from **Settings → Devices & Services → Wattology → ⋮ → Delete** automatically cleans up Wattology's `.storage` model, the `/wattology-power` dashboard, and the custom Settings card Lovelace resource.
+
+### Known Limitations (v0.1 Beta)
+- **Solar / net-exporting grid meters:** Wattology currently expects a whole-house consumption meter (or per-phase/per-circuit consumption meters). On homes with rooftop solar where a net grid meter goes negative during export (or with a separate positive solar inverter sensor), auto-detection, baseline estimation, and live `Actual Total` / `Unaccounted` values may be distorted. If you have a solar/battery setup and want to help add support, please export an anonymized **Replay Bundle** from **Wattology → Settings** and open a GitHub issue.
 
 ## Project Layout
 
