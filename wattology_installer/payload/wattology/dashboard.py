@@ -252,69 +252,8 @@ def build_wattology_dashboard_config(
         })
 
     # ------------------------------------------------------------------
-    # 3. Rooms (dynamic markdown table with live W, cumulative kWh, lights)
+    # 3. Rooms (custom table card matching Top Consumers styling)
     # ------------------------------------------------------------------
-    rooms_md = (
-        "| Room | Now | Total |\n"
-        "|:---|---:|---:|\n"
-        "{% set all_areas = areas() -%}\n"
-        "{% set ns = namespace(rows=[], sum_p=0.0, sum_e=0.0) -%}\n"
-        "{% for s in states.sensor if s.attributes.get('wattology_role') == 'room_power' -%}\n"
-        "  {% set p = s.state | float(0) -%}\n"
-        "  {% set ns.sum_p = ns.sum_p + p -%}\n"
-        "  {% set e_id = s.entity_id | replace('_estimated_power', '_estimated_energy') -%}\n"
-        "  {% set e_state = states(e_id) -%}\n"
-        "  {% if is_number(e_state) -%}\n"
-        "    {% set ns.sum_e = ns.sum_e + (e_state | float(0)) -%}\n"
-        "    {% set e_str = ('%.2f' | format(e_state | float(0))) ~ '\u00a0kWh\u00a0[↗](/history?entity_id=' ~ e_id ~ ')' -%}\n"
-        "  {% else -%}\n"
-        "    {% set e_str = '—' -%}\n"
-        "  {% endif -%}\n"
-        "  {% set p_str = (p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id=' ~ s.entity_id ~ ')' -%}\n"
-        "  {% set base_label = s.attributes.get('area') or (s.name | replace(' Estimated Power', '')) -%}\n"
-        "  {% set slug = s.attributes.get('area_slug', '') -%}\n"
-        "  {% if slug in all_areas -%}\n"
-        "    {% set on_count = expand(area_entities(slug)) | selectattr('domain', 'eq', 'light') | selectattr('state', 'eq', 'on') | list | count -%}\n"
-        "    {% set on_tag = ' (' ~ on_count ~ ' on)' if on_count > 0 else '' -%}\n"
-        "    {% set label = base_label ~ on_tag ~ ' [↗](/config/areas/area/' ~ slug ~ ')' -%}\n"
-        "  {% else -%}\n"
-        "    {% set label = base_label -%}\n"
-        "  {% endif -%}\n"
-        "  {% set ns.rows = ns.rows + [(p, label, p_str, e_str)] -%}\n"
-        "{% endfor -%}\n"
-        "{% for p, label, p_str, e_str in ns.rows | sort(attribute=0, reverse=true) -%}\n"
-        "| {{ label }} | {{ p_str }} | {{ e_str }} |\n"
-        "{% endfor -%}\n"
-        f"{{% set b_p = states('{base_power}') | float(0) -%}}\n"
-        f"{{% set b_e = states('{base_energy}') -%}}\n"
-        "{% set ns.sum_p = ns.sum_p + b_p -%}\n"
-        "{% if is_number(b_e) -%}\n"
-        "  {% set ns.sum_e = ns.sum_e + (b_e | float(0)) -%}\n"
-        f"  {{% set b_e_str = ('%.2f' | format(b_e | float(0))) ~ '\u00a0kWh\u00a0[↗](/history?entity_id={base_energy})' -%}}\n"
-        "{% else -%}\n"
-        "  {% set b_e_str = '—' -%}\n"
-        "{% endif -%}\n"
-        f"{{% set b_p_str = (b_p | round(0) | int | string) ~ '\u00a0W\u00a0[↗](/history?entity_id={base_power})' -%}}\n"
-        "| Baseline | {{ b_p_str }} | {{ b_e_str }} |\n"
-        f"| **Total** | **{{{{ ns.sum_p | round(0) | int }}}}\u00a0W**\u00a0[↗](/history?entity_id={est_total}) | **{{{{ '%.2f' | format(ns.sum_e) }}}}\u00a0kWh** |\n\n"
-        f"{{% set st = states['{status_id}'] -%}}\n"
-        "{% if st is not none -%}\n"
-        "{% if st.state == 'learning' -%}\n"
-        "_⏳ Learning power loads from history..._\n"
-        "{% elif st.state == 'warming_up' -%}\n"
-        "_⏳ Waiting for enough history to estimate loads..._\n"
-        "{% else -%}\n"
-        "{% set upd = st.attributes.get('updated_at') -%}\n"
-        "{% set upd_str = as_timestamp(upd) | timestamp_custom('%b %-d, %-I:%M %p') if upd else '' -%}\n"
-        "Model"
-        "{% if upd_str %} updated {{ upd_str }}{% endif %}"
-        "{% if st.attributes.get('topology') %} · {{ st.attributes.get('topology') }}{% endif %}"
-        "{% if st.attributes.get('active_features') %} · {{ st.attributes.get('active_features') }} loads{% endif %}"
-        "{% if st.attributes.get('test_r2') is not none %} · R²\u00a0{{ st.attributes.get('test_r2') | round(2) }}{% endif %}"
-        "{% if st.attributes.get('test_mae_w') is not none %} · ±{{ st.attributes.get('test_mae_w') | round(0) | int }}\u00a0W{% endif %}\n"
-        "{% endif -%}\n"
-        "{% endif -%}"
-    )
     sections.append({
         "type": "grid",
         "cards": [
@@ -349,8 +288,11 @@ def build_wattology_dashboard_config(
                 ],
             },
             {
-                "type": "markdown",
-                "content": rooms_md,
+                "type": "custom:wattology-rooms-card",
+                "baseline_power": base_power,
+                "baseline_energy": base_energy,
+                "estimated_total": est_total,
+                "status_entity": status_id,
                 "grid_options": {"columns": "full"},
             },
         ],
@@ -565,10 +507,17 @@ async def async_register_settings_card_frontend(hass: Any) -> bool:
             except Exception as exc:
                 _LOGGER.debug("Lovelace storage resource registration failed, falling back to extra JS: %s", exc)
 
-        if not registered_storage:
+        # Always also register via add_extra_js_url so the module is loaded on every
+        # frontend boot (both storage-mode and YAML-mode Lovelace). `customElements.get`
+        # inside the module guarantees safe idempotency if loaded via both paths.
+        try:
             from homeassistant.components.frontend import add_extra_js_url
 
             add_extra_js_url(hass, versioned_url)
+        except Exception as exc:
+            if not registered_storage:
+                raise
+            _LOGGER.debug("add_extra_js_url skipped (storage resource active): %s", exc)
 
         _LOGGER.info("Registered Wattology Settings card resource at %s", versioned_url)
         return True

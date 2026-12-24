@@ -386,7 +386,10 @@ class PowerEstimator:
         ms_arg = cfg.metered_sensors.strip()
         if ms_arg.lower() == "auto":
             metered_sensors = discover_metered_power_sensors(
-                states, total_sensor, phase_sensors + parent_phase_sensors
+                states,
+                total_sensor,
+                phase_sensors + parent_phase_sensors,
+                device_map=device_map,
             )
         elif ms_arg.lower() in ("none", ""):
             metered_sensors = []

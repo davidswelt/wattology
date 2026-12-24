@@ -429,6 +429,125 @@ class TestPowerTopology(unittest.TestCase):
         self.assertIn("sensor.vue_hvac_ct", v_res["virtual:unmonitored_L1"]["subtract"])
         self.assertIn("sensor.vue_hvac_ct", v_res["virtual:unmonitored_L2"]["subtract"])
 
+    def test_fluvius_homewizard_p1_excludes_peak_and_average_demand(self) -> None:
+        """Fluvius/HomeWizard P1 peak_demand_current_month & average_demand must never be
+        selected as the whole-house total meter or counted as metered consumers."""
+        rng = np.random.default_rng(123)
+        n = 120
+        p1 = 80.0 + 120.0 * (rng.random(n) < 0.35)
+        p2 = 60.0 + 90.0 * (rng.random(n) < 0.25)
+        p3 = 95.0 + 150.0 * (rng.random(n) < 0.30)
+        tot = p1 + p2 + p3
+        peak_month = np.full(n, 6040.0)
+        avg_demand = np.full(n, 227.0)
+        fridge = 35.0 + 60.0 * (rng.random(n) < 0.4)
+
+        def _mk_states() -> list[dict[str, Any]]:
+            return [
+                {"entity_id": "sensor.p1_meter_power", "state": "235.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter Power"}},
+                {"entity_id": "sensor.p1_meter_power_phase_1", "state": "80.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter Power phase 1"}},
+                {"entity_id": "sensor.p1_meter_power_phase_2", "state": "60.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter Power phase 2"}},
+                {"entity_id": "sensor.p1_meter_power_phase_3", "state": "95.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter Power phase 3"}},
+                {"entity_id": "sensor.p1_meter_peak_demand_current_month", "state": "6040.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter peak demand current month"}},
+                {"entity_id": "sensor.p1_meter_average_demand", "state": "227.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Meter average demand"}},
+                {"entity_id": "sensor.fridge_power", "state": "35.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Fridge Power"}},
+            ]
+
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(seconds=30 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        states = _mk_states()
+        hist = {
+            "sensor.p1_meter_power": _rows(tot),
+            "sensor.p1_meter_power_phase_1": _rows(p1),
+            "sensor.p1_meter_power_phase_2": _rows(p2),
+            "sensor.p1_meter_power_phase_3": _rows(p3),
+            "sensor.p1_meter_peak_demand_current_month": _rows(peak_month),
+            "sensor.p1_meter_average_demand": _rows(avg_demand),
+            "sensor.fridge_power": _rows(fridge),
+        }
+        dev_map = {
+            "sensor.p1_meter_power": "dev_p1",
+            "sensor.p1_meter_power_phase_1": "dev_p1",
+            "sensor.p1_meter_power_phase_2": "dev_p1",
+            "sensor.p1_meter_power_phase_3": "dev_p1",
+            "sensor.p1_meter_peak_demand_current_month": "dev_p1",
+            "sensor.p1_meter_average_demand": "dev_p1",
+            "sensor.fridge_power": "dev_fridge",
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "3-phase")
+        self.assertEqual(topo["total_sensor"], "sensor.p1_meter_power")
+        self.assertEqual(
+            sorted(topo["phase_sensors"]),
+            ["sensor.p1_meter_power_phase_1", "sensor.p1_meter_power_phase_2", "sensor.p1_meter_power_phase_3"],
+        )
+
+        metered = pnf.discover_metered_power_sensors(
+            states, topo["total_sensor"], topo["phase_sensors"], device_map=dev_map
+        )
+        self.assertEqual(metered, ["sensor.fridge_power"])
+
+    def test_language_independent_dutch_p1_peak_and_avg_excluded_by_physics_and_device_id(self) -> None:
+        """Non-English (Dutch) peak & rolling-average P1 sensors must be excluded purely
+        via physics (flat/monotonic filter) and shared meter device_id — no English keywords."""
+        rng = np.random.default_rng(77)
+        n = 120
+        p1 = 80.0 + 120.0 * (rng.random(n) < 0.35)
+        p2 = 60.0 + 90.0 * (rng.random(n) < 0.25)
+        p3 = 95.0 + 150.0 * (rng.random(n) < 0.30)
+        tot = p1 + p2 + p3
+        # Monotonically non-decreasing monthly peak (starts 5500W, jumps once to 6040W)
+        piek = np.where(np.arange(n) < 40, 5500.0, 6040.0)
+        gemiddeld = np.full(n, 227.0) + rng.normal(0.0, 5.0, n)
+        koelkast = 35.0 + 60.0 * (rng.random(n) < 0.4)
+
+        states = [
+            {"entity_id": "sensor.p1_vermogen", "state": "235.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Vermogen"}},
+            {"entity_id": "sensor.p1_vermogen_fase_1", "state": "80.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Fase 1"}},
+            {"entity_id": "sensor.p1_vermogen_fase_2", "state": "60.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Fase 2"}},
+            {"entity_id": "sensor.p1_vermogen_fase_3", "state": "95.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Fase 3"}},
+            {"entity_id": "sensor.p1_piekvermogen_maand", "state": "6040.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Piekvermogen deze maand"}},
+            {"entity_id": "sensor.p1_gemiddeld_kwartier", "state": "227.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "P1 Gemiddeld kwartiervermogen"}},
+            {"entity_id": "sensor.koelkast_vermogen", "state": "35.0", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Koelkast"}},
+        ]
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(seconds=30 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        hist = {
+            "sensor.p1_vermogen": _rows(tot),
+            "sensor.p1_vermogen_fase_1": _rows(p1),
+            "sensor.p1_vermogen_fase_2": _rows(p2),
+            "sensor.p1_vermogen_fase_3": _rows(p3),
+            "sensor.p1_piekvermogen_maand": _rows(piek),
+            "sensor.p1_gemiddeld_kwartier": _rows(gemiddeld),
+            "sensor.koelkast_vermogen": _rows(koelkast),
+        }
+        dev_map = {
+            "sensor.p1_vermogen": "dev_fluvius",
+            "sensor.p1_vermogen_fase_1": "dev_fluvius",
+            "sensor.p1_vermogen_fase_2": "dev_fluvius",
+            "sensor.p1_vermogen_fase_3": "dev_fluvius",
+            "sensor.p1_piekvermogen_maand": "dev_fluvius",
+            "sensor.p1_gemiddeld_kwartier": "dev_fluvius",
+            "sensor.koelkast_vermogen": "dev_koelkast",
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "3-phase")
+        self.assertEqual(topo["total_sensor"], "sensor.p1_vermogen")
+        metered = pnf.discover_metered_power_sensors(
+            states, topo["total_sensor"], topo["phase_sensors"], device_map=dev_map
+        )
+        self.assertEqual(metered, ["sensor.koelkast_vermogen"])
+
 
 if __name__ == "__main__":
     unittest.main()

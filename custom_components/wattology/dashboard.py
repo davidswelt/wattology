@@ -507,10 +507,17 @@ async def async_register_settings_card_frontend(hass: Any) -> bool:
             except Exception as exc:
                 _LOGGER.debug("Lovelace storage resource registration failed, falling back to extra JS: %s", exc)
 
-        if not registered_storage:
+        # Always also register via add_extra_js_url so the module is loaded on every
+        # frontend boot (both storage-mode and YAML-mode Lovelace). `customElements.get`
+        # inside the module guarantees safe idempotency if loaded via both paths.
+        try:
             from homeassistant.components.frontend import add_extra_js_url
 
             add_extra_js_url(hass, versioned_url)
+        except Exception as exc:
+            if not registered_storage:
+                raise
+            _LOGGER.debug("add_extra_js_url skipped (storage resource active): %s", exc)
 
         _LOGGER.info("Registered Wattology Settings card resource at %s", versioned_url)
         return True

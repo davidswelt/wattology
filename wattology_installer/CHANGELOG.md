@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5
+
+- Added matching `wattology-rooms-card` Web Component sharing table styles with `wattology-top-consumers-card` (`DASHBOARD_SCHEMA_VERSION = 14`).
+- Language-independent physics filter and `device_id` sibling exclusion so P1/DSMR peak-demand and rolling-average statistic sensors (e.g., HomeWizard / Fluvius) are never chosen as the whole-house total meter or counted as metered consumers.
+- Always register `wattology-settings-card.js` via `add_extra_js_url` alongside Lovelace storage resources so custom cards load reliably on fresh installs.
+- Default `auto_restart: true` in Wattology Installer so HA Core restarts automatically after installing or updating.
+
 ## 0.1.4
 
 - Replaced the Top Consumers Markdown card with a stateful `wattology-top-consumers-card` Web Component so expanded group details stay open across live wattage updates and also show native hover tooltips on desktop.
