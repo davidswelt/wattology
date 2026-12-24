@@ -8,7 +8,7 @@ PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
 DASHBOARD_ICON = "mdi:flash"
-DASHBOARD_SCHEMA_VERSION = 9
+DASHBOARD_SCHEMA_VERSION = 10
 SETTINGS_CARD_URL = f"/{DOMAIN}/wattology-settings-card.js"
 
 STORAGE_VERSION = 1
@@ -29,7 +29,8 @@ CONF_DEVICE_OVERRIDES = "device_overrides"
 # Zero-conf defaults
 DEFAULT_TOTAL_SENSOR = "auto"
 DEFAULT_PHASE_SENSORS = "auto"
-DEFAULT_HOURS = 240.0  # 10 days — matches HA's default recorder.purge_keep_days
+DEFAULT_HOURS = 720.0  # 30 days (capped at MAX_TRANSITION_EVENTS = 20,000 transitions)
+MAX_TRANSITION_EVENTS = 20000
 DEFAULT_REFIT_INTERVAL_HOURS = 0.0
 DEFAULT_DOMAINS = "light,switch,humidifier,fan,climate,media_player"
 DEFAULT_HALF_LIFE_HOURS = 0.0

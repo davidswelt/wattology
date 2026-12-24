@@ -1172,6 +1172,7 @@ def build_transition_dataset(
     return_timestamps: bool = False,
     return_endpoints: bool = False,
     return_noise: bool = False,
+    max_transitions: int = 20000,
 ) -> Any:
     """Build first-difference (ΔX, ΔP) rows around actual device transitions.
 
@@ -1285,6 +1286,19 @@ def build_transition_dataset(
 
     if not rows_dX:
         return _empty_result()
+
+    # Cap to the most recent `max_transitions` events (default 20,000) to bound fit time & memory
+    if max_transitions > 0 and len(rows_dX) > max_transitions:
+        sl = slice(-max_transitions, None)
+        rows_dX = rows_dX[sl]
+        rows_dtot = rows_dtot[sl]
+        rows_t = rows_t[sl]
+        rows_x_pre = rows_x_pre[sl]
+        rows_x_post = rows_x_post[sl]
+        rows_ntot = rows_ntot[sl]
+        rows_dph = {ps: v[sl] for ps, v in rows_dph.items()}
+        rows_dm = {ms: v[sl] for ms, v in rows_dm.items()}
+        rows_nph = {ps: v[sl] for ps, v in rows_nph.items()}
 
     out: list[Any] = [
         np.vstack(rows_dX),

@@ -124,9 +124,9 @@ Measured with `benchmark.py` on an **80-device smart home** (mix of dimmers, swi
 | **2-phase** (120/240 V split-phase) | **~14–19 days** (~4,500 trans.) | **~21–30 days** (~5,000+ trans.)* | 92.1% · 3.2 W | 97.4% · 1.9 W |
 | **Single meter** (1 channel) | >30 days (noise-limited) | Not practical on 1 channel | 80.3% · 9.2 W | 81.8% · 6.9 W |
 
-*\*The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Home Assistant's default `recorder.purge_keep_days` is **10 days (240 h)**, which Wattology uses as its default lookback window.*
+*\**The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Wattology automatically reads up to **30 days** of recorder history (capped at **20,000 transition events**); Home Assistant's default `recorder.purge_keep_days` is 10 days.*
 
-> **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, you can optionally raise `recorder: purge_keep_days: 21` in your Home Assistant `configuration.yaml` and increase Wattology's history lookback window (e.g., `504` hours) in **Wattology Dashboard → Settings → Configure Topology…** (or **Settings → Devices & Services → Wattology → ⋮ → Reconfigure**).
+> **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, simply raise `recorder: purge_keep_days: 21` (or `30`) in your Home Assistant `configuration.yaml` — Wattology will automatically use the longer history with no extra configuration needed.
 
 ### Dataset Attribution
 

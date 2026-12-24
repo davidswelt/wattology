@@ -316,7 +316,6 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             merged = dict(existing_opts)
             merged[CONF_TOTAL_SENSOR] = str(user_input.get(CONF_TOTAL_SENSOR) or "auto")
             merged[CONF_PHASE_SENSORS] = _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
-            merged[CONF_HOURS] = float(user_input.get(CONF_HOURS, DEFAULT_HOURS))
             merged[CONF_DOMAINS] = _parse_domain_list(user_input.get(CONF_DOMAINS))
             merged[CONF_KWH_RATE] = float(user_input.get(CONF_KWH_RATE, 0.0))
             merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
@@ -356,7 +355,6 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             cur_phases = _parse_sensor_list(model.get("phase_sensors"))
 
         cur_domains = _parse_domain_list(opts.get(CONF_DOMAINS))
-        cur_hours = float(opts.get(CONF_HOURS, DEFAULT_HOURS))
         cur_rate = _current_assumed_rate(self.hass, coord, opts)
 
         total_key = (
@@ -386,11 +384,6 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         options=_CONTROLLABLE_DOMAIN_OPTIONS,
                         multiple=True,
                         mode=selector.SelectSelectorMode.DROPDOWN,
-                    )
-                ),
-                vol.Optional(CONF_HOURS, default=cur_hours): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=24, max=720, step=24, unit_of_measurement="h", mode=selector.NumberSelectorMode.BOX
                     )
                 ),
                 vol.Optional(CONF_KWH_RATE, default=cur_rate): selector.NumberSelector(

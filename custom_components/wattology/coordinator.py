@@ -164,7 +164,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             total_sensor=tot_str,
             phase_sensors=phase_str,
             circuit_sensors=clean_circuits,
-            hours=float(self._get_opt(CONF_HOURS, DEFAULT_HOURS)),
+            hours=DEFAULT_HOURS,
             domains=domains_str,
             half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
             dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
@@ -431,7 +431,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data(self._build_payload())
 
         snapshot = snapshot_ha_context(self.hass)
-        hours = float(self._get_opt(CONF_HOURS, DEFAULT_HOURS))
+        hours = DEFAULT_HOURS
         kwh_raw = float(self._get_opt(CONF_KWH_RATE, 0.0) or 0.0)
         kwh_rate: float | None = kwh_raw if kwh_raw > 0.0 else None
         rate_source: str | None = "user_override" if kwh_rate is not None else None

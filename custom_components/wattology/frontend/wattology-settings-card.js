@@ -132,7 +132,6 @@ class WattologySettingsCard extends HTMLElement {
       phase_sensors: [...(o.phase_sensors || [])],
       circuit_sensors: circuits,
       domains: [...(o.domains || [])],
-      hours: Number(o.hours ?? 240),
       kwh_rate: Number(o.kwh_rate ?? 0.2),
     };
   }
@@ -296,7 +295,6 @@ class WattologySettingsCard extends HTMLElement {
         phase_sensors: this._topoDraft.phase_sensors || [],
         circuit_sensors: this._topoDraft.circuit_sensors || {},
         domains: this._topoDraft.domains || [],
-        hours: Number(this._topoDraft.hours || 240),
         kwh_rate: Number(this._topoDraft.kwh_rate ?? 0),
       });
       this._data = res;
@@ -887,7 +885,7 @@ class WattologySettingsCard extends HTMLElement {
                 <div class="icon-badge">⚡</div>
                 <div>
                   <h1 class="title">Meter Topology &amp; Model Settings</h1>
-                  <div class="subtitle">Manual power sensors, tracked domains, lookback window &amp; tariff</div>
+                  <div class="subtitle">Manual power sensors, tracked domains &amp; electricity tariff</div>
                 </div>
               </div>
             </div>
@@ -1065,20 +1063,11 @@ class WattologySettingsCard extends HTMLElement {
                 </div>
               </div>
 
-              <div class="grid2">
-                <div class="field">
-                  <label>History lookback window</label>
-                  <div class="input-box">
-                    <input id="inp-hours" type="number" min="24" max="720" step="24" value="${draft.hours}" />
-                    <span class="unit">h</span>
-                  </div>
-                </div>
-                <div class="field">
-                  <label>Electricity tariff (${this._esc(d.currency || "")}/kWh)</label>
-                  <div class="input-box">
-                    <input id="inp-rate" type="number" min="0" max="10000" step="0.001" value="${draft.kwh_rate}" />
-                    <span class="unit">/kWh</span>
-                  </div>
+              <div class="field">
+                <label>Electricity tariff (${this._esc(d.currency || "")}/kWh)</label>
+                <div class="input-box">
+                  <input id="inp-rate" type="number" min="0" max="10000" step="0.001" value="${draft.kwh_rate}" />
+                  <span class="unit">/kWh</span>
                 </div>
               </div>
             </div>
@@ -1187,9 +1176,7 @@ class WattologySettingsCard extends HTMLElement {
     root.getElementById("cancel-topo")?.addEventListener("click", goBack);
     root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology());
     root.getElementById("save-topo")?.addEventListener("click", () => {
-      const h = Number(root.getElementById("inp-hours")?.value);
       const r = Number(root.getElementById("inp-rate")?.value);
-      if (!isNaN(h)) this._topoDraft.hours = h;
       if (!isNaN(r)) this._topoDraft.kwh_rate = r;
       this._saveTopology();
     });
@@ -1321,10 +1308,6 @@ class WattologySettingsCard extends HTMLElement {
       });
     });
 
-    root.getElementById("inp-hours")?.addEventListener("change", (e) => {
-      const v = Number(e.target.value);
-      if (!isNaN(v)) this._topoDraft.hours = v;
-    });
     root.getElementById("inp-rate")?.addEventListener("change", (e) => {
       const v = Number(e.target.value);
       if (!isNaN(v)) this._topoDraft.kwh_rate = v;

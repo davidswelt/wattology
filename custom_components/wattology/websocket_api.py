@@ -306,7 +306,6 @@ def async_register_websocket_commands(hass: Any) -> None:
         merged[CONF_PHASE_SENSORS] = clean_phases
         merged[CONF_CIRCUIT_SENSORS] = clean_circuits
         merged[CONF_DOMAINS] = _parse_domain_list(msg.get("domains"))
-        merged[CONF_HOURS] = max(24.0, min(720.0, float(msg.get("hours", DEFAULT_HOURS))))
         merged[CONF_KWH_RATE] = max(0.0, float(msg.get("kwh_rate", 0.0)))
         merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
         _apply_options_update(hass, entry, coord, merged)

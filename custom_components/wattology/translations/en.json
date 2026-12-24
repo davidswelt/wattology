@@ -13,7 +13,6 @@
           "total_sensor": "Whole-house total power sensor",
           "phase_sensors": "Phase or circuit power sensors",
           "domains": "Tracked controllable domains",
-          "hours": "History lookback window",
           "kwh_rate": "Electricity tariff (per kWh)",
           "reset_to_detected": "Reset & re-detect topology (re-populates detected meters; keeps device overrides)"
         }
