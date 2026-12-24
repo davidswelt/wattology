@@ -718,6 +718,7 @@ def estimate_current_room_power(
                 "watts": round(val_w, 1),
                 "kind": "metered",
                 "entity_id": ms,
+                "group_details": "",
             })
 
     # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
@@ -786,7 +787,7 @@ def estimate_current_room_power(
                 if wc > 0.0:
                     circuit_smart_sum[c_eid] += wc * level
         if cur_load >= 1.0:
-            tooltip = (
+            group_details = (
                 ", ".join(dict.fromkeys(_friendly_name(m) for m in members))
                 if len(members) > 1
                 else ""
@@ -798,7 +799,7 @@ def estimate_current_room_power(
                 "watts": round(cur_load, 1),
                 "kind": "estimated",
                 "entity_id": members[0] if len(members) == 1 else "",
-                "tooltip": tooltip,
+                "group_details": group_details,
             })
 
     # Apply any manual overrides for devices that were unobserved/absent from model["features"]
@@ -818,6 +819,7 @@ def estimate_current_room_power(
                 "watts": round(cur_load, 1),
                 "kind": "override",
                 "entity_id": ov_key,
+                "group_details": "",
             })
 
     # Unified live circuit residual: R_k(t) = max(0, C_k(t) - sum(smart loads on C_k)).
@@ -841,6 +843,7 @@ def estimate_current_room_power(
                 "watts": round(rem_w, 1),
                 "kind": "circuit_residual",
                 "entity_id": c_eid,
+                "group_details": "",
             })
 
     active_consumers.sort(key=lambda c: -float(c["watts"]))
