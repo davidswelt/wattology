@@ -206,7 +206,9 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         if self._uid_suffix == "estimated_total_power":
             live = self.coordinator.compute_live_rooms()
             if live:
-                attrs["top_consumers"] = list(live.get("active_consumers") or [])[:12]
+                attrs["top_consumers"] = [
+                    c for c in (live.get("active_consumers") or []) if float(c.get("watts") or 0.0) >= 5.0
+                ][:12]
         return attrs
 
 
