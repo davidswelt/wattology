@@ -359,34 +359,6 @@ def build_wattology_dashboard_config(
     # ------------------------------------------------------------------
     # 4. Top Consumers (live metered + estimated active loads, ranked by W)
     # ------------------------------------------------------------------
-    top_consumers_md = (
-        f"{{% set tot = states['{est_total}'] -%}}\n"
-        "{% set items = (tot.attributes.get('top_consumers') or []) if tot is not none else [] -%}\n"
-        "{% if items -%}\n"
-        "| Consumer | Area | Now |\n"
-        "|:---|:---|---:|\n"
-        "{% for c in items -%}\n"
-        "  {% set w_txt = (c.watts | round(0) | int | string) ~ '\u00a0W' -%}\n"
-        "  {% set eid = c.get('entity_id', '') -%}\n"
-        "  {% if eid -%}\n"
-        "    {% set w_cell = w_txt ~ '\u00a0[↗](/history?entity_id=' ~ eid ~ ')' -%}\n"
-        "  {% else -%}\n"
-        "    {% set w_cell = w_txt -%}\n"
-        "  {% endif -%}\n"
-        "  {% set details = c.get('group_details') or c.get('tooltip', '') -%}\n"
-        "  {% if details -%}\n"
-        "    {% set name_cell = '<span title=\"' ~ (details | replace('\"', '&quot;')) ~ '\" style=\"text-decoration:underline dotted;cursor:help\">' ~ c.name ~ '</span>' -%}\n"
-        "  {% else -%}\n"
-        "    {% set name_cell = c.name -%}\n"
-        "  {% endif -%}\n"
-        "  {% set area_nb = c.area | replace(' ', '\u00a0') -%}\n"
-        "  {% set area_cell = (area_nb ~ '\u00a0[↗](/config/areas/area/' ~ c.area_slug ~ ')') if c.area_slug in areas() else area_nb -%}\n"
-        "| {{ name_cell }} | {{ area_cell }} | {{ w_cell }} |\n"
-        "{% endfor -%}\n"
-        "{% else -%}\n"
-        "_Only House Baseline is drawing power right now._\n"
-        "{% endif -%}"
-    )
     sections.append({
         "type": "grid",
         "cards": [
@@ -396,8 +368,8 @@ def build_wattology_dashboard_config(
                 "heading_style": "title",
             },
             {
-                "type": "markdown",
-                "content": top_consumers_md,
+                "type": "custom:wattology-top-consumers-card",
+                "entity": est_total,
                 "grid_options": {"columns": "full"},
             },
         ],

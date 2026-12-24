@@ -1423,3 +1423,189 @@ class WattologySettingsCard extends HTMLElement {
 if (!customElements.get("wattology-settings-card")) {
   customElements.define("wattology-settings-card", WattologySettingsCard);
 }
+
+/* Stateful Top Consumers table card — preserves expanded group details across live updates. */
+class WattologyTopConsumersCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._config = {};
+    this._expanded = new Set();
+    this._lastSig = null;
+  }
+
+  setConfig(config) {
+    this._config = config || {};
+    this._lastSig = null;
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    const eid = this._config.entity;
+    const st = eid && hass && hass.states ? hass.states[eid] : null;
+    const items = (st && st.attributes && Array.isArray(st.attributes.top_consumers))
+      ? st.attributes.top_consumers
+      : [];
+    const sig = JSON.stringify(items);
+    if (sig !== this._lastSig) {
+      this._lastSig = sig;
+      this._render(items);
+    }
+  }
+
+  getCardSize() {
+    return 4;
+  }
+
+  _esc(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  _render(itemsArg) {
+    const eid = this._config.entity;
+    const st = eid && this._hass && this._hass.states ? this._hass.states[eid] : null;
+    const items = Array.isArray(itemsArg)
+      ? itemsArg
+      : ((st && st.attributes && Array.isArray(st.attributes.top_consumers)) ? st.attributes.top_consumers : []);
+    const areasObj = (this._hass && this._hass.areas) ? this._hass.areas : {};
+
+    const rowsHtml = items.map((c) => {
+      const name = String(c.name || "");
+      const details = String(c.group_details || c.tooltip || "");
+      const key = `${c.area_slug || ""}:${name}`;
+      const isOpen = this._expanded.has(key);
+      const area = String(c.area || "");
+      const areaSlug = String(c.area_slug || "");
+      const hasAreaLink = Boolean(areaSlug && areasObj && Object.prototype.hasOwnProperty.call(areasObj, areaSlug));
+      const areaCell = hasAreaLink
+        ? `${this._esc(area)}&nbsp;<a class="ext" href="/config/areas/area/${encodeURIComponent(areaSlug)}" title="Open area">↗</a>`
+        : this._esc(area);
+      const watts = Math.round(Number(c.watts || 0));
+      const cEid = String(c.entity_id || "");
+      const nowCell = cEid
+        ? `${watts}&nbsp;W&nbsp;<a class="ext" href="/history?entity_id=${encodeURIComponent(cEid)}" title="View history">↗</a>`
+        : `${watts}&nbsp;W`;
+
+      const nameCell = details
+        ? `<button type="button" class="grp-btn" data-grp-key="${this._esc(key)}" title="${this._esc(details)}" aria-expanded="${isOpen ? "true" : "false"}">
+             <span class="chev">${isOpen ? "▾" : "▸"}</span>
+             <span class="grp-lbl">${this._esc(name)}</span>
+           </button>
+           ${isOpen ? `<div class="grp-details">${this._esc(details)}</div>` : ""}`
+        : `<span>${this._esc(name)}</span>`;
+
+      return `<tr>
+        <td class="col-name">${nameCell}</td>
+        <td class="col-area">${areaCell}</td>
+        <td class="col-now">${nowCell}</td>
+      </tr>`;
+    }).join("");
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host { display: block; }
+        ha-card {
+          padding: 12px 16px;
+          color: var(--primary-text-color);
+          font-size: 14px;
+        }
+        table {
+          width: 100%;
+          border-collapse: collapse;
+        }
+        th {
+          text-align: left;
+          font-weight: 600;
+          font-size: 13px;
+          color: var(--secondary-text-color);
+          padding: 6px 8px;
+          border-bottom: 1px solid var(--divider-color, rgba(127,127,127,0.28));
+        }
+        th.col-now, td.col-now {
+          text-align: right;
+          white-space: nowrap;
+          font-variant-numeric: tabular-nums;
+        }
+        td {
+          padding: 7px 8px;
+          vertical-align: top;
+          border-bottom: 1px solid var(--divider-color, rgba(127,127,127,0.14));
+        }
+        tr:last-child td { border-bottom: none; }
+        td.col-area { white-space: nowrap; }
+        a.ext {
+          color: var(--primary-color, #03a9f4);
+          text-decoration: none;
+          font-size: 12px;
+        }
+        a.ext:hover { text-decoration: underline; }
+        .grp-btn {
+          display: inline-flex;
+          align-items: baseline;
+          gap: 5px;
+          padding: 0;
+          margin: 0;
+          border: none;
+          background: transparent;
+          color: inherit;
+          font: inherit;
+          text-align: left;
+          cursor: pointer;
+        }
+        .grp-btn:hover .grp-lbl { text-decoration: underline dotted; }
+        .chev {
+          display: inline-block;
+          width: 11px;
+          color: var(--secondary-text-color);
+          font-size: 12px;
+        }
+        .grp-details {
+          margin-top: 4px;
+          padding-left: 16px;
+          font-size: 12.5px;
+          line-height: 1.45;
+          color: var(--secondary-text-color);
+        }
+        .empty {
+          color: var(--secondary-text-color);
+          font-style: italic;
+          padding: 4px 2px;
+        }
+      </style>
+      <ha-card>
+        ${items.length
+          ? `<table>
+               <thead>
+                 <tr>
+                   <th>Consumer</th>
+                   <th>Area</th>
+                   <th class="col-now">Now</th>
+                 </tr>
+               </thead>
+               <tbody>${rowsHtml}</tbody>
+             </table>`
+          : `<div class="empty">Only House Baseline is drawing power right now.</div>`}
+      </ha-card>
+    `;
+
+    this.shadowRoot.querySelectorAll(".grp-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.dataset.grpKey;
+        if (!k) return;
+        if (this._expanded.has(k)) this._expanded.delete(k);
+        else this._expanded.add(k);
+        this._render(items);
+      });
+    });
+  }
+}
+
+if (!customElements.get("wattology-top-consumers-card")) {
+  customElements.define("wattology-top-consumers-card", WattologyTopConsumersCard);
+}

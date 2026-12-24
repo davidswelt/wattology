@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Replaced the Top Consumers Markdown card with a stateful `wattology-top-consumers-card` Web Component so expanded group details stay open across live wattage updates and also show native hover tooltips on desktop.
+- Bumped `DASHBOARD_SCHEMA_VERSION` to `13` to auto-refresh dashboards and bust frontend JS cache.
+
 ## 0.1.3
 
 - Fixed blank **Top Consumers** card when metered appliances, manual overrides, or circuit residuals were active (renamed `tooltip` to `group_details` across all consumer types and made template lookups safe under strict Jinja2).
