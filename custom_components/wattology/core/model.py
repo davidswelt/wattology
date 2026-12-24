@@ -694,6 +694,11 @@ def estimate_current_room_power(
                 if wc > 0.0:
                     circuit_smart_sum[c_eid] += wc * level
         if cur_load >= 1.0:
+            tooltip = (
+                ", ".join(dict.fromkeys(_friendly_name(m) for m in members))
+                if len(members) > 1
+                else ""
+            )
             active_consumers.append({
                 "name": _group_label(list(members), area),
                 "area": area,
@@ -701,6 +706,7 @@ def estimate_current_room_power(
                 "watts": round(cur_load, 1),
                 "kind": "estimated",
                 "entity_id": members[0] if len(members) == 1 else "",
+                "tooltip": tooltip,
             })
 
     # Apply any manual overrides for devices that were unobserved/absent from model["features"]
