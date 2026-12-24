@@ -735,7 +735,7 @@ class WattologySettingsCard extends HTMLElement {
                               <div class="dev-name">${this._esc(item.name)}</div>
                               ${
                                 item.subtext
-                                  ? `<div class="dd-sub" style="margin-top:1px">${this._esc(item.subtext)}</div>`
+                                  ? `<div class="dev-sub" style="margin-top:2px;line-height:1.4;${item.subtext.includes(".") && !item.subtext.includes(",") ? "font-family:monospace;font-size:11px" : ""}">${this._esc(item.subtext)}</div>`
                                   : ""
                               }
                               <div class="dev-sub">

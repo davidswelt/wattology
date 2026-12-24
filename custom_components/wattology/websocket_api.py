@@ -163,9 +163,8 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             members = [str(m) for m in (f.get("members") or []) if m]
             if len(members) > 1:
                 gkey = str(f.get("name") or members[0])
-                names = [states_by_id.get(m, m) for m in members]
-                preview = ", ".join(names[:3]) + (f", +{len(names) - 3} more" if len(names) > 3 else "")
-                group_member_preview[gkey] = preview
+                names = list(dict.fromkeys(states_by_id.get(m, m) for m in members))
+                group_member_preview[gkey] = ", ".join(names)
 
     raw_groups = _build_override_groups(hass, coord, overrides)
     rooms_out: list[dict[str, Any]] = []
