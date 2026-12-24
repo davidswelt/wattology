@@ -1121,6 +1121,38 @@ def solve_nnls(
     if n_feat == 0:
         return np.zeros(0, dtype=float)
 
+    # First-pass scan for clean "solo" transitions (delta mode, where only one device
+    # changed). Provides a 50%-breakdown-point robust prior & IRLS warm-start so
+    # simultaneous appliance spikes can't corrupt iteration 0 and joint scene switches
+    # don't shrink solo-evidenced loads toward 0 W.
+    w_prior = np.zeros(n_feat, dtype=float)
+    prior_reg = np.full(n_feat, float(ridge), dtype=float)
+    has_solo_prior = np.zeros(n_feat, dtype=bool)
+    if has_intercept:
+        prior_reg[0] = 0.0
+    elif robust and n_samples >= 4:
+        abs_X = np.abs(X)
+        row_l1 = np.sum(abs_X, axis=1)
+        for j in range(n_feat):
+            solo_mask = (abs_X[:, j] >= 0.25) & ((row_l1 - abs_X[:, j]) < 0.05)
+            n_solo = int(np.sum(solo_mask))
+            if n_solo < 3:
+                continue
+            est_j = y[solo_mask] / X[solo_mask, j]
+            med_j = float(np.median(est_j))
+            mad_j = 1.4826 * float(np.median(np.abs(est_j - med_j)))
+            se_j = max(mad_j / math.sqrt(n_solo), 2.5)
+            w_clamped = max(0.0, med_j)
+            if upper_bounds is not None and math.isfinite(float(upper_bounds[j])):
+                w_clamped = min(w_clamped, float(upper_bounds[j]))
+            # Accept solo evidence only when >= 3 solo transitions tightly agree
+            if se_j <= max(12.0, 0.20 * max(w_clamped, 10.0)):
+                w_prior[j] = w_clamped
+                has_solo_prior[j] = True
+                # Gentle solo-centered ridge: anchors against 0-shrinkage & scene leakage
+                # without overriding strong joint likelihood evidence.
+                prior_reg[j] = max(float(ridge), min(0.15, 10.0 / (se_j * se_j)))
+
     def _fit_weighted(sample_w: np.ndarray | None) -> np.ndarray:
         if sample_w is not None:
             sqrt_w = np.sqrt(sample_w)
@@ -1130,13 +1162,12 @@ def solve_nnls(
             Xw = X
             yw = y
         A = Xw.T @ Xw
-        if ridge > 0:
-            reg_diag = np.full(n_feat, ridge, dtype=float)
-            if has_intercept:
-                reg_diag[0] = 0.0
-            A = A + np.diag(reg_diag)
         b = Xw.T @ yw
-        w = np.zeros(n_feat, dtype=float)
+        if np.any(prior_reg > 0):
+            A = A + np.diag(prior_reg)
+            if np.any(has_solo_prior):
+                b = b + prior_reg * w_prior
+        w = np.where(has_solo_prior, w_prior, 0.0)
         if has_intercept and n_samples > 0:
             w[0] = max(0.0, float(np.percentile(y, 10)))
         diag = np.diag(A)
@@ -1157,6 +1188,9 @@ def solve_nnls(
 
     base_w = sample_weights
     w = _fit_weighted(base_w)
+    if np.any(has_solo_prior):
+        # Warm-start IRLS residuals with clean solo medians for solo-evidenced loads
+        w = np.where(has_solo_prior, w_prior, w)
     if robust and n_samples > n_feat:
         huber_warmup = min(2, irls_iters)
         for it in range(irls_iters):
