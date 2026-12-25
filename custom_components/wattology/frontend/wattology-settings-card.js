@@ -271,14 +271,13 @@ class WattologySettingsCard extends HTMLElement {
       this._data = res;
       this._topoDraft = this._makeTopoDraft(res.options);
       this._saving = false;
-      const nOv = Object.keys(this._overrides).length;
       const nPh = this._topoDraft.phase_sensors.length;
       const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
       const det = res.detected?.total_sensor || res.options.total_sensor || "auto";
       this._showToast(
         `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
           nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
-        }). Kept ${nOv} wattage override${nOv === 1 ? "" : "s"}.`
+        }).`
       );
     } catch (err) {
       this._saving = false;
