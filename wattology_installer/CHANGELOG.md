@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.8
+
+- **Fixed Wattology Installer auto-restart**: switched to the `homeassistant/restart` Core service endpoint (compatible with `homeassistant_api: true`).
+- **1-click Update support**: the installer add-on now stays running idly (~1 MB RAM) and skips re-copying on normal reboots, so clicking **Update** in Home Assistant automatically installs future releases and restarts HA Core. *(If your installer was previously stopped, click **Start** once after updating to `0.1.8`.)*
+
 ## 0.1.7
 
 - **Major RAM reduction during history fetch & initial fit**: Queries recorder history one entity at a time with trimmed attributes, compacts power sensor histories into deadband-thinned float64 arrays (`CompactSeries`, collapsing chatty 1–2 W noise by >95%), prefetches topology over 48 h instead of the full window, releases raw history before NNLS fitting, and caps the first-run fit window to 5 days on ≤ 2.5 GB RAM hosts (e.g., Home Assistant Yellow).
