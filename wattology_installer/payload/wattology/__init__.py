@@ -31,12 +31,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 1. Load persisted model immediately so sensors have values at boot without waiting.
     has_saved = await coordinator.async_load_persisted()
 
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
     # 2. Only auto-fit on initial install (when no persisted model exists yet).
-    #    Once fitted and stored in `.storage`, startups reuse the saved model
-    #    immediately and refits are triggered manually via the Refit button.
+    #    Run in the background so `async_setup_entry` returns immediately and is
+    #    never cancelled by Home Assistant's setup timeout on slower hardware.
     if not has_saved:
         if getattr(hass, "is_running", True):
-            await coordinator.async_refresh()
+            hass.async_create_task(coordinator.async_request_refresh())
         else:
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
             from homeassistant.core import callback
@@ -48,9 +51,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
             )
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # 3. Auto-create the sidebar Wattology dashboard once entities are registered,
     #    and refresh it automatically if a subsequent refit changes meter topology/phases.
@@ -100,7 +100,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator is not None:
         coordinator.async_shutdown_listeners()
-    unload_ok = await hass.config_entries.async_unload_entry_platforms(entry, PLATFORMS)
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unload_ok

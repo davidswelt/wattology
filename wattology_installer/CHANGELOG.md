@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- **Fixed Reconfigure / reload failure (`failed_unload`)**: Corrected `async_unload_entry` in `__init__.py` to call `hass.config_entries.async_unload_platforms(entry, PLATFORMS)`.
+- **Non-blocking initial setup**: Scheduled the first-run model fit in the background instead of awaiting it inside `async_setup_entry`, preventing Home Assistant's 2-minute setup timeout from cancelling initial learning on slower hardware (e.g., Home Assistant Green).
+
 ## 0.1.9
 
 - **Removed automatic HA restart**: Wattology Installer now never restarts Home Assistant automatically; after installing or updating files, it always posts a Home Assistant notification prompting you to restart when ready.
