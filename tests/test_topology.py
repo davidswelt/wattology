@@ -593,6 +593,70 @@ class TestPowerTopology(unittest.TestCase):
         dropped_ids = {eid for eid, _ in dropped}
         self.assertEqual(dropped_ids, {"sensor.dak_eenheid_w", "sensor.maand_top_w", "sensor.terug_stroom_w"})
 
+    def test_pv_and_battery_supply_balance_not_treated_as_circuits(self) -> None:
+        """Supply-side balance (evcc_home_power = PV + Battery + Grid L1..L3) must NOT
+        be partitioned into circuits under evcc_home_power; it should fall back cleanly
+        to a single-meter topology while still allowing real CT circuits with minor -3W noise."""
+        rng = np.random.default_rng(2026)
+        n = 120
+        t0 = dt.datetime(2026, 12, 24, 8, 0, tzinfo=dt.timezone.utc)
+
+        # True house consumption (always >= 200 W)
+        home_power = 400.0 + 1200.0 * (rng.random(n) < 0.35) + rng.normal(0.0, 5.0, n)
+        # PV generation (0 to 3000 W)
+        pv = np.where(np.arange(n) % 24 < 12, 2000.0 * rng.random(n), 0.0)
+        # Bidirectional battery: charges (-1000 W) when PV > home, discharges (+500 W) at night
+        battery = np.where(pv > home_power, -(pv - home_power) * 0.6, 300.0)
+        # Net grid across 3 phases completes the exact conservation identity:
+        # home_power = pv + battery + grid_l1 + grid_l2 + grid_l3
+        grid_tot = home_power - pv - battery
+        grid_l1 = grid_tot * 0.4
+        grid_l2 = grid_tot * 0.35
+        grid_l3 = grid_tot - grid_l1 - grid_l2
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(seconds=60 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        states = [
+            {"entity_id": "sensor.evcc_home_power", "state": "400", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "EVCC Home Power"}},
+            {"entity_id": "sensor.evcc_pv_power", "state": "1200", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "EVCC PV Power"}},
+            {"entity_id": "sensor.evcc_battery_power", "state": "-500", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "EVCC Battery Power"}},
+            {"entity_id": "sensor.grid_l1_power", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Grid L1"}},
+            {"entity_id": "sensor.grid_l2_power", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Grid L2"}},
+            {"entity_id": "sensor.grid_l3_power", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Grid L3"}},
+        ]
+        dev_map = {
+            "sensor.evcc_home_power": "dev_evcc",
+            "sensor.evcc_pv_power": "dev_pv",
+            "sensor.evcc_battery_power": "dev_bat",
+            "sensor.grid_l1_power": "dev_grid",
+            "sensor.grid_l2_power": "dev_grid",
+            "sensor.grid_l3_power": "dev_grid",
+        }
+        hist = {
+            "sensor.evcc_home_power": _rows(home_power),
+            "sensor.evcc_pv_power": _rows(pv),
+            "sensor.evcc_battery_power": _rows(battery),
+            "sensor.grid_l1_power": _rows(grid_l1),
+            "sensor.grid_l2_power": _rows(grid_l2),
+            "sensor.grid_l3_power": _rows(grid_l3),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["total_sensor"], "sensor.evcc_home_power")
+        self.assertEqual(topo["topology"], "single")
+        self.assertEqual(topo["phase_sensors"], [])
+
+        # Bidirectional battery is also excluded if evaluated as a metered consumer
+        states_by_id = {s["entity_id"]: s for s in states}
+        kept, dropped = pnf.filter_metered_consumers_from_history(
+            ["sensor.evcc_battery_power"], hist, states_by_id, "sensor.evcc_home_power"
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped[0][0], "sensor.evcc_battery_power")
+
 
 if __name__ == "__main__":
     unittest.main()
