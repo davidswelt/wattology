@@ -1080,6 +1080,35 @@ class TestHAComponent(unittest.TestCase):
             self.assertEqual(room_s.written, 2)
             self.assertEqual(room_s.native_value, 0.0)
 
+    def test_async_unload_entry_calls_async_unload_platforms(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology import async_unload_entry
+        from custom_components.wattology.const import DOMAIN, PLATFORMS
+
+        unloaded: list[tuple[Any, Any]] = []
+        shutdown_called = False
+
+        class _StrictConfigEntries:
+            async def async_unload_platforms(self, entry: Any, platforms: Any) -> bool:
+                unloaded.append((entry, tuple(platforms)))
+                return True
+
+        class _FakeCoord:
+            def async_shutdown_listeners(self) -> None:
+                nonlocal shutdown_called
+                shutdown_called = True
+
+        hass = _FakeHass([])
+        hass.config_entries = _StrictConfigEntries()
+        entry = types.SimpleNamespace(entry_id="test_unload_id", data={}, options={})
+        hass.data[DOMAIN] = {entry.entry_id: _FakeCoord()}
+
+        ok = asyncio.run(async_unload_entry(hass, entry))
+        self.assertTrue(ok)
+        self.assertTrue(shutdown_called)
+        self.assertEqual(unloaded, [(entry, PLATFORMS)])
+        self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
+
 
 if __name__ == "__main__":
     unittest.main()
