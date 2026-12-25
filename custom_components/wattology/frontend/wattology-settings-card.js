@@ -843,7 +843,7 @@ class WattologySettingsCard extends HTMLElement {
               <div class="header-left">
                 <div class="icon-badge">⚡</div>
                 <div>
-                  <h1 class="title">Wattology Settings</h1>
+                  <h1 class="title">Wattology Settings${d.version ? ` <span style="font-size:12px;font-weight:500;color:var(--secondary-text-color);margin-left:6px">v${this._esc(d.version)}</span>` : ""}</h1>
                   <div class="subtitle">${this._esc(modelSub || "Ready")}</div>
                 </div>
               </div>
@@ -1814,6 +1814,7 @@ class WattologyRoomsCard extends HTMLElement {
     const stSummary = stObj
       ? {
           state: stObj.state,
+          version: stObj.attributes && stObj.attributes.version,
           updated_at: stObj.attributes && stObj.attributes.updated_at,
           topology: stObj.attributes && stObj.attributes.topology,
           active_features: stObj.attributes && stObj.attributes.active_features,
@@ -1896,10 +1897,11 @@ class WattologyRoomsCard extends HTMLElement {
     let footHtml = "";
     const st = data.status;
     if (st) {
+      const verTag = st.version ? `Wattology v${st.version}` : "";
       if (st.state === "learning") {
-        footHtml = `<div class="meta-foot"><em>⏳ Learning power loads from history…</em></div>`;
+        footHtml = `<div class="meta-foot"><em>⏳ Learning power loads from history…</em>${verTag ? ` · ${_wattologyEsc(verTag)}` : ""}</div>`;
       } else if (st.state === "warming_up") {
-        footHtml = `<div class="meta-foot"><em>⏳ Waiting for enough history to estimate loads…</em></div>`;
+        footHtml = `<div class="meta-foot"><em>⏳ Waiting for enough history to estimate loads…</em>${verTag ? ` · ${_wattologyEsc(verTag)}` : ""}</div>`;
       } else {
         const parts = [];
         const updStr = this._formatUpdated(st.updated_at);
@@ -1908,6 +1910,7 @@ class WattologyRoomsCard extends HTMLElement {
         if (st.active_features) parts.push(`${st.active_features} loads`);
         if (st.test_r2 !== null && st.test_r2 !== undefined) parts.push(`R²\u00a0${Number(st.test_r2).toFixed(2)}`);
         if (st.test_mae_w !== null && st.test_mae_w !== undefined) parts.push(`±${Math.round(Number(st.test_mae_w))}\u00a0W`);
+        if (verTag) parts.push(verTag);
         footHtml = `<div class="meta-foot">${_wattologyEsc(parts.join(" · "))}</div>`;
       }
     }

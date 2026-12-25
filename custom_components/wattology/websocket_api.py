@@ -28,6 +28,7 @@ from .const import (
     DEFAULT_DOMAINS,
     DEFAULT_HOURS,
     DOMAIN,
+    INTEGRATION_VERSION,
 )
 from .core.topology import (
     discover_metered_power_sensors,
@@ -223,6 +224,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "uncertain_devices": uncertain_names,
         "currency": currency,
         "status": status_str,
+        "version": INTEGRATION_VERSION,
         "learning": status_str in ("learning", "fitting", "refitting"),
     }
 

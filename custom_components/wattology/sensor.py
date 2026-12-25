@@ -27,7 +27,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, INTEGRATION_VERSION
 from .coordinator import WattologyCoordinator
 from .core.model import slugify_area
 
@@ -396,6 +396,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
         attrs: dict[str, Any] = {
             "wattology_role": "status",
+            "version": INTEGRATION_VERSION,
             "last_error": self.coordinator.last_error,
             "topology": topo.get("topology"),
             "topology_description": topo.get("description"),
