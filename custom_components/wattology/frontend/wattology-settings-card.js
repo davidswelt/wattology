@@ -796,7 +796,15 @@ class WattologySettingsCard extends HTMLElement {
                                   : ""
                               }
                               <div class="dev-sub">
-                                ${item.inferred > 0 ? `Inferred: ${Math.round(item.inferred)} W` : "Not yet observed"}
+                                ${
+                                  item.inferred > 0
+                                    ? item.ci95 != null && item.ci95 > 0
+                                      ? item.inferred < item.ci95
+                                        ? `Inferred: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
+                                        : `Inferred: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
+                                      : `Inferred: ${Math.round(item.inferred)} W`
+                                    : "Not yet observed"
+                                }
                                 ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
                               </div>
                             </div>
