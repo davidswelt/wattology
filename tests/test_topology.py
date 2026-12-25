@@ -657,6 +657,70 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(kept, [])
         self.assertEqual(dropped[0][0], "sensor.evcc_battery_power")
 
+    def test_deduplicate_cross_integration_metered_consumers_preserves_grouped_lamps(self) -> None:
+        """Duplicate sensors from two integrations reporting the same wallbox or washing
+        machine are deduplicated to one each, while two identical 45 W grouped floor-lamp
+        smart plugs switched together are both preserved."""
+        rng = np.random.default_rng(77)
+        n = 120
+        t0 = dt.datetime(2026, 12, 24, 8, 0, tzinfo=dt.timezone.utc)
+
+        # Wallbox charging at 7360 W for 30 minutes
+        wb = np.zeros(n)
+        wb[20:50] = 7360.0 + rng.normal(0.0, 10.0, 30)
+        wb_dup = wb * 1.01 + rng.normal(0.0, 8.0, n)
+        wb_dup = np.clip(wb_dup, 0.0, None)
+
+        # Washing machine with varying wash/heat/spin cycle (200 W - 2100 W)
+        wm = np.zeros(n)
+        wm[60:70] = 200.0
+        wm[70:85] = 2050.0
+        wm[85:95] = 450.0
+        wm_dup = wm + rng.normal(0.0, 5.0, n)
+        wm_dup = np.clip(wm_dup, 0.0, None)
+
+        # Two identical 45 W floor lamps on separate smart plugs, switched on/off together
+        lamp = np.where((np.arange(n) >= 10) & (np.arange(n) < 100), 45.0, 0.0)
+        total = 500.0 + wb + wm + 2.0 * lamp
+
+        def _rows(arr: np.ndarray, stride: int = 1) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(arr[i]):.1f}", "last_changed": (t0 + dt.timedelta(seconds=60 * i)).isoformat()}
+                for i in range(0, n, stride)
+            ]
+
+        cands = [
+            "sensor.evcc_wallbox_power",
+            "sensor.native_wallbox_power",
+            "sensor.plug_washing_machine_power",
+            "sensor.bosch_washing_machine_power",
+            "sensor.plug_lamp_left_power",
+            "sensor.plug_lamp_right_power",
+        ]
+        states_by_id = {
+            eid: {"entity_id": eid, "state": "0", "attributes": {"unit_of_measurement": "W"}}
+            for eid in ["sensor.total_power", *cands]
+        }
+        hist = {
+            "sensor.total_power": _rows(total),
+            "sensor.evcc_wallbox_power": _rows(wb, stride=2),         # lower frequency
+            "sensor.native_wallbox_power": _rows(wb_dup, stride=1),   # higher frequency -> preferred
+            "sensor.plug_washing_machine_power": _rows(wm),
+            "sensor.bosch_washing_machine_power": _rows(wm_dup),
+            "sensor.plug_lamp_left_power": _rows(lamp),
+            "sensor.plug_lamp_right_power": _rows(lamp),
+        }
+        kept, dropped = pnf.filter_metered_consumers_from_history(cands, hist, states_by_id, "sensor.total_power")
+        # Exactly one wallbox (higher-frequency native), one washing machine, and BOTH 45 W lamps
+        self.assertIn("sensor.native_wallbox_power", kept)
+        self.assertNotIn("sensor.evcc_wallbox_power", kept)
+        self.assertIn("sensor.plug_washing_machine_power", kept)
+        self.assertNotIn("sensor.bosch_washing_machine_power", kept)
+        self.assertIn("sensor.plug_lamp_left_power", kept)
+        self.assertIn("sensor.plug_lamp_right_power", kept)
+        self.assertEqual(len(dropped), 2)
+        self.assertTrue(all("duplicate of" in reason for _, reason in dropped))
+
 
 if __name__ == "__main__":
     unittest.main()

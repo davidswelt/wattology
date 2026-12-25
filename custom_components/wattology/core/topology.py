@@ -1173,6 +1173,7 @@ def filter_metered_consumers_from_history(
 
     kept: list[str] = []
     dropped: list[tuple[str, str]] = []
+    zoh_by_id: dict[str, np.ndarray] = {}
     for eid in metered_sensors:
         pts = series_by_id.get(eid)
         if not pts or len(pts) < 2:
@@ -1223,6 +1224,65 @@ def filter_metered_consumers_from_history(
                         continue
 
         kept.append(eid)
+        zoh_by_id[eid] = my
+
+    # 5. Cross-integration duplicate load deduplication (e.g. EVCC + native wallbox,
+    #    or smart plug + appliance integration reporting the same washing machine).
+    #    Restricted to high-power (>500 W) or varying (>100 W, std>15 W) loads so two
+    #    identical grouped binary smart-plug lamps (e.g. 45 W each) are never collapsed.
+    def _is_dedup_eligible(arr: np.ndarray) -> bool:
+        fin = arr[np.isfinite(arr)]
+        if len(fin) < 10:
+            return False
+        p95 = float(np.percentile(fin, 95))
+        if p95 < 100.0:
+            return False
+        active = fin[fin > 10.0]
+        if len(active) < 5:
+            return False
+        return p95 >= 500.0 or float(np.std(active)) > 15.0
+
+    dup_dropped: set[str] = set()
+    for idx_a in range(len(kept)):
+        ei = kept[idx_a]
+        if ei in dup_dropped or ei not in zoh_by_id:
+            continue
+        yi = zoh_by_id[ei]
+        if not _is_dedup_eligible(yi):
+            continue
+        for idx_b in range(idx_a + 1, len(kept)):
+            ej = kept[idx_b]
+            if ej in dup_dropped or ej not in zoh_by_id:
+                continue
+            yj = zoh_by_id[ej]
+            if not _is_dedup_eligible(yj):
+                continue
+            both = np.isfinite(yi) & np.isfinite(yj)
+            if int(np.sum(both)) < 15:
+                continue
+            yi_b = yi[both]
+            yj_b = yj[both]
+            active_pair = (yi_b > 10.0) | (yj_b > 10.0)
+            if int(np.sum(active_pair)) < 10:
+                continue
+            if float(np.std(yi_b)) < 5.0 or float(np.std(yj_b)) < 5.0:
+                continue
+            corr = float(np.corrcoef(yi_b, yj_b)[0, 1])
+            if not np.isfinite(corr) or corr < 0.97:
+                continue
+            scale = max(float(np.median(np.maximum(yi_b[active_pair], yj_b[active_pair]))), 1.0)
+            rel_err = float(np.median(np.abs(yi_b[active_pair] - yj_b[active_pair]))) / scale
+            if rel_err <= 0.08:
+                # Keep the sensor with more history points (higher update fidelity)
+                if len(series_by_id.get(ej, [])) > len(series_by_id.get(ei, [])):
+                    dup_dropped.add(ei)
+                    dropped.append((ei, f"duplicate of {ej} (r={corr:.2f})"))
+                    break
+                dup_dropped.add(ej)
+                dropped.append((ej, f"duplicate of {ei} (r={corr:.2f})"))
+
+    if dup_dropped:
+        kept = [eid for eid in kept if eid not in dup_dropped]
     return kept, dropped
 
 
