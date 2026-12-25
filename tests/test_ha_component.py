@@ -154,6 +154,7 @@ def _install_ha_stubs() -> None:
     ev_mod = _mod("homeassistant.helpers.event")
     ev_mod.async_track_state_change_event = lambda hass, eids, cb: (lambda: None)
     ev_mod.async_track_time_interval = lambda hass, cb, interval: (lambda: None)
+    ev_mod.async_call_later = lambda hass, delay, cb: (lambda: None)
 
     sel_mod = _mod("homeassistant.helpers.selector")
     sel_mod.EntitySelector = lambda cfg=None: cfg
@@ -1005,6 +1006,79 @@ class TestHAComponent(unittest.TestCase):
                 sys.modules.pop("homeassistant.components.recorder", None)
             else:
                 sys.modules["homeassistant.components.recorder"] = prev_rec
+
+    def test_live_sensor_throttling_and_unchanged_state_suppression(self) -> None:
+        _install_ha_stubs()
+        from unittest.mock import patch
+        from custom_components.wattology import coordinator as coord_mod
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.sensor import (
+            CumulativeEnergySensor,
+            RoomEstimatedPowerSensor,
+        )
+
+        scheduled_flushes: list[Any] = []
+
+        def _fake_call_later(_hass: Any, _delay: float, cb: Any) -> Any:
+            scheduled_flushes.append(cb)
+            return lambda: None
+
+        states = [
+            {"entity_id": "sensor.tot", "state": "200.0", "attributes": {"unit_of_measurement": "W"}},
+            {"entity_id": "light.k", "state": "on", "attributes": {}},
+        ]
+        hass = _FakeHass(states)
+        entry = types.SimpleNamespace(entry_id="test_throttle", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": [],
+            "baseline_total": 100.0,
+            "metered_consumers": [],
+            "features": [
+                {"name": "light.k", "members": ["light.k"], "area": "Kitchen", "watts_total": 100.0, "model_type": "binary", "dominant_phases": []},
+            ],
+        }
+
+        room_s = RoomEstimatedPowerSensor(coord, entry.entry_id, "Kitchen")
+        energy_s = CumulativeEnergySensor(coord, entry.entry_id, area="Kitchen")
+        dispatches = 0
+
+        def _on_live(live: Any) -> None:
+            nonlocal dispatches
+            dispatches += 1
+            room_s._on_live_update(live)
+            energy_s._on_live_update(live)
+
+        coord._live_listeners.append(_on_live)
+
+        # Simulate 60 rapid 1-second meter ticks within 10s
+        fake_now = [1000.0]
+        with patch.object(coord_mod, "async_call_later", _fake_call_later), \
+             patch.object(coord_mod.time, "monotonic", lambda: fake_now[0]):
+            for i in range(60):
+                fake_now[0] = 1000.0 + 0.1 * i
+                coord._on_live_tick()
+
+            # Only 1 immediate dispatch + 1 trailing-edge flush scheduled (not 60!)
+            self.assertEqual(dispatches, 1)
+            self.assertEqual(len(scheduled_flushes), 1)
+            self.assertEqual(room_s.written, 1)
+            self.assertEqual(energy_s.written, 1)
+
+            # Flush fires after 10s with unchanged kitchen power -> 0 new room writes!
+            fake_now[0] = 1010.5
+            scheduled_flushes.pop()(None)
+            self.assertEqual(dispatches, 2)
+            self.assertEqual(room_s.written, 1)
+
+            # Now kitchen light turns off -> next dispatch writes the new room state
+            states[1]["state"] = "off"
+            fake_now[0] = 1021.0
+            coord._on_live_tick()
+            self.assertEqual(dispatches, 3)
+            self.assertEqual(room_s.written, 2)
+            self.assertEqual(room_s.native_value, 0.0)
 
 
 if __name__ == "__main__":
