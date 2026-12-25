@@ -970,6 +970,42 @@ class TestHAComponent(unittest.TestCase):
             est.fit(FitConfig(hours=240.0, total_sensor="auto", phase_sensors="auto", guard_seconds=0.0), now=end)
         self.assertAlmostEqual(history_calls[1][1], 240.0, places=1)
 
+    def test_recorder_job_exception_does_not_retry_on_general_executor(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        calls = 0
+
+        def _failing_job() -> None:
+            nonlocal calls
+            calls += 1
+            raise ValueError("simulated fit error")
+
+        class _FakeRecorder:
+            async def async_add_executor_job(self, fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+        rec_mod = types.ModuleType("homeassistant.components.recorder")
+        rec_mod.get_instance = lambda _hass: _FakeRecorder()
+        prev_rec = sys.modules.get("homeassistant.components.recorder")
+        sys.modules["homeassistant.components.recorder"] = rec_mod
+        try:
+            hass = _FakeHass([])
+            entry = types.SimpleNamespace(entry_id="test_rec_exc", data={}, options={})
+            coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+
+            async def _run() -> None:
+                with self.assertRaises(ValueError):
+                    await coord._async_run_recorder_job(_failing_job)
+
+            asyncio.run(_run())
+            self.assertEqual(calls, 1)
+        finally:
+            if prev_rec is None:
+                sys.modules.pop("homeassistant.components.recorder", None)
+            else:
+                sys.modules["homeassistant.components.recorder"] = prev_rec
+
 
 if __name__ == "__main__":
     unittest.main()

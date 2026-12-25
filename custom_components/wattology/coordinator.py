@@ -114,14 +114,15 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_run_recorder_job(self, func: Callable[..., Any], *args: Any) -> Any:
         """Run DB-touching work on HA's recorder executor when available (avoids frame warnings)."""
+        rec = None
         try:
             from homeassistant.components.recorder import get_instance
 
             rec = get_instance(self.hass)
-            if rec is not None and hasattr(rec, "async_add_executor_job"):
-                return await rec.async_add_executor_job(func, *args)
         except Exception:
-            pass
+            rec = None
+        if rec is not None and hasattr(rec, "async_add_executor_job"):
+            return await rec.async_add_executor_job(func, *args)
         return await self.hass.async_add_executor_job(func, *args)
 
     def build_fit_config(self) -> FitConfig:
