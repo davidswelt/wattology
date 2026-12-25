@@ -21,6 +21,7 @@ from .const import (
     DASHBOARD_TITLE,
     DASHBOARD_URL_PATH,
     DOMAIN,
+    INTEGRATION_VERSION,
     SETTINGS_CARD_URL,
 )
 from .ha_native import find_companion_energy_sensor, state_obj_to_dict
@@ -455,7 +456,11 @@ async def async_register_settings_card_frontend(hass: Any) -> bool:
     js_path = Path(__file__).resolve().parent / "frontend" / "wattology-settings-card.js"
     if not js_path.exists():
         return False
-    versioned_url = f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}"
+    try:
+        js_mtime = int(js_path.stat().st_mtime)
+    except OSError:
+        js_mtime = 0
+    versioned_url = f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}-{INTEGRATION_VERSION}-{js_mtime}"
     try:
         if not hass.data.get(f"{DOMAIN}_static_registered"):
             http = getattr(hass, "http", None)
