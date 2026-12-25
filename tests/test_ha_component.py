@@ -1109,6 +1109,75 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(unloaded, [(entry, PLATFORMS)])
         self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
 
+    def test_async_setup_entry_schedules_initial_fit_in_background(self) -> None:
+        _install_ha_stubs()
+        from unittest.mock import AsyncMock, patch
+        import custom_components.wattology as init_mod
+        from custom_components.wattology.const import DOMAIN, PLATFORMS
+
+        scheduled_coros: list[Any] = []
+        forwarded: list[Any] = []
+
+        class _SetupHass(_FakeHass):
+            is_running = True
+
+            def __init__(self) -> None:
+                super().__init__([])
+                self.config_entries = types.SimpleNamespace(
+                    async_forward_entry_setups=self._forward
+                )
+
+            async def _forward(self, entry: Any, platforms: Any) -> None:
+                forwarded.append(tuple(platforms))
+
+            def async_create_task(self, coro: Any) -> Any:
+                scheduled_coros.append(coro)
+                return coro
+
+        hass = _SetupHass()
+        entry = types.SimpleNamespace(
+            entry_id="test_bg_setup",
+            data={},
+            options={},
+            async_on_unload=lambda cb: None,
+            add_update_listener=lambda cb: (lambda: None),
+        )
+
+        class _StubCoord:
+            model = None
+
+            def __init__(self, _hass: Any, _entry: Any) -> None:
+                self.refresh_called = False
+                self.request_refresh_called = False
+
+            async def async_load_persisted(self) -> bool:
+                return False
+
+            async def async_refresh(self) -> None:
+                self.refresh_called = True
+                raise AssertionError("async_setup_entry must not block on async_refresh()")
+
+            async def async_request_refresh(self) -> None:
+                self.request_refresh_called = True
+
+            def async_add_listener(self, _cb: Any) -> Any:
+                return lambda: None
+
+        with patch("custom_components.wattology.coordinator.WattologyCoordinator", _StubCoord), \
+             patch("custom_components.wattology.websocket_api.async_register_websocket_commands", lambda _h: None), \
+             patch("custom_components.wattology.dashboard.async_register_settings_card_frontend", AsyncMock(return_value=True)), \
+             patch("custom_components.wattology.dashboard.async_ensure_wattology_dashboard", AsyncMock(return_value=True)):
+            ok = asyncio.run(init_mod.async_setup_entry(hass, entry))
+            self.assertTrue(ok)
+            self.assertEqual(forwarded, [PLATFORMS])
+            coord = hass.data[DOMAIN][entry.entry_id]
+            self.assertFalse(coord.refresh_called)
+            # Initial fit + initial dashboard sync are both scheduled as background tasks
+            self.assertEqual(len(scheduled_coros), 2)
+            # Clean up unawaited coroutines
+            for c in scheduled_coros:
+                c.close()
+
 
 if __name__ == "__main__":
     unittest.main()
