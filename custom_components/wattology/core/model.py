@@ -127,8 +127,12 @@ def _safe_float_watts(row: dict[str, Any], default_unit: str = "W") -> float | N
     factor = _POWER_UNIT_TO_W.get(unit, 1.0)
     return v * factor
 
-def _extract_watts_series(rows: list[dict[str, Any]]) -> list[tuple[float, float]]:
+def _extract_watts_series(rows: list[dict[str, Any]] | CompactSeries) -> list[tuple[float, float]]:
     """Extract (timestamp, watts) preserving unit_of_measurement across minimal_response rows."""
+    if isinstance(rows, CompactSeries):
+        if len(rows.ts) == 0:
+            return []
+        return list(zip(rows.ts.tolist(), rows.vals.tolist()))
     default_unit = "W"
     for r in rows:
         u = (r.get("attributes") or {}).get("unit_of_measurement")
@@ -163,7 +167,32 @@ def _state_to_feature(entity_id: str, row: dict[str, Any]) -> float | None:
             pass
     return 1.0
 
-def _extract_series(rows: list[dict[str, Any]], parser: Any) -> list[tuple[float, float]]:
+class CompactSeries:
+    """Memory-compact `(ts, vals)` float64 NumPy series for high-frequency power sensors.
+
+    Stores 16 bytes/row (~100x smaller than Python state dicts) while remaining
+    transparently readable by `_extract_series()` and `RecordingHAInterface`.
+    """
+
+    __slots__ = ("ts", "vals", "unit")
+
+    def __init__(self, ts: np.ndarray, vals: np.ndarray, unit: str = "W") -> None:
+        self.ts = np.asarray(ts, dtype=np.float64)
+        self.vals = np.asarray(vals, dtype=np.float64)
+        self.unit = unit
+
+    def __len__(self) -> int:
+        return int(len(self.ts))
+
+    def __bool__(self) -> bool:
+        return len(self.ts) > 0
+
+
+def _extract_series(rows: list[dict[str, Any]] | CompactSeries, parser: Any) -> list[tuple[float, float]]:
+    if isinstance(rows, CompactSeries):
+        if len(rows.ts) == 0:
+            return []
+        return list(zip(rows.ts.tolist(), rows.vals.tolist()))
     pts: list[tuple[float, float]] = []
     for r in rows:
         ts_str = r.get("last_updated") or r.get("last_changed")

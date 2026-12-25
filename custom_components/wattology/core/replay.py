@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backends import FitConfig, HAInterface
+from .model import CompactSeries
 
 REPLAY_SCHEMA_VERSION = 2
 _ENTITY_ID_RE = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
@@ -115,9 +116,21 @@ class RecordingHAInterface(HAInterface):
         res = self._inner.get_history(entity_ids, start, end, progress_cb=progress_cb)
         self.history_window = (start.isoformat(), end.isoformat())
         for eid in entity_ids:
-            rows = res.get(eid) or []
-            if rows or eid not in self.recorded_history:
-                self.recorded_history[str(eid)] = [_trim_history_row(r) for r in rows]
+            rows = res.get(eid)
+            if isinstance(rows, CompactSeries):
+                if len(rows) > 0 or eid not in self.recorded_history:
+                    self.recorded_history[str(eid)] = [
+                        {
+                            "state": f"{float(v):.2f}",
+                            "last_changed": dt.datetime.fromtimestamp(float(t), tz=dt.timezone.utc).isoformat(),
+                            "attributes": {"unit_of_measurement": rows.unit},
+                        }
+                        for t, v in zip(rows.ts.tolist(), rows.vals.tolist())
+                    ]
+                continue
+            rows_list = rows or []
+            if rows_list or eid not in self.recorded_history:
+                self.recorded_history[str(eid)] = [_trim_history_row(r) for r in rows_list]
         return res
 
     def to_bundle(

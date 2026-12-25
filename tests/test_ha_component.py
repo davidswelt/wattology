@@ -806,6 +806,170 @@ class TestHAComponent(unittest.TestCase):
         # Full time span preserved (first ~0s, last ~490s)
         self.assertGreater(float(ts[-1] - ts[0]), 450.0)
 
+    def test_chatty_sensor_deadband_thinning_and_compact_series(self) -> None:
+        from custom_components.wattology.core.model import CompactSeries, _extract_watts_series
+        from custom_components.wattology.ha_native import _compact_sensor_rows
+
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        # 17,280 rows over 24h oscillating 1 W <-> 2 W every 5s, with a 1500 W burst in the middle
+        rows = []
+        for i in range(17280):
+            ts_iso = (t0 + dt.timedelta(seconds=5 * i)).isoformat()
+            if 8000 <= i < 8100:
+                val = 1500.0 + (i % 2)  # 1500 W <-> 1501 W
+            else:
+                val = 1.0 + (i % 2)  # 1 W <-> 2 W chatty noise
+            rows.append({"state": str(val), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+
+        cs = _compact_sensor_rows(rows, default_unit="W")
+        self.assertIsInstance(cs, CompactSeries)
+        # >95% reduction: 17,280 rows -> ~290 heartbeats + 2 step edges
+        self.assertLess(len(cs), 400)
+        # Real 1500 W charging step is preserved
+        self.assertGreater(float(cs.vals.max()), 1499.0)
+        self.assertLess(float(cs.vals.min()), 2.5)
+        # Transparently readable by _extract_watts_series
+        pts = _extract_watts_series(cs)
+        self.assertEqual(len(pts), len(cs))
+
+        # Unit conversion: kW -> W
+        kw_rows = [
+            {"state": "1.25", "last_changed": t0.isoformat(), "attributes": {"unit_of_measurement": "kW"}},
+            {"state": "2.50", "last_changed": (t0 + dt.timedelta(seconds=10)).isoformat(), "attributes": {}},
+        ]
+        cs_kw = _compact_sensor_rows(kw_rows, default_unit="kW")
+        self.assertEqual(len(cs_kw), 2)
+        self.assertAlmostEqual(float(cs_kw.vals[0]), 1250.0, places=2)
+        self.assertAlmostEqual(float(cs_kw.vals[1]), 2500.0, places=2)
+
+    def test_native_history_trim_and_recording_replay_compat(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.core.model import CompactSeries
+        from custom_components.wattology.core.replay import RecordingHAInterface
+        from custom_components.wattology.ha_native import NativeHAInterface
+
+        t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        t1 = t0 + dt.timedelta(minutes=5)
+        snapshot = {
+            "states": [
+                {"entity_id": "sensor.total_power", "state": "200", "attributes": {"unit_of_measurement": "W"}},
+                {"entity_id": "light.kitchen", "state": "on", "attributes": {"brightness": 128}},
+                {"entity_id": "switch.fan", "state": "on", "attributes": {}},
+            ],
+            "area_map": {},
+            "device_map": {},
+            "ha_config": {},
+        }
+
+        def _fake_hist(_hass: Any, _start: dt.datetime, _end: dt.datetime, eids: list[str]) -> dict[str, list[dict[str, Any]]]:
+            full = {
+                "sensor.total_power": [
+                    {"state": "200", "last_changed": t0.isoformat(), "attributes": {"unit_of_measurement": "W", "friendly_name": "Huge Bloat" * 10}},
+                    {"state": "350", "last_changed": t1.isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                ],
+                "light.kitchen": [
+                    {"state": "on", "last_changed": t0.isoformat(), "attributes": {"brightness": 200, "rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]}},
+                ],
+                "switch.fan": [
+                    {"state": "on", "last_changed": t0.isoformat(), "attributes": {"friendly_name": "Fan", "icon": "mdi:fan"}},
+                ],
+            }
+            return {e: full[e] for e in eids if e in full}
+
+        native = NativeHAInterface(_FakeHass(snapshot["states"]), snapshot, history_fn=_fake_hist)
+        rec = RecordingHAInterface(native)
+        res = rec.get_history(["sensor.total_power", "light.kitchen", "switch.fan"], t0, t1)
+
+        # Native returns CompactSeries for sensors, brightness-only for lights, no attrs for switches
+        self.assertIsInstance(res["sensor.total_power"], CompactSeries)
+        self.assertEqual(res["light.kitchen"][0].get("attributes"), {"brightness": 200})
+        self.assertNotIn("attributes", res["switch.fan"][0])
+
+        # RecordingHAInterface expands CompactSeries into JSON-serializable dicts
+        dumped = json.dumps(rec.recorded_history)
+        self.assertIn("sensor.total_power", dumped)
+        self.assertEqual(len(rec.recorded_history["sensor.total_power"]), 2)
+        self.assertEqual(rec.recorded_history["sensor.total_power"][0]["attributes"]["unit_of_measurement"], "W")
+
+    def test_topology_prefetch_48h_and_low_ram_initial_fit_cap(self) -> None:
+        from unittest.mock import patch
+        from custom_components.wattology.core import backends
+        from custom_components.wattology.core.backends import (
+            FitConfig,
+            HAInterface,
+            MemoryModelStore,
+            PowerEstimator,
+        )
+
+        end = dt.datetime(2026, 1, 15, tzinfo=dt.timezone.utc)
+        t_start_10d = end - dt.timedelta(hours=240.0)
+        history_calls: list[tuple[list[str], float]] = []
+
+        # Build synthetic 10-day series (every 30 min = 480 points)
+        n = 480
+        ts_list = [t_start_10d + dt.timedelta(minutes=30 * i) for i in range(n)]
+        light_on = [1 if (i % 6) in (2, 3) else 0 for i in range(n)]
+        states = [
+            {"entity_id": "sensor.whole_house_power", "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Whole House Power"}},
+            {"entity_id": "sensor.p1_piekvermogen", "state": "4500", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Piekvermogen"}},
+            {"entity_id": "light.desk", "state": "off", "attributes": {"friendly_name": "Desk Light"}},
+        ]
+        all_hist = {
+            "sensor.whole_house_power": [
+                {"state": str(200.0 + 100.0 * light_on[i]), "last_changed": ts_list[i].isoformat(), "attributes": {"unit_of_measurement": "W"}}
+                for i in range(n)
+            ],
+            "sensor.p1_piekvermogen": [
+                {"state": "4500.0", "last_changed": ts_list[i].isoformat(), "attributes": {"unit_of_measurement": "W"}}
+                for i in range(n)
+            ],
+            "light.desk": [
+                {"state": "on" if light_on[i] else "off", "last_changed": ts_list[i].isoformat(), "attributes": {}}
+                for i in range(n)
+            ],
+        }
+
+        class _TrackingHA(HAInterface):
+            def get_states(self) -> list[dict[str, Any]]:
+                return list(states)
+
+            def get_area_map(self) -> dict[str, str]:
+                return {"light.desk": "Office"}
+
+            def get_device_map(self) -> dict[str, str]:
+                # Put peak sensor on same device as whole-house meter so it's excluded from metered consumers
+                return {"sensor.whole_house_power": "dev_meter", "sensor.p1_piekvermogen": "dev_meter"}
+
+            def get_history(self, entity_ids: list[str], start: dt.datetime, end_dt: dt.datetime, progress_cb: Any = None) -> dict[str, list[dict[str, Any]]]:
+                span_h = (end_dt - start).total_seconds() / 3600.0
+                history_calls.append((list(entity_ids), round(span_h, 1)))
+                return {
+                    eid: [r for r in all_hist.get(eid, []) if r["last_changed"] >= start.isoformat()]
+                    for eid in entity_ids
+                }
+
+        store = MemoryModelStore()
+        est = PowerEstimator(_TrackingHA(), store)
+
+        # 1. On a 2.0 GB host with no saved model, initial fit caps 240h -> 120h,
+        #    and topology prefetch uses 48h and excludes peak sensor from the full fetch.
+        with patch.object(backends, "_detect_total_ram_gb", return_value=2.0):
+            est.fit(FitConfig(hours=240.0, total_sensor="auto", phase_sensors="auto", guard_seconds=0.0), now=end)
+
+        self.assertEqual(len(history_calls), 2)
+        topo_eids, topo_span = history_calls[0]
+        full_eids, full_span = history_calls[1]
+        self.assertLessEqual(topo_span, 48.0)
+        self.assertIn("sensor.p1_piekvermogen", topo_eids)
+        self.assertAlmostEqual(full_span, 120.0, places=1)
+        self.assertNotIn("sensor.p1_piekvermogen", full_eids)
+
+        # 2. Once a model is saved, subsequent refits use the full 240h window even on 2.0 GB RAM
+        history_calls.clear()
+        with patch.object(backends, "_detect_total_ram_gb", return_value=2.0):
+            est.fit(FitConfig(hours=240.0, total_sensor="auto", phase_sensors="auto", guard_seconds=0.0), now=end)
+        self.assertAlmostEqual(history_calls[1][1], 240.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,10 +10,14 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 from typing import Any, Callable
+
+import numpy as np
 
 from .const import STORAGE_KEY_PREFIX, STORAGE_VERSION
 from .core.backends import HAInterface, ModelStore
+from .core.model import CompactSeries, _POWER_UNIT_TO_W, _parse_ts
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +93,120 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
     }
 
 
+def _extract_row_ts(row: Any) -> float | None:
+    """Extract Unix timestamp (float seconds) from a HA State object or dict."""
+    if isinstance(row, dict):
+        lu = row.get("last_updated") or row.get("last_changed")
+        if isinstance(lu, (int, float)):
+            return float(lu)
+        return _parse_ts(str(lu or "")) if lu else None
+    lu = getattr(row, "last_updated", None) or getattr(row, "last_changed", None)
+    if isinstance(lu, dt.datetime):
+        return lu.timestamp()
+    if isinstance(lu, (int, float)):
+        return float(lu)
+    return _parse_ts(str(lu or "")) if lu else None
+
+
+def _compact_sensor_rows(
+    rows: list[Any],
+    default_unit: str = "W",
+    deadband_abs_w: float = 2.0,
+    deadband_rel: float = 0.005,
+    heartbeat_seconds: float = 300.0,
+) -> CompactSeries:
+    """Convert raw power-sensor history rows directly into a thinned `(ts, watts)` CompactSeries.
+
+    Drops sub-deadband quantization chatter (e.g. a wallbox oscillating 1 W <-> 2 W
+    every few seconds) while keeping every real step change and a periodic heartbeat.
+    """
+    default_scale = _POWER_UNIT_TO_W.get(default_unit, 1.0)
+    ts_out: list[float] = []
+    val_out: list[float] = []
+    last_ts: float | None = None
+    last_val: float | None = None
+    n_rows = len(rows)
+
+    for idx, row in enumerate(rows):
+        raw_st = row.get("state") if isinstance(row, dict) else getattr(row, "state", None)
+        if raw_st in (None, "", "unknown", "unavailable"):
+            continue
+        try:
+            v = float(raw_st)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(v):
+            continue
+        t = _extract_row_ts(row)
+        if t is None:
+            continue
+        # Apply unit scale (read row unit only if present on dict/object)
+        row_unit = ""
+        if isinstance(row, dict):
+            attrs = row.get("attributes")
+            if isinstance(attrs, dict):
+                row_unit = str(attrs.get("unit_of_measurement") or "").strip()
+        else:
+            attrs = getattr(row, "attributes", None)
+            if attrs:
+                row_unit = str(attrs.get("unit_of_measurement") or "").strip()
+        scale = _POWER_UNIT_TO_W.get(row_unit, default_scale) if row_unit else default_scale
+        w = v * scale
+
+        is_edge = idx == 0 or idx == n_rows - 1
+        if last_ts is None or last_val is None or is_edge:
+            ts_out.append(t)
+            val_out.append(w)
+            last_ts = t
+            last_val = w
+            continue
+
+        thresh = max(deadband_abs_w, deadband_rel * abs(last_val))
+        if abs(w - last_val) >= thresh or (t - last_ts) >= heartbeat_seconds:
+            ts_out.append(t)
+            val_out.append(w)
+            last_ts = t
+            last_val = w
+
+    if not ts_out:
+        return CompactSeries(np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), unit="W")
+    ts_arr = np.asarray(ts_out, dtype=np.float64)
+    val_arr = np.asarray(val_out, dtype=np.float64)
+    if len(ts_arr) > 1 and np.any(np.diff(ts_arr) < 0):
+        order = np.argsort(ts_arr, kind="mergesort")
+        ts_arr = ts_arr[order]
+        val_arr = val_arr[order]
+    return CompactSeries(ts_arr, val_arr, unit="W")
+
+
+def _trim_control_row(row: Any, keep_brightness: bool) -> dict[str, Any]:
+    """Convert a controllable-entity State/dict into a minimal dict (only brightness if light)."""
+    if isinstance(row, dict):
+        lc = row.get("last_changed") or row.get("last_updated") or ""
+        out: dict[str, Any] = {
+            "state": str(row.get("state") or ""),
+            "last_changed": str(lc),
+        }
+        if keep_brightness:
+            attrs = row.get("attributes")
+            if isinstance(attrs, dict) and attrs.get("brightness") is not None:
+                out["attributes"] = {"brightness": attrs["brightness"]}
+        return out
+    lc_obj = getattr(row, "last_changed", None) or getattr(row, "last_updated", None)
+    lc_str = lc_obj.isoformat() if isinstance(lc_obj, dt.datetime) else str(lc_obj or "")
+    out = {
+        "state": str(getattr(row, "state", "")),
+        "last_changed": lc_str,
+    }
+    if keep_brightness:
+        attrs = getattr(row, "attributes", None)
+        if attrs is not None:
+            br = attrs.get("brightness")
+            if br is not None:
+                out["attributes"] = {"brightness": br}
+    return out
+
+
 class NativeHAInterface(HAInterface):
     """Executor-safe `HAInterface` backed by HA's in-memory snapshot + recorder DB."""
 
@@ -101,6 +219,11 @@ class NativeHAInterface(HAInterface):
         self.hass = hass
         self._snapshot = snapshot
         self._history_fn = history_fn
+        self._unit_by_eid: dict[str, str] = {
+            str(s.get("entity_id") or ""): str((s.get("attributes") or {}).get("unit_of_measurement") or "W").strip()
+            for s in (snapshot.get("states") or [])
+            if s.get("entity_id")
+        }
 
     def get_states(self) -> list[dict[str, Any]]:
         return list(self._snapshot.get("states") or [])
@@ -120,27 +243,54 @@ class NativeHAInterface(HAInterface):
         start: dt.datetime,
         end: dt.datetime,
         progress_cb: Callable[[int, int, bool], None] | None = None,
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> dict[str, Any]:
+        """Fetch recorder history with low peak RAM.
+
+        Queries one entity at a time (releasing transient HA State objects between
+        entities), passes `no_attributes=True, minimal_response=True` for all
+        non-light entities, trims light attributes down to `brightness` only, and
+        converts `sensor.*` power series straight into deadband-thinned float64
+        `CompactSeries` arrays (~16 bytes/row).
+        """
         if not entity_ids:
             return {}
-        if self._history_fn is not None:
-            raw = self._history_fn(self.hass, start, end, entity_ids)
-        else:
-            from homeassistant.components.recorder import history as rec_history
 
-            raw = rec_history.get_significant_states(
+        out: dict[str, Any] = {}
+        total_n = len(entity_ids)
+
+        if self._history_fn is not None:
+            raw = self._history_fn(self.hass, start, end, entity_ids) or {}
+            for eid, rows in raw.items():
+                seid = str(eid)
+                if seid.startswith("sensor."):
+                    out[seid] = _compact_sensor_rows(rows, default_unit=self._unit_by_eid.get(seid, "W"))
+                else:
+                    out[seid] = [_trim_control_row(r, keep_brightness=seid.startswith("light.")) for r in rows]
+            return out
+
+        from homeassistant.components.recorder import history as rec_history
+
+        for idx, eid in enumerate(entity_ids, 1):
+            is_light = eid.startswith("light.")
+            raw_one = rec_history.get_significant_states(
                 self.hass,
                 start,
                 end,
-                entity_ids=entity_ids,
+                entity_ids=[eid],
                 include_start_time_state=True,
                 significant_changes_only=False,
-                minimal_response=False,
-                no_attributes=False,
+                minimal_response=not is_light,
+                no_attributes=not is_light,
             )
-        out: dict[str, list[dict[str, Any]]] = {}
-        for eid, rows in (raw or {}).items():
-            out[str(eid)] = [state_obj_to_dict(r) for r in rows]
+            rows = (raw_one or {}).get(eid) or []
+            if eid.startswith("sensor."):
+                out[eid] = _compact_sensor_rows(rows, default_unit=self._unit_by_eid.get(eid, "W"))
+            else:
+                out[eid] = [_trim_control_row(r, keep_brightness=is_light) for r in rows]
+            # Drop transient State list immediately before querying the next entity
+            del raw_one, rows
+            if progress_cb is not None:
+                progress_cb(idx, total_n, False)
         return out
 
 
