@@ -23,6 +23,55 @@ from .model import CompactSeries
 
 REPLAY_SCHEMA_VERSION = 2
 _ENTITY_ID_RE = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_POWER_UNITS = frozenset({"W", "kW", "KW", "mW", "MW", "w", "kw", "mw"})
+_SAFE_STATE_VALUES = frozenset({
+    "",
+    "on",
+    "off",
+    "unavailable",
+    "unknown",
+    "playing",
+    "paused",
+    "buffering",
+    "idle",
+    "standby",
+    "heat",
+    "cool",
+    "heat_cool",
+    "auto",
+    "dry",
+    "fan_only",
+    "open",
+    "closed",
+    "opening",
+    "closing",
+    "active",
+    "inactive",
+    "true",
+    "false",
+})
+
+
+def _sanitize_state_value(raw: Any) -> str:
+    """Keep only numeric values, ISO timestamps, and known HA state keywords.
+
+    Replaces arbitrary text states (IP addresses, person locations, to-do items,
+    input_text values, media titles, etc.) with `"redacted"`.
+    """
+    s = str(raw or "").strip()
+    if s.lower() in _SAFE_STATE_VALUES:
+        return s
+    try:
+        v = float(s)
+        if v == v and abs(v) != float("inf"):
+            return s
+    except ValueError:
+        pass
+    if _ISO_TS_RE.match(s):
+        return s
+    return "redacted"
 
 # Strictly the attributes Wattology reads during topology detection & model fitting
 _KEEP_STATE_ATTRS = frozenset({
@@ -141,15 +190,85 @@ class RecordingHAInterface(HAInterface):
         fitted_model: dict[str, Any] | None = None,
         fit_error: str | None = None,
     ) -> dict[str, Any]:
-        """Serialize all recorded reads (plus optional fitted topology/model) into a replay bundle."""
-        known_eids = {s["entity_id"] for s in self.recorded_states if s.get("entity_id")}
-        known_eids.update(self.recorded_history.keys())
+        """Serialize only the fit-relevant recorded reads into a replay bundle.
 
+        Unrelated Home Assistant entities (such as `person.*`, `todo.*`,
+        `input_text.*`, IP address sensors, etc.) are excluded so they are never
+        exported in debug snapshots.
+        """
         cfg_dict: dict[str, Any] | None = None
         if isinstance(fit_config, FitConfig):
             cfg_dict = asdict(fit_config)
         elif isinstance(fit_config, dict):
             cfg_dict = copy.deepcopy(fit_config)
+
+        relevant_eids: set[str] = {str(k) for k in self.recorded_history.keys() if k}
+        for grp in self.recorded_linked_groups:
+            relevant_eids.update(str(m) for m in grp if m)
+
+        if isinstance(cfg_dict, dict):
+            for key in ("total_sensor", "phase_sensors", "metered_sensors"):
+                raw_val = str(cfg_dict.get(key) or "")
+                for part in raw_val.split(","):
+                    p = part.strip()
+                    if p and p.lower() not in ("auto", "none") and "." in p:
+                        relevant_eids.add(p)
+            if isinstance(cfg_dict.get("circuit_sensors"), dict):
+                for c, ps in cfg_dict["circuit_sensors"].items():
+                    if "." in str(c):
+                        relevant_eids.add(str(c))
+                    for p in (ps or []):
+                        if "." in str(p):
+                            relevant_eids.add(str(p))
+            if isinstance(cfg_dict.get("device_overrides"), dict):
+                for k in cfg_dict["device_overrides"].keys():
+                    if "." in str(k):
+                        relevant_eids.add(str(k))
+
+        if isinstance(fitted_model, dict):
+            for key in ("total_sensor",):
+                v = str(fitted_model.get(key) or "")
+                if "." in v and not v.startswith("virtual:"):
+                    relevant_eids.add(v)
+            for key in ("phase_sensors", "parent_phase_sensors", "monitored_circuits", "metered_sensors", "unobserved_devices"):
+                for item in (fitted_model.get(key) or []):
+                    s_item = str(item or "")
+                    if "." in s_item and not s_item.startswith("virtual:"):
+                        relevant_eids.add(s_item)
+            for feat in (fitted_model.get("features") or []):
+                for m in (feat.get("members") or []):
+                    if "." in str(m):
+                        relevant_eids.add(str(m))
+            for k in (fitted_model.get("member_areas") or {}).keys():
+                if "." in str(k):
+                    relevant_eids.add(str(k))
+
+        # Fallback if fit failed before any history was fetched: keep only power sensors
+        if not relevant_eids:
+            for st in self.recorded_states:
+                eid = str(st.get("entity_id") or "")
+                attrs = st.get("attributes") or {}
+                if eid.startswith("sensor.") and (
+                    str(attrs.get("device_class") or "").lower() == "power"
+                    or str(attrs.get("unit_of_measurement") or "").strip() in _POWER_UNITS
+                ):
+                    relevant_eids.add(eid)
+
+        # Keep HA/ZHA group entities whose members overlap with fit-relevant entities
+        for st in self.recorded_states:
+            eid = str(st.get("entity_id") or "")
+            if not eid or eid in relevant_eids:
+                continue
+            attrs = st.get("attributes") or {}
+            for gk in ("entity_id", "group_entities"):
+                members = attrs.get(gk)
+                if isinstance(members, list) and any(str(m) in relevant_eids for m in members):
+                    relevant_eids.add(eid)
+                    break
+
+        filtered_states = [
+            copy.deepcopy(s) for s in self.recorded_states if s.get("entity_id") in relevant_eids
+        ]
 
         bundle: dict[str, Any] = {
             "schema_version": REPLAY_SCHEMA_VERSION,
@@ -159,9 +278,9 @@ class RecordingHAInterface(HAInterface):
             "history_window": list(self.history_window) if self.history_window else None,
             "fit_config": cfg_dict,
             "ha_config": copy.deepcopy(self.recorded_config),
-            "states": copy.deepcopy(self.recorded_states),
-            "area_map": {k: v for k, v in self.recorded_area_map.items() if k in known_eids},
-            "device_map": {k: v for k, v in self.recorded_device_map.items() if k in known_eids},
+            "states": filtered_states,
+            "area_map": {k: v for k, v in self.recorded_area_map.items() if k in relevant_eids},
+            "device_map": {k: v for k, v in self.recorded_device_map.items() if k in relevant_eids},
             "linked_groups": copy.deepcopy(self.recorded_linked_groups),
             "history": copy.deepcopy(self.recorded_history),
         }
@@ -255,7 +374,7 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                 new_attrs[k] = copy.deepcopy(v)
         anon_states.append({
             "entity_id": new_eid,
-            "state": str(st.get("state") or ""),
+            "state": _sanitize_state_value(st.get("state")),
             "last_changed": str(st.get("last_changed") or ""),
             "attributes": new_attrs,
         })
@@ -263,9 +382,15 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
     anon_area_map = {_map_eid(k): _map_area(v) for k, v in (bundle.get("area_map") or {}).items()}
     anon_device_map = {_map_eid(k): _map_dev(v) for k, v in (bundle.get("device_map") or {}).items()}
     anon_linked = [[_map_eid(m) for m in g] for g in (bundle.get("linked_groups") or [])]
-    anon_history = {
-        _map_eid(k): copy.deepcopy(rows) for k, rows in (bundle.get("history") or {}).items()
-    }
+    anon_history: dict[str, list[dict[str, Any]]] = {}
+    for k, rows in (bundle.get("history") or {}).items():
+        sanitized_rows: list[dict[str, Any]] = []
+        for r in rows or []:
+            sr = copy.deepcopy(r)
+            if isinstance(sr, dict) and "state" in sr:
+                sr["state"] = _sanitize_state_value(sr.get("state"))
+            sanitized_rows.append(sr)
+        anon_history[_map_eid(k)] = sanitized_rows
 
     anon_cfg: dict[str, Any] | None = None
     if isinstance(bundle.get("fit_config"), dict):
@@ -299,6 +424,7 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
 
     def _redact_text(text: str) -> str:
         out = _ENTITY_ID_RE.sub(lambda m: _map_eid(m.group(0)), text)
+        out = _IPV4_RE.sub("<ip>", out)
         for real_area in sorted(area_alias.keys(), key=len, reverse=True):
             if real_area and real_area != "Unassigned":
                 out = out.replace(real_area, area_alias[real_area])

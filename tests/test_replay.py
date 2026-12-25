@@ -81,16 +81,23 @@ class TestReplayBundle(unittest.TestCase):
             {"entity_id": "light.alice_bedroom_lamp", "state": "off", "attributes": {"friendly_name": "Alice Bedroom Lamp", "supported_color_modes": ["onoff"]}},
             {"entity_id": "light.bob_kitchen_spot", "state": "off", "attributes": {"friendly_name": "Bob Kitchen Spot", "supported_color_modes": ["onoff"]}},
             {"entity_id": "light.zha_group_felt", "state": "off", "attributes": {"group_entities": ["light.alice_bedroom_lamp", "light.bob_kitchen_spot"]}},
+            # Unrelated private entities that must NEVER be exported in the debug snapshot
+            {"entity_id": "sensor.router_wan_ip", "state": "203.0.113.42", "attributes": {"friendly_name": "Router WAN IP"}},
+            {"entity_id": "person.alice", "state": "At Dr. Smith Office", "attributes": {"friendly_name": "Alice"}},
+            {"entity_id": "todo.grocery_list", "state": "Buy secret birthday gift", "attributes": {"friendly_name": "Groceries"}},
+            {"entity_id": "input_text.alarm_code_hint", "state": "Under the doormat", "attributes": {"friendly_name": "Alarm Hint"}},
         ]
         area_map = {
             "light.alice_bedroom_lamp": "Alice Master Bedroom",
             "light.bob_kitchen_spot": "Bob Gourmet Kitchen",
+            "person.alice": "Alice Master Bedroom",
         }
         device_map = {
             "sensor.davids_clamp_total": "real_device_uuid_123",
             "sensor.davids_clamp_a": "real_device_uuid_123",
             "sensor.davids_clamp_b": "real_device_uuid_123",
             "sensor.davids_clamp_c": "real_device_uuid_123",
+            "sensor.router_wan_ip": "router_dev_999",
         }
         hist = {
             "sensor.davids_clamp_total": _rows(y_tot),
@@ -110,19 +117,47 @@ class TestReplayBundle(unittest.TestCase):
             fit_config=cfg,
             now=now,
             fitted_model=orig_model,
-            fit_error="test error on light.alice_bedroom_lamp in Alice Master Bedroom",
+            fit_error="test error on light.alice_bedroom_lamp in Alice Master Bedroom at 198.51.100.7",
         )
-        # Unrelated attributes and GPS coordinates are never recorded
+        # Unrelated attributes, GPS coordinates, and non-fit entities are never recorded
         raw_str = json.dumps(raw_bundle)
-        self.assertNotIn("secret_attr", raw_str)
-        self.assertNotIn("secret_token", raw_str)
-        self.assertNotIn("192.168.1.99", raw_str)
-        self.assertNotIn("40.7128", raw_str)
+        for leaked in (
+            "secret_attr",
+            "secret_token",
+            "192.168.1.99",
+            "40.7128",
+            "203.0.113.42",
+            "At Dr. Smith Office",
+            "Buy secret birthday gift",
+            "Under the doormat",
+            "person.alice",
+            "todo.grocery_list",
+            "input_text.alarm_code_hint",
+            "sensor.router_wan_ip",
+            "router_dev_999",
+        ):
+            self.assertNotIn(leaked, raw_str)
 
+        # Defense-in-depth: even if a free-text/IP state slips into raw_bundle, anonymize_recording redacts it
+        raw_bundle["states"][0]["state"] = "10.0.0.55"
         anon_bundle = anonymize_recording(raw_bundle)
+        # Restore numeric state for replay test below
+        raw_bundle["states"][0]["state"] = "170.0"
         anon_str = json.dumps(anon_bundle)
-        for pii in ("davids_clamp", "alice_bedroom", "bob_kitchen", "Master Bedroom", "Gourmet Kitchen", "real_device_uuid_123", "David Total"):
+        for pii in (
+            "davids_clamp",
+            "alice_bedroom",
+            "bob_kitchen",
+            "Master Bedroom",
+            "Gourmet Kitchen",
+            "real_device_uuid_123",
+            "David Total",
+            "10.0.0.55",
+            "198.51.100.7",
+        ):
             self.assertNotIn(pii, anon_str)
+        # Re-anonymize clean bundle for exact replay check
+        anon_bundle = anonymize_recording(raw_bundle)
 
         # Fitted topology & model are included, anonymized with the same entity IDs as states/history
         fm = anon_bundle["fitted_model"]
