@@ -15,7 +15,5 @@ boot: auto
 homeassistant_api: true
 map:
   - homeassistant_config:rw
-options:
-  auto_restart: true
-schema:
-  auto_restart: bool
+options: {}
+schema: {}

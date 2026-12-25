@@ -35,38 +35,22 @@ else
     bashio::log.info "Wattology ${NEW_VERSION} installed successfully."
 
     if [ -n "${SUPERVISOR_TOKEN:-}" ]; then
-        RESTARTED=0
-        if bashio::config.true 'auto_restart'; then
-            bashio::log.info "auto_restart is enabled; restarting Home Assistant Core..."
-            if curl -fsS -X POST \
-                -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
-                -H "Content-Type: application/json" \
-                -d '{}' \
-                "http://supervisor/core/api/services/homeassistant/restart" >/dev/null; then
-                RESTARTED=1
-            else
-                bashio::log.warning "Auto-restart request failed; posting manual restart notification."
-            fi
+        if [ "${OLD_VERSION}" = "none" ]; then
+            MSG="Wattology **v${NEW_VERSION}** has been installed to \`custom_components/wattology\`. Restart Home Assistant, then go to **Settings → Devices & Services → Add Integration → Wattology**."
+        else
+            MSG="Wattology has been updated from **v${OLD_VERSION}** to **v${NEW_VERSION}**. Restart Home Assistant to load the new version."
         fi
 
-        if [ "${RESTARTED}" -eq 0 ]; then
-            if [ "${OLD_VERSION}" = "none" ]; then
-                MSG="Wattology **v${NEW_VERSION}** has been installed to \`custom_components/wattology\`. Restart Home Assistant, then go to **Settings → Devices & Services → Add Integration → Wattology**."
-            else
-                MSG="Wattology has been updated from **v${OLD_VERSION}** to **v${NEW_VERSION}**. Restart Home Assistant to load the new version."
-            fi
+        PAYLOAD="$(jq -nc --arg title "Wattology ${NEW_VERSION} Ready" --arg msg "${MSG}" \
+            '{notification_id: "wattology_installer", title: $title, message: $msg}')"
 
-            PAYLOAD="$(jq -nc --arg title "Wattology ${NEW_VERSION} Ready" --arg msg "${MSG}" \
-                '{notification_id: "wattology_installer", title: $title, message: $msg}')"
-
-            curl -fsS -X POST \
-                -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
-                -H "Content-Type: application/json" \
-                -d "${PAYLOAD}" \
-                "http://supervisor/core/api/services/persistent_notification/create" >/dev/null || \
-                bashio::log.warning "Could not create Home Assistant notification (non-fatal)."
-            bashio::log.info "Done. Please restart Home Assistant to load Wattology ${NEW_VERSION}."
-        fi
+        curl -fsS -X POST \
+            -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}" \
+            "http://supervisor/core/api/services/persistent_notification/create" >/dev/null || \
+            bashio::log.warning "Could not create Home Assistant notification (non-fatal)."
+        bashio::log.info "Done. Please restart Home Assistant to load Wattology ${NEW_VERSION}."
     fi
 fi
 
