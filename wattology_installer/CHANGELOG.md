@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9
+
+- **Removed automatic HA restart**: Wattology Installer now never restarts Home Assistant automatically; after installing or updating files, it always posts a Home Assistant notification prompting you to restart when ready.
+
 ## 0.1.8
 
 - **Fixed Wattology Installer auto-restart**: switched to the `homeassistant/restart` Core service endpoint (compatible with `homeassistant_api: true`).
