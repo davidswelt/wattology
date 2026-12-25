@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7
+
+- **Major RAM reduction during history fetch & initial fit**: Queries recorder history one entity at a time with trimmed attributes, compacts power sensor histories into deadband-thinned float64 arrays (`CompactSeries`, collapsing chatty 1–2 W noise by >95%), prefetches topology over 48 h instead of the full window, releases raw history before NNLS fitting, and caps the first-run fit window to 5 days on ≤ 2.5 GB RAM hosts (e.g., Home Assistant Yellow).
+- **Stricter debug snapshot privacy**: Exported debug snapshots now include only entities used by the fit (excluding `person.*`, `todo.*`, `input_text.*`, IP sensors, etc.) and redact any arbitrary free-text or IPv4 state values.
+- **Reduced Home Assistant recorder writes**: Throttled live sensor updates to a 10-second minimum interval, suppressed no-op state writes, and matched cumulative energy sensors to 0.001 kWh precision.
+- **Improved topology & duplicate-load handling**: Prevented PV/battery supply-side energy balances from being partitioned as load circuits, deduplicated cross-integration metered consumers reporting the same appliance/wallbox, and fixed failed recorder jobs from running twice.
+- **Dashboard improvements**: Displayed the Wattology version in both the Overview footer and Settings header, added 95% confidence intervals (clamped at 0 W near zero) next to inferred device wattages in Settings, and included the integration version & JS mtime in the frontend resource URL for automatic cache busting.
+
 ## 0.1.6
 
 - Added language-independent physics filtering to auto-exclude power suppliers (solar/PV/battery export), negative/bidirectional sensors, oversized aggregates, and static/monotonic derivative sensors from directly metered consumers.
