@@ -548,6 +548,51 @@ class TestPowerTopology(unittest.TestCase):
         )
         self.assertEqual(metered, ["sensor.koelkast_vermogen"])
 
+    def test_filter_metered_consumers_from_history_excludes_suppliers_and_derivatives(self) -> None:
+        """Language-independent physics filter drops solar suppliers (negatively correlated
+        with grid total), negative export sensors, static peaks, and oversized sensors,
+        while keeping real appliance consumers."""
+        rng = np.random.default_rng(99)
+        n = 90
+        t0 = dt.datetime(2026, 12, 24, 8, 0, tzinfo=dt.timezone.utc)
+        fridge = 30.0 + 70.0 * (rng.random(n) < 0.45)
+        # Solar supplier (non-English name!) goes up -> net grid total goes down
+        pv = 1200.0 * (rng.random(n) < 0.4)
+        base_house = 1800.0 + fridge + rng.normal(0.0, 5.0, n)
+        net_grid = base_house - pv
+        # Static monthly peak (non-English name)
+        stat_peak = np.full(n, 4500.0)
+        # Negative bidirectional sensor
+        neg_export = -300.0 * (rng.random(n) < 0.6)
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(seconds=60 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        cands = [
+            "sensor.koelkast_w",
+            "sensor.dak_eenheid_w",       # solar supplier (opaque name)
+            "sensor.maand_top_w",         # static peak (opaque name)
+            "sensor.terug_stroom_w",      # negative export (opaque name)
+        ]
+        states_by_id = {
+            eid: {"entity_id": eid, "state": "100", "attributes": {"unit_of_measurement": "W"}}
+            for eid in ["sensor.grid_tot", *cands]
+        }
+        hist = {
+            "sensor.grid_tot": _rows(net_grid),
+            "sensor.koelkast_w": _rows(fridge),
+            "sensor.dak_eenheid_w": _rows(pv),
+            "sensor.maand_top_w": _rows(stat_peak),
+            "sensor.terug_stroom_w": _rows(neg_export),
+        }
+        kept, dropped = pnf.filter_metered_consumers_from_history(cands, hist, states_by_id, "sensor.grid_tot")
+        self.assertEqual(kept, ["sensor.koelkast_w"])
+        dropped_ids = {eid for eid, _ in dropped}
+        self.assertEqual(dropped_ids, {"sensor.dak_eenheid_w", "sensor.maand_top_w", "sensor.terug_stroom_w"})
+
 
 if __name__ == "__main__":
     unittest.main()

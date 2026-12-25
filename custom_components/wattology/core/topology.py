@@ -1001,6 +1001,7 @@ def discover_power_meter_topology(
     }
 
 _NON_INSTANTANEOUS_POWER_SUBSTRINGS: tuple[str, ...] = (
+    # Peak / rolling / summary / derivative statistics
     "peak_demand",
     "average_demand",
     "avg_demand",
@@ -1013,6 +1014,11 @@ _NON_INSTANTANEOUS_POWER_SUBSTRINGS: tuple[str, ...] = (
     "min_power",
     "average_power",
     "avg_power",
+    "mean_power",
+    "median_power",
+    "rolling_",
+    "derivative",
+    "min_max",
     "current_month",
     "current_year",
     "last_month",
@@ -1020,14 +1026,167 @@ _NON_INSTANTANEOUS_POWER_SUBSTRINGS: tuple[str, ...] = (
     "contracted_power",
     "subscribed_power",
     "power_limit",
+    "apparent_power",
+    "reactive_power",
+)
+
+_SUPPLIER_POWER_SUBSTRINGS: tuple[str, ...] = (
+    # Power suppliers / generation / export (not consumers)
+    "solar",
+    "pv_power",
+    "inverter",
+    "generation",
+    "production",
+    "export",
+    "feed_in",
+    "feedin",
+    "grid_return",
+    "power_returned",
+    "returned_power",
+    "battery_discharge",
+    "discharging",
+    "zonnepaneel",
+    "opwek",
+    "teruglevering",
+    "erzeugung",
+    "einspeisung",
 )
 
 
 def _is_non_instantaneous_power_sensor(entity_id: str, friendly_name: str = "") -> bool:
-    """Return True for rolling/monthly peak/average demand or limit sensors (not live W)."""
+    """Return True for rolling/monthly peak/average/derivative or limit sensors (not live W)."""
     eid_low = entity_id.lower()
     name_low = friendly_name.lower().replace(" ", "_")
     return any(sub in eid_low or sub in name_low for sub in _NON_INSTANTANEOUS_POWER_SUBSTRINGS)
+
+
+def _is_supplier_power_sensor(entity_id: str, friendly_name: str = "") -> bool:
+    """Return True for power supplier/generation/export sensors (solar, PV, grid return)."""
+    eid_low = entity_id.lower()
+    name_low = friendly_name.lower().replace(" ", "_")
+    return any(sub in eid_low or sub in name_low for sub in _SUPPLIER_POWER_SUBSTRINGS)
+
+
+def filter_metered_consumers_from_history(
+    metered_sensors: list[str],
+    history_by_entity: dict[str, list[dict[str, Any]]],
+    states_by_id: dict[str, dict[str, Any]],
+    total_sensor: str,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Language-independent physics filter for auto-discovered metered consumers.
+
+    Rejects sensors whose historical behavior contradicts being an in-home consumer:
+      1. Static / monotonically non-decreasing peak/max statistics (`std < 1 W` or
+         0 downward steps while `median > 50 W`).
+      2. Bidirectional / negative-power export sensors (`> 25%` of samples `< -10 W`).
+      3. Power suppliers (solar/PV/battery discharge) whose step changes are strongly
+         *negatively* correlated with `total_sensor` (`corr(Δm, Δtotal) < -0.25`).
+      4. Sensors that regularly exceed `total_sensor` (`> 25%` of active samples).
+
+    Returns `(kept_sensors, dropped_with_reasons)`.
+    """
+    if not metered_sensors:
+        return [], []
+
+    # Extract (ts, watts) series for total_sensor and each candidate
+    def _unit_for(eid: str) -> str:
+        attrs = (states_by_id.get(eid) or {}).get("attributes") or {}
+        return str(attrs.get("unit_of_measurement") or "W")
+
+    series_by_id: dict[str, list[tuple[float, float]]] = {}
+    all_ts: list[float] = []
+    for eid in [total_sensor, *metered_sensors]:
+        rows = history_by_entity.get(eid) or []
+        if not rows:
+            continue
+        du = _unit_for(eid)
+        pts = _extract_series(rows, lambda r, _du=du: _safe_float_watts(r, default_unit=_du))
+        if pts:
+            series_by_id[eid] = pts
+            all_ts.append(pts[0][0])
+            all_ts.append(pts[-1][0])
+
+    if len(all_ts) < 2:
+        return list(metered_sensors), []
+
+    t_min, t_max = min(all_ts), max(all_ts)
+    if t_max - t_min < 300.0:
+        return list(metered_sensors), []
+    grid = np.arange(t_min, t_max + 1.0, 60.0)
+    if len(grid) < 10:
+        return list(metered_sensors), []
+
+    def _zoh(pts: list[tuple[float, float]]) -> np.ndarray:
+        arr = np.full(len(grid), np.nan)
+        idx = 0
+        last_v: float | None = None
+        for gi, tg in enumerate(grid):
+            while idx < len(pts) and pts[idx][0] <= tg:
+                last_v = pts[idx][1]
+                idx += 1
+            if last_v is not None:
+                arr[gi] = last_v
+        return arr
+
+    tot_y: np.ndarray | None = None
+    if total_sensor in series_by_id:
+        tot_y = _zoh(series_by_id[total_sensor])
+        if not np.isfinite(tot_y).any():
+            tot_y = None
+
+    kept: list[str] = []
+    dropped: list[tuple[str, str]] = []
+    for eid in metered_sensors:
+        pts = series_by_id.get(eid)
+        if not pts or len(pts) < 2:
+            kept.append(eid)
+            continue
+        my = _zoh(pts)
+        valid = np.isfinite(my)
+        if int(np.sum(valid)) < 10:
+            kept.append(eid)
+            continue
+        mv = my[valid]
+        diffs = np.diff(mv)
+        std_m = float(np.std(mv))
+        med_abs = float(np.median(np.abs(mv)))
+        n_down = int(np.sum(diffs < -2.0))
+        n_up = int(np.sum(diffs > 2.0))
+
+        # 1. Static / monotonically non-decreasing peak or max statistic
+        if med_abs > 50.0 and (std_m < 1.0 or (n_down == 0 and n_up <= 5)):
+            dropped.append((eid, "static/monotonic peak statistic"))
+            continue
+
+        # 2. Frequently negative (net export / bidirectional supplier)
+        if float(np.mean(mv < -10.0)) > 0.25:
+            dropped.append((eid, "frequently negative (supplier/export)"))
+            continue
+
+        if tot_y is not None:
+            both = valid & np.isfinite(tot_y)
+            if int(np.sum(both)) >= 10:
+                mb = my[both]
+                tb = tot_y[both]
+                # 3. Exceeds whole-house total consumption on >25% of positive-total samples
+                pos_tot = tb > 20.0
+                if int(np.sum(pos_tot)) >= 10:
+                    tol = np.maximum(25.0, 0.08 * tb[pos_tot])
+                    if float(np.mean(mb[pos_tot] > tb[pos_tot] + tol)) > 0.25:
+                        dropped.append((eid, "exceeds whole-house total"))
+                        continue
+                # 4. Negative delta correlation with net grid total -> power supplier (solar/PV)
+                dm = np.diff(mb)
+                dt_y = np.diff(tb)
+                active_dm = np.abs(dm) > 15.0
+                if int(np.sum(active_dm)) >= 6 and float(np.std(dm[active_dm])) > 5.0 and float(np.std(dt_y[active_dm])) > 5.0:
+                    corr = float(np.corrcoef(dm[active_dm], dt_y[active_dm])[0, 1])
+                    if np.isfinite(corr) and corr < -0.25:
+                        dropped.append((eid, f"negatively correlated with total (r={corr:.2f}, likely supplier)"))
+                        continue
+
+        kept.append(eid)
+    return kept, dropped
 
 
 def discover_metered_power_sensors(
@@ -1067,7 +1226,11 @@ def discover_metered_power_sensors(
         if str(st.get("state", "")).lower() in ("unavailable", "unknown", ""):
             continue
         attrs = st.get("attributes") or {}
-        if _is_non_instantaneous_power_sensor(eid, str(attrs.get("friendly_name") or "")):
+        fname = str(attrs.get("friendly_name") or "")
+        if _is_non_instantaneous_power_sensor(eid, fname):
+            continue
+        # Only skip suppliers when discovering consumers (i.e. total_sensor is set)
+        if total_sensor and _is_supplier_power_sensor(eid, fname):
             continue
         dev_class = str(attrs.get("device_class") or "").lower()
         unit = str(attrs.get("unit_of_measurement") or "").strip()

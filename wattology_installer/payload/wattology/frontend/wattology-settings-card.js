@@ -133,6 +133,7 @@ class WattologySettingsCard extends HTMLElement {
       total_sensor: o.total_sensor || "",
       phase_sensors: [...(o.phase_sensors || [])],
       circuit_sensors: circuits,
+      metered_sensors: [...(o.metered_sensors || [])],
       domains: [...(o.domains || [])],
       kwh_rate: Number(o.kwh_rate ?? 0.2),
     };
@@ -296,6 +297,7 @@ class WattologySettingsCard extends HTMLElement {
         total_sensor: this._topoDraft.total_sensor || "auto",
         phase_sensors: this._topoDraft.phase_sensors || [],
         circuit_sensors: this._topoDraft.circuit_sensors || {},
+        metered_sensors: this._topoDraft.metered_sensors || [],
         domains: this._topoDraft.domains || [],
         kwh_rate: Number(this._topoDraft.kwh_rate ?? 0),
       });
@@ -825,6 +827,12 @@ class WattologySettingsCard extends HTMLElement {
         .join("");
 
       const rateVal = Number(d.options?.kwh_rate ?? 0.2);
+      const meteredCount = (opts.metered_sensors || []).length;
+      const domainCount = (opts.domains || []).length;
+      const meteredSummary = meteredCount
+        ? `${meteredCount} directly metered consumer${meteredCount === 1 ? "" : "s"}`
+        : "No directly metered consumers";
+      const domainSummary = `${domainCount} tracked domain${domainCount === 1 ? "" : "s"}`;
 
       root.innerHTML = `
         ${styles}
@@ -850,6 +858,11 @@ class WattologySettingsCard extends HTMLElement {
                   <div style="display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:2px">
                     <span><strong>Total:</strong> <code>${this._esc(opts.total_sensor || "auto")}</code></span>
                     <span><strong>Tariff:</strong> ${rateVal.toFixed(3)} ${this._esc(d.currency || "")}/kWh</span>
+                  </div>
+                  <div style="display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:2px;color:var(--secondary-text-color)">
+                    <span>${this._esc(meteredSummary)}</span>
+                    <span>·</span>
+                    <span>${this._esc(domainSummary)}</span>
                   </div>
                 </div>
                 <div class="btn-row">
@@ -950,6 +963,14 @@ class WattologySettingsCard extends HTMLElement {
       );
       const remCircuits = sensors.filter(
         (s) =>
+          !circuitIds.includes(s.entity_id) &&
+          !draft.phase_sensors.includes(s.entity_id) &&
+          s.entity_id !== draft.total_sensor
+      );
+      const meteredIds = draft.metered_sensors || [];
+      const remMetered = sensors.filter(
+        (s) =>
+          !meteredIds.includes(s.entity_id) &&
           !circuitIds.includes(s.entity_id) &&
           !draft.phase_sensors.includes(s.entity_id) &&
           s.entity_id !== draft.total_sensor
@@ -1119,7 +1140,51 @@ class WattologySettingsCard extends HTMLElement {
               </div>
 
               <div class="field">
-                <label>Tracked controllable domains</label>
+                <label>Directly metered consumer devices (optional — smart plugs &amp; appliance monitors; exclude solar/suppliers &amp; peak/avg stats)</label>
+                <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
+                  <div class="chips">
+                    ${
+                      meteredIds
+                        .map(
+                          (id) => `
+                          <span class="chip">
+                            <span>🔌 ${this._esc(this._sensorName(id))}</span>
+                            <button type="button" data-rm-metered="${this._esc(id)}" title="Exclude from metered consumers">×</button>
+                          </span>
+                        `
+                        )
+                        .join("") || `<span class="muted">None (all loads estimated from whole-house meter)</span>`
+                    }
+                  </div>
+                  ${remMetered.length ? `<button type="button" id="dd-metered-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px">+ Add metered device</button>` : ""}
+                </div>
+                ${
+                  this._openDropdown === "metered"
+                    ? `
+                    <div class="dropdown">
+                      <div style="padding:8px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,0.2))">
+                        <input id="dd-metered-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search power sensors…"
+                          style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
+                      </div>
+                      ${remMetered
+                        .filter((s) => !sq || s.name.toLowerCase().includes(sq) || s.entity_id.toLowerCase().includes(sq))
+                        .map(
+                          (s) => `
+                          <button type="button" class="dd-item" data-add-metered="${this._esc(s.entity_id)}">
+                            <div><div>${this._esc(s.name)}</div><div class="dd-sub">${this._esc(s.entity_id)}</div></div>
+                            <span class="dd-sub">${this._esc(s.state)}</span>
+                          </button>
+                        `
+                        )
+                        .join("")}
+                    </div>
+                  `
+                    : ""
+                }
+              </div>
+
+              <div class="field">
+                <label>Tracked controllable domains (unmetered HA device types whose wattages are inferred from your whole-house meter)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
                   <div class="chips">
                     ${draft.domains
@@ -1391,6 +1456,37 @@ class WattologySettingsCard extends HTMLElement {
         } else {
           this._topoDraft.circuit_sensors[cid] = [...cur, pid];
         }
+        this._render();
+      });
+    });
+
+    root.getElementById("dd-metered-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "metered" ? null : "metered";
+      this._sensorSearch = "";
+      this._render();
+      root.getElementById("dd-metered-search")?.focus();
+    });
+    const msInp = root.getElementById("dd-metered-search");
+    if (msInp) {
+      msInp.addEventListener("input", (e) => {
+        this._sensorSearch = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("dd-metered-search");
+        if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); }
+      });
+    }
+    root.querySelectorAll("[data-add-metered]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!this._topoDraft.metered_sensors) this._topoDraft.metered_sensors = [];
+        this._topoDraft.metered_sensors.push(btn.dataset.addMetered);
+        this._openDropdown = null;
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-rm-metered]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mid = btn.dataset.rmMetered;
+        this._topoDraft.metered_sensors = (this._topoDraft.metered_sensors || []).filter((x) => x !== mid);
         this._render();
       });
     });

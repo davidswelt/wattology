@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_METERED_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DIMMER_GAMMA,
     CONF_DOMAINS,
@@ -160,10 +161,20 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if str(c).strip()
             }
 
+        raw_metered = self._get_opt(CONF_METERED_SENSORS, None)
+        if raw_metered is None:
+            metered_str = "auto"
+        elif isinstance(raw_metered, list):
+            clean_m = [str(x).strip() for x in raw_metered if str(x).strip()]
+            metered_str = ",".join(clean_m) if clean_m else "none"
+        else:
+            metered_str = str(raw_metered).strip() or "none"
+
         return FitConfig(
             total_sensor=tot_str,
             phase_sensors=phase_str,
             circuit_sensors=clean_circuits,
+            metered_sensors=metered_str,
             hours=DEFAULT_HOURS,
             domains=domains_str,
             half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),

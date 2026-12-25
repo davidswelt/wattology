@@ -66,6 +66,7 @@ from .topology import (
     discover_entity_ids,
     discover_metered_power_sensors,
     discover_power_meter_topology,
+    filter_metered_consumers_from_history,
     extract_leaf_light_groups,
 )
 from .trends import (
@@ -111,6 +112,7 @@ __all__ = [
     "discover_entity_ids",
     "discover_metered_power_sensors",
     "discover_power_meter_topology",
+    "filter_metered_consumers_from_history",
     "estimate_current_room_power",
     "estimate_local_prior",
     "estimate_upper_tail_100w",

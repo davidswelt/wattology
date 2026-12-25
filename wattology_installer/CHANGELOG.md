@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- Added language-independent physics filtering to auto-exclude power suppliers (solar/PV/battery export), negative/bidirectional sensors, oversized aggregates, and static/monotonic derivative sensors from directly metered consumers.
+- Added a **Directly metered consumer devices** picker in **Wattology → Settings → Energy Sensors & Settings** so users can add or remove any smart plug or appliance monitor, plus a summary count on the main Settings screen and a clearer explanation for tracked controllable domains (`DASHBOARD_SCHEMA_VERSION = 15`).
+
 ## 0.1.5
 
 - Added matching `wattology-rooms-card` Web Component sharing table styles with `wattology-top-consumers-card` (`DASHBOARD_SCHEMA_VERSION = 14`).

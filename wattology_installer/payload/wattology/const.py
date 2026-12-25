@@ -8,7 +8,7 @@ PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
 DASHBOARD_ICON = "mdi:flash"
-DASHBOARD_SCHEMA_VERSION = 14
+DASHBOARD_SCHEMA_VERSION = 15
 SETTINGS_CARD_URL = f"/{DOMAIN}/wattology-settings-card.js"
 
 STORAGE_VERSION = 1
@@ -18,6 +18,7 @@ STORAGE_KEY_PREFIX = f"{DOMAIN}_model"
 CONF_TOTAL_SENSOR = "total_sensor"
 CONF_PHASE_SENSORS = "phase_sensors"
 CONF_CIRCUIT_SENSORS = "circuit_sensors"
+CONF_METERED_SENSORS = "metered_sensors"
 CONF_HOURS = "hours"
 CONF_REFIT_INTERVAL_HOURS = "refit_interval_hours"
 CONF_DOMAINS = "domains"

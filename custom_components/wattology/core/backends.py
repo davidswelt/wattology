@@ -59,6 +59,7 @@ from .topology import (
     discover_entity_ids,
     discover_metered_power_sensors,
     discover_power_meter_topology,
+    filter_metered_consumers_from_history,
     extract_leaf_light_groups,
 )
 
@@ -429,6 +430,13 @@ class PowerEstimator:
                         f"median jump +{mt['median_power_jump_w']:.0f} W "
                         f"(blackout {mt['blackout_seconds']:.0f}s)"
                     )
+
+        if ms_arg.lower() == "auto" and metered_sensors:
+            metered_sensors, dropped_ms = filter_metered_consumers_from_history(
+                metered_sensors, history_by_entity, states_by_id, total_sensor
+            )
+            for d_eid, d_reason in dropped_ms:
+                self._log(f"Excluding metered sensor {d_eid}: {d_reason}")
 
         self._log("Aligning meter events and excluding transients...")
         ts, X, y_phases, y_total, dstats, metered_power = build_event_dataset(

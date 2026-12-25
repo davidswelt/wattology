@@ -18,6 +18,7 @@ from .config_flow import (
 )
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_METERED_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
     CONF_HOURS,
@@ -28,7 +29,11 @@ from .const import (
     DEFAULT_HOURS,
     DOMAIN,
 )
-from .core.topology import discover_power_meter_topology, extract_circuit_phase_map
+from .core.topology import (
+    discover_metered_power_sensors,
+    discover_power_meter_topology,
+    extract_circuit_phase_map,
+)
 from .ha_native import snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
@@ -112,6 +117,14 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         cur_circuits = det_circuits
     else:
         cur_circuits = {}
+
+    raw_metered = opts.get(CONF_METERED_SENSORS)
+    if isinstance(raw_metered, list):
+        cur_metered = _parse_sensor_list(raw_metered)
+    elif CONF_METERED_SENSORS not in opts:
+        cur_metered = _parse_sensor_list((model or {}).get("metered_sensors"))
+    else:
+        cur_metered = []
 
     cur_domains = _parse_domain_list(opts.get(CONF_DOMAINS))
     cur_hours = float(opts.get(CONF_HOURS, DEFAULT_HOURS))
@@ -198,6 +211,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             "total_sensor": cur_total,
             "phase_sensors": cur_phases,
             "circuit_sensors": cur_circuits,
+            "metered_sensors": cur_metered,
             "domains": cur_domains,
             "hours": cur_hours,
             "kwh_rate": cur_rate,
@@ -280,6 +294,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             vol.Optional("total_sensor", default="auto"): str,
             vol.Optional("phase_sensors", default=[]): [str],
             vol.Optional("circuit_sensors", default={}): {str: [str]},
+            vol.Optional("metered_sensors"): [str],
             vol.Optional("domains", default=[]): [str],
             vol.Optional("hours", default=DEFAULT_HOURS): vol.Coerce(float),
             vol.Optional("kwh_rate", default=0.0): vol.Coerce(float),
@@ -302,9 +317,15 @@ def async_register_websocket_commands(hass: Any) -> None:
             if str(c).strip() and not str(c).strip().startswith("virtual:") and str(c).strip() not in phase_set
         }
         merged = dict(existing)
-        merged[CONF_TOTAL_SENSOR] = str(msg.get("total_sensor") or "auto").strip() or "auto"
+        clean_total = str(msg.get("total_sensor") or "auto").strip() or "auto"
+        merged[CONF_TOTAL_SENSOR] = clean_total
         merged[CONF_PHASE_SENSORS] = clean_phases
         merged[CONF_CIRCUIT_SENSORS] = clean_circuits
+        if "metered_sensors" in msg:
+            used_topo = {clean_total, *clean_phases, *clean_circuits.keys()}
+            merged[CONF_METERED_SENSORS] = [
+                m for m in _parse_sensor_list(msg.get("metered_sensors")) if m not in used_topo
+            ]
         merged[CONF_DOMAINS] = _parse_domain_list(msg.get("domains"))
         merged[CONF_KWH_RATE] = max(0.0, float(msg.get("kwh_rate", 0.0)))
         merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
@@ -330,6 +351,7 @@ def async_register_websocket_commands(hass: Any) -> None:
         detected_total = ""
         detected_phases: list[str] = []
         detected_circuits: dict[str, list[str]] = {}
+        detected_metered: list[str] = []
         try:
             snap = snapshot_ha_context(hass)
             topo = discover_power_meter_topology(
@@ -340,6 +362,12 @@ def async_register_websocket_commands(hass: Any) -> None:
             if detected_total.startswith("virtual:"):
                 detected_total = ""
             detected_phases, detected_circuits = extract_circuit_phase_map(topo)
+            detected_metered = discover_metered_power_sensors(
+                snap["states"],
+                detected_total,
+                detected_phases + list(detected_circuits.keys()),
+                device_map=snap["device_map"],
+            )
         except Exception as exc:
             _LOGGER.debug("Live topology detection during reset fell back to auto: %s", exc)
 
@@ -358,6 +386,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             "total_sensor": detected_total,
             "phase_sensors": detected_phases,
             "circuit_sensors": detected_circuits,
+            "metered_sensors": detected_metered,
         }
         connection.send_result(msg["id"], payload)
 
