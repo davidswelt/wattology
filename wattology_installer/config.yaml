@@ -10,8 +10,8 @@ arch:
   - armv7
   - i386
 init: false
-startup: once
-boot: manual
+startup: application
+boot: auto
 homeassistant_api: true
 map:
   - homeassistant_config:rw
