@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 from typing import Any, Callable
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import (
+    async_call_later,
     async_track_state_change_event,
     async_track_time_interval,
 )
@@ -55,6 +57,10 @@ from .ha_native import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Minimum interval (seconds) between live sensor state broadcasts so 1s power
+# meters do not flood Home Assistant's recorder with 100k+ rows/day.
+LIVE_MIN_UPDATE_INTERVAL_S = 10.0
+
 
 class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Manages periodic background NNLS fitting, `.storage` persistence, and cached live inference."""
@@ -91,6 +97,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_state_listener: Any = None
         self._unsub_energy_timer: Any = None
         self._unsub_warmup_retry: Any = None
+        self._unsub_live_throttle: Any = None
+        self._last_live_dispatch: float = 0.0
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
 
@@ -114,14 +122,15 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_run_recorder_job(self, func: Callable[..., Any], *args: Any) -> Any:
         """Run DB-touching work on HA's recorder executor when available (avoids frame warnings)."""
+        rec = None
         try:
             from homeassistant.components.recorder import get_instance
 
             rec = get_instance(self.hass)
-            if rec is not None and hasattr(rec, "async_add_executor_job"):
-                return await rec.async_add_executor_job(func, *args)
         except Exception:
-            pass
+            rec = None
+        if rec is not None and hasattr(rec, "async_add_executor_job"):
+            return await rec.async_add_executor_job(func, *args)
         return await self.hass.async_add_executor_job(func, *args)
 
     def build_fit_config(self) -> FitConfig:
@@ -642,6 +651,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._unsub_warmup_retry is not None:
             self._unsub_warmup_retry()
             self._unsub_warmup_retry = None
+        if self._unsub_live_throttle is not None:
+            self._unsub_live_throttle()
+            self._unsub_live_throttle = None
         self._tracked_ids.clear()
 
     @callback
@@ -670,11 +682,36 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 pass
 
     @callback
-    def _on_live_tick(self, _event_or_now: Any = None) -> None:
+    def _dispatch_live_update(self) -> None:
+        if self._unsub_live_throttle is not None:
+            self._unsub_live_throttle()
+            self._unsub_live_throttle = None
+        self._last_live_dispatch = time.monotonic()
         self._live_rooms_cache = None
         live = self.compute_live_rooms(force=True)
         for listener in list(self._live_listeners):
             listener(live)
+
+    @callback
+    def _on_live_throttle_flush(self, _now: Any = None) -> None:
+        self._unsub_live_throttle = None
+        self._dispatch_live_update()
+
+    @callback
+    def _on_live_tick(self, _event_or_now: Any = None) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_live_dispatch
+        if self._last_live_dispatch <= 0.0 or elapsed >= LIVE_MIN_UPDATE_INTERVAL_S:
+            self._dispatch_live_update()
+            return
+        if self._unsub_live_throttle is None and self.hass is not None:
+            remaining = max(0.1, LIVE_MIN_UPDATE_INTERVAL_S - elapsed)
+            try:
+                self._unsub_live_throttle = async_call_later(
+                    self.hass, remaining, self._on_live_throttle_flush
+                )
+            except Exception:
+                self._dispatch_live_update()
 
     def get_tracked_entity_ids(self) -> set[str]:
         """Return all entity_ids whose live state changes affect room power estimates."""

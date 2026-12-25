@@ -28,6 +28,7 @@ from .const import (
     DEFAULT_DOMAINS,
     DEFAULT_HOURS,
     DOMAIN,
+    INTEGRATION_VERSION,
 )
 from .core.topology import (
     discover_metered_power_sensors,
@@ -162,8 +163,9 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             "updated_at": model.get("updated_at"),
         }
 
-    # Build group member previews so Settings rows can disambiguate duplicates & show group contents
+    # Build group member previews & 95% CI half-widths (1.96 * SE) from fitted features
     group_member_preview: dict[str, str] = {}
+    ci95_by_key: dict[str, float] = {}
     if isinstance(model, dict):
         states_by_id = {}
         if hass is not None and getattr(hass, "states", None) is not None:
@@ -174,10 +176,21 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                     states_by_id[eid] = str((attrs or {}).get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ").title())
         for f in model.get("features") or []:
             members = [str(m) for m in (f.get("members") or []) if m]
-            if len(members) > 1:
-                gkey = str(f.get("name") or members[0])
+            gkey = str(f.get("name") or (members[0] if members else ""))
+            if len(members) > 1 and gkey:
                 names = list(dict.fromkeys(states_by_id.get(m, m) for m in members))
                 group_member_preview[gkey] = ", ".join(names)
+            raw_se = f.get("watts_se")
+            if raw_se is not None and gkey:
+                try:
+                    se_val = float(raw_se)
+                    if se_val >= 0.0:
+                        ci95_val = round(1.96 * se_val, 1)
+                        ci95_by_key[gkey] = ci95_val
+                        if len(members) == 1:
+                            ci95_by_key[members[0]] = ci95_val
+                except (TypeError, ValueError):
+                    pass
 
     raw_groups = _build_override_groups(hass, coord, overrides)
     rooms_out: list[dict[str, Any]] = []
@@ -190,6 +203,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                     "name": it["label"].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
                     "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
+                    "ci95": ci95_by_key.get(it["key"]),
                     "override": float(it["override"]) if it.get("override") is not None else None,
                 }
                 for it in items
@@ -223,6 +237,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "uncertain_devices": uncertain_names,
         "currency": currency,
         "status": status_str,
+        "version": INTEGRATION_VERSION,
         "learning": status_str in ("learning", "fitting", "refitting"),
     }
 

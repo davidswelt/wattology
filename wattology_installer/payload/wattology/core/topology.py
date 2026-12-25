@@ -402,6 +402,25 @@ def _discover_topology_from_history(
         if len(static_peak_idxs) == n_sensors:
             static_peak_idxs.clear()
 
+    # 2c. Flag unambiguous generation/PV/export sensors so solar generation (e.g. 3 kW PV
+    #     while house draws 400 W) neither masks the real house total in dominance
+    #     competition nor gets treated as a load circuit in cross-device partitions.
+    _GEN_SUBSTRINGS = (
+        "solar", "pv_power", "photovoltaic", "feed_in", "feedin",
+        "grid_return", "zonnepaneel", "opwek", "teruglevering",
+        "erzeugung", "einspeisung",
+    )
+    generation_idxs: set[int] = set()
+    for i in range(n_sensors):
+        eid_low = active_ids[i].lower()
+        fn_low = str(
+            ((states_by_id.get(active_ids[i]) or {}).get("attributes") or {}).get("friendly_name") or ""
+        ).lower().replace(" ", "_")
+        if any(sub in eid_low or sub in fn_low for sub in _GEN_SUBSTRINGS):
+            generation_idxs.add(i)
+    if len(generation_idxs) == n_sensors:
+        generation_idxs.clear()
+
     def _check_additive_sum(
         target_y: np.ndarray,
         chan_idxs: list[int],
@@ -449,15 +468,29 @@ def _discover_topology_from_history(
                 if ok:
                     partition = list(sibs)
 
-        # Priority B: general additive partition via NNLS across all other candidates
-        # (handles renamed Emporia Vue / Span / IotaWatt circuits on separate child devices).
+        # Priority B: general additive partition via NNLS across non-negative load candidates
+        # (handles renamed Emporia Vue / Span / IotaWatt circuits on separate child devices,
+        # while rejecting supply-side energy balances like Home = Grid + PV + Battery where
+        # exporting grid phases or charging batteries go significantly negative).
+        def _is_load_circuit_candidate(idx: int) -> bool:
+            yi = Y[:, idx]
+            if float(np.mean(yi < -25.0)) > 0.05:
+                return False
+            if idx in generation_idxs:
+                return False
+            return True
+
+        pool_idxs = list(other_idxs)
         if partition is None:
-            w = solve_nnls(Y[:, other_idxs], target_y, ridge=1e-4, has_intercept=False)
-            sel = [other_idxs[k] for k, wk in enumerate(w) if 0.75 <= wk <= 1.25]
-            if len(sel) >= 2:
-                ok, _, _ = _check_additive_sum(target_y, sel)
-                if ok:
-                    partition = sel
+            load_cands = [i for i in other_idxs if _is_load_circuit_candidate(i)]
+            pool_idxs = load_cands
+            if len(load_cands) >= 2:
+                w = solve_nnls(Y[:, load_cands], target_y, ridge=1e-4, has_intercept=False)
+                sel = [load_cands[k] for k, wk in enumerate(w) if 0.75 <= wk <= 1.25]
+                if len(sel) >= 2:
+                    ok, _, _ = _check_additive_sum(target_y, sel)
+                    if ok:
+                        partition = sel
 
         if partition is None:
             return None
@@ -469,7 +502,7 @@ def _discover_topology_from_history(
             expanded = False
             new_part: list[int] = []
             for c in partition:
-                rem = [i for i in other_idxs if i not in used]
+                rem = [i for i in pool_idxs if i not in used]
                 sub_found: list[int] | None = None
                 if len(rem) >= 2:
                     w_sub = solve_nnls(Y[:, rem], Y[:, c], ridge=1e-4, has_intercept=False)
@@ -493,13 +526,13 @@ def _discover_topology_from_history(
         # Greedy residual completion: recover small nearly-constant circuits
         # (e.g. a 40W network rack or 9W utility plug) that coordinate-descent
         # NNLS may under-weight when collinear with a nested sub-panel.
-        for _ in range(len(other_idxs)):
+        for _ in range(len(pool_idxs)):
             res = target_y - Y[:, partition].sum(axis=1)
             cur_ss = float(np.sum(res * res))
             if cur_ss <= 1e-6:
                 break
             best_add: tuple[float, int] | None = None
-            for i in other_idxs:
+            for i in pool_idxs:
                 if i in used:
                     continue
                 yi = Y[:, i]
@@ -533,7 +566,11 @@ def _discover_topology_from_history(
     #    For a whole-house total T, T(t) >= max_{j != T} S_j(t) - tol on >= 85% of timestamps.
     #    Static/monotonic peak sensors are excluded from dominance competition so a
     #    6,040 W monthly peak never masks a 235 W live total meter.
-    dom_candidates = [i for i in range(n_sensors) if i not in static_peak_idxs]
+    dom_candidates = [
+        i for i in range(n_sensors) if i not in static_peak_idxs and i not in generation_idxs
+    ]
+    if not dom_candidates:
+        dom_candidates = [i for i in range(n_sensors) if i not in static_peak_idxs]
     dom_scores: list[tuple[float, float, int]] = []
     for i in dom_candidates:
         yi = Y[:, i]
@@ -1136,6 +1173,7 @@ def filter_metered_consumers_from_history(
 
     kept: list[str] = []
     dropped: list[tuple[str, str]] = []
+    zoh_by_id: dict[str, np.ndarray] = {}
     for eid in metered_sensors:
         pts = series_by_id.get(eid)
         if not pts or len(pts) < 2:
@@ -1158,9 +1196,9 @@ def filter_metered_consumers_from_history(
             dropped.append((eid, "static/monotonic peak statistic"))
             continue
 
-        # 2. Frequently negative (net export / bidirectional supplier)
-        if float(np.mean(mv < -10.0)) > 0.25:
-            dropped.append((eid, "frequently negative (supplier/export)"))
+        # 2. Frequently negative or significantly bidirectional (export / charging battery)
+        if float(np.mean(mv < -10.0)) > 0.25 or float(np.mean(mv < -25.0)) > 0.05:
+            dropped.append((eid, "frequently negative (supplier/export/battery)"))
             continue
 
         if tot_y is not None:
@@ -1186,6 +1224,65 @@ def filter_metered_consumers_from_history(
                         continue
 
         kept.append(eid)
+        zoh_by_id[eid] = my
+
+    # 5. Cross-integration duplicate load deduplication (e.g. EVCC + native wallbox,
+    #    or smart plug + appliance integration reporting the same washing machine).
+    #    Restricted to high-power (>500 W) or varying (>100 W, std>15 W) loads so two
+    #    identical grouped binary smart-plug lamps (e.g. 45 W each) are never collapsed.
+    def _is_dedup_eligible(arr: np.ndarray) -> bool:
+        fin = arr[np.isfinite(arr)]
+        if len(fin) < 10:
+            return False
+        p95 = float(np.percentile(fin, 95))
+        if p95 < 100.0:
+            return False
+        active = fin[fin > 10.0]
+        if len(active) < 5:
+            return False
+        return p95 >= 500.0 or float(np.std(active)) > 15.0
+
+    dup_dropped: set[str] = set()
+    for idx_a in range(len(kept)):
+        ei = kept[idx_a]
+        if ei in dup_dropped or ei not in zoh_by_id:
+            continue
+        yi = zoh_by_id[ei]
+        if not _is_dedup_eligible(yi):
+            continue
+        for idx_b in range(idx_a + 1, len(kept)):
+            ej = kept[idx_b]
+            if ej in dup_dropped or ej not in zoh_by_id:
+                continue
+            yj = zoh_by_id[ej]
+            if not _is_dedup_eligible(yj):
+                continue
+            both = np.isfinite(yi) & np.isfinite(yj)
+            if int(np.sum(both)) < 15:
+                continue
+            yi_b = yi[both]
+            yj_b = yj[both]
+            active_pair = (yi_b > 10.0) | (yj_b > 10.0)
+            if int(np.sum(active_pair)) < 10:
+                continue
+            if float(np.std(yi_b)) < 5.0 or float(np.std(yj_b)) < 5.0:
+                continue
+            corr = float(np.corrcoef(yi_b, yj_b)[0, 1])
+            if not np.isfinite(corr) or corr < 0.97:
+                continue
+            scale = max(float(np.median(np.maximum(yi_b[active_pair], yj_b[active_pair]))), 1.0)
+            rel_err = float(np.median(np.abs(yi_b[active_pair] - yj_b[active_pair]))) / scale
+            if rel_err <= 0.08:
+                # Keep the sensor with more history points (higher update fidelity)
+                if len(series_by_id.get(ej, [])) > len(series_by_id.get(ei, [])):
+                    dup_dropped.add(ei)
+                    dropped.append((ei, f"duplicate of {ej} (r={corr:.2f})"))
+                    break
+                dup_dropped.add(ej)
+                dropped.append((ej, f"duplicate of {ei} (r={corr:.2f})"))
+
+    if dup_dropped:
+        kept = [eid for eid in kept if eid not in dup_dropped]
     return kept, dropped
 
 

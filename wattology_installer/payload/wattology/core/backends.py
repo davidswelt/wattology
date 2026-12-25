@@ -63,6 +63,25 @@ from .topology import (
     extract_leaf_light_groups,
 )
 
+TOPOLOGY_PREFETCH_HOURS = 48.0
+LOW_RAM_THRESHOLD_GB = 2.5
+LOW_RAM_INITIAL_FIT_MAX_HOURS = 120.0
+
+
+def _detect_total_ram_gb() -> float | None:
+    """Return total host RAM in GiB on Linux via /proc/meminfo, or None elsewhere."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = float(parts[1])
+                        return kb / (1024.0 * 1024.0)
+    except OSError:
+        return None
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Abstract Ports (Interfaces)
@@ -298,10 +317,32 @@ class PowerEstimator:
                 f"and {len(ha_groups)} HA leaf light group(s)."
             )
         states_by_id = {s.get("entity_id", ""): s for s in states}
+        device_map = self.ha.get_device_map()
+
+        prev_model: dict[str, Any] | None = None
+        if not cfg.fresh_start:
+            try:
+                loaded_prev = self.store.load()
+                if isinstance(loaded_prev, dict):
+                    prev_model = loaded_prev
+            except Exception:
+                prev_model = None
+
+        effective_hours = float(cfg.hours)
+        if prev_model is None and effective_hours > LOW_RAM_INITIAL_FIT_MAX_HOURS:
+            total_ram_gb = _detect_total_ram_gb()
+            if total_ram_gb is not None and total_ram_gb <= LOW_RAM_THRESHOLD_GB:
+                self._log(
+                    f"Low-RAM host detected ({total_ram_gb:.1f} GB); capping initial fit window "
+                    f"to {LOW_RAM_INITIAL_FIT_MAX_HOURS:.0f}h (from {effective_hours:.0f}h) "
+                    "to avoid OOM before first model save."
+                )
+                effective_hours = LOW_RAM_INITIAL_FIT_MAX_HOURS
 
         end = now or dt.datetime.now(dt.timezone.utc)
-        start = end - dt.timedelta(hours=cfg.hours)
-        prefetched_history: dict[str, list[dict[str, Any]]] = {}
+        start = end - dt.timedelta(hours=effective_hours)
+        prefetched_history: dict[str, Any] = {}
+        prefetched_full_window = False
 
         tot_arg = cfg.total_sensor.strip()
         ph_arg = cfg.phase_sensors.strip()
@@ -319,14 +360,16 @@ class PowerEstimator:
             total_sensor = meter_topology["total_sensor"]
             phase_sensors = meter_topology["phase_sensors"]
         elif tot_arg.lower() == "auto" or ph_arg.lower() == "auto":
-            device_map = self.ha.get_device_map()
             candidate_power_ids = discover_metered_power_sensors(states, "", [])
+            topo_start = max(start, end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS))
+            prefetched_full_window = topo_start <= start
             if candidate_power_ids:
+                topo_hours = (end - topo_start).total_seconds() / 3600.0
                 self._log(
-                    f"Fetching history for {len(candidate_power_ids)} candidate power sensor(s) "
-                    "to verify meter topology..."
+                    f"Fetching {topo_hours:.0f}h of history for {len(candidate_power_ids)} candidate "
+                    "power sensor(s) to verify meter topology..."
                 )
-                prefetched_history = self.ha.get_history(candidate_power_ids, start, end)
+                prefetched_history = self.ha.get_history(candidate_power_ids, topo_start, end)
             topo = discover_power_meter_topology(
                 states,
                 history_by_entity=prefetched_history,
@@ -399,17 +442,27 @@ class PowerEstimator:
         device_ids = discover_entity_ids(states, domains=domains, areas_filter=areas_filter, area_map=area_map)
         self._log(
             f"Tracking {len(device_ids)} controllable devices and {len(metered_sensors)} discovered metered "
-            f"power sensors across {cfg.hours:.1f}h of history."
+            f"power sensors across {effective_hours:.1f}h of history."
         )
         if metered_sensors:
             self._log(f"Metered power sensors: {', '.join(metered_sensors)}")
 
         all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + metered_sensors + device_ids))
+        all_id_set = set(all_ids)
+        if prefetched_full_window:
+            # Reuse only the sensors we actually need; drop unused candidate power sensors.
+            history_by_entity = {
+                eid: rows for eid, rows in prefetched_history.items() if eid in all_id_set
+            }
+        else:
+            # Topology prefetch used a shorter window (48h); discard it before fetching the full window.
+            history_by_entity = {}
+        prefetched_history.clear()
+
         remaining_ids = [
             eid for eid in all_ids
-            if eid not in prefetched_history and not eid.startswith("virtual:")
+            if eid not in history_by_entity and not eid.startswith("virtual:")
         ]
-        history_by_entity = dict(prefetched_history)
         if remaining_ids:
             history_by_entity.update(
                 self.ha.get_history(remaining_ids, start, end, progress_cb=progress_cb)
@@ -446,7 +499,9 @@ class PowerEstimator:
             blackout_windows=blackout_windows,
             virtual_phase_residuals=virtual_phase_residuals,
         )
-        history_span = summarize_history_span(ts, cfg.hours)
+        # Release raw/compacted history before building feature & regression matrices.
+        history_by_entity.clear()
+        history_span = summarize_history_span(ts, effective_hours)
         self._log(f"Dataset stats: {json.dumps(dstats)}")
         span_warn = format_history_span_warning(history_span)
         if span_warn:
@@ -569,21 +624,16 @@ class PowerEstimator:
 
         # Incremental Kalman warm-start: blend newly observed loads with prior model
         # by inverse variance and carry forward 0-transition devices still in HA.
-        if not cfg.fresh_start:
-            try:
-                prev_model = self.store.load()
-            except Exception:
-                prev_model = None
-            if isinstance(prev_model, dict):
-                clamped_key_set = set(overrides_map.keys())
-                groups, unobserved = apply_incremental_warm_start(
-                    groups,
-                    unobserved,
-                    prev_model,
-                    states_by_id,
-                    phase_sensors,
-                    clamped_keys=clamped_key_set,
-                )
+        if not cfg.fresh_start and isinstance(prev_model, dict):
+            clamped_key_set = set(overrides_map.keys())
+            groups, unobserved = apply_incremental_warm_start(
+                groups,
+                unobserved,
+                prev_model,
+                states_by_id,
+                phase_sensors,
+                clamped_keys=clamped_key_set,
+            )
 
         uncertain_devices = extract_uncertain_devices(groups, states_by_id)
 

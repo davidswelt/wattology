@@ -27,7 +27,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, INTEGRATION_VERSION
 from .coordinator import WattologyCoordinator
 from .core.model import slugify_area
 
@@ -117,6 +117,7 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
         self._entry_id = entry_id
         self._attr_device_info = _device_info(entry_id)
         self._unsub_live: Any = None
+        self._last_written_key: Any = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -128,12 +129,20 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
             self._unsub_live = None
         await super().async_will_remove_from_hass()
 
+    def _state_write_key(self) -> Any:
+        return self.native_value
+
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._last_written_key = self._state_write_key()
         self.async_write_ha_state()
 
     @callback
     def _on_live_update(self, _live: dict[str, Any] | None) -> None:
+        key = self._state_write_key()
+        if key == self._last_written_key:
+            return
+        self._last_written_key = key
         self.async_write_ha_state()
 
 
@@ -200,6 +209,18 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         val = live.get(self._field_key)
         return round(float(val), 1) if val is not None else None
 
+    def _state_write_key(self) -> Any:
+        val = self.native_value
+        if self._uid_suffix == "estimated_total_power":
+            live = self.coordinator.compute_live_rooms()
+            top = tuple(
+                (str(c.get("name") or ""), round(float(c.get("watts") or 0.0)))
+                for c in (live.get("active_consumers") or [])
+                if float(c.get("watts") or 0.0) >= 5.0
+            )[:12] if live else ()
+            return (val, top)
+        return val
+
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         attrs: dict[str, Any] = {"wattology_role": self._uid_suffix}
@@ -248,6 +269,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         self._last_power_w: float | None = None
         self._last_ts: float | None = None
         self._last_reset: dt.datetime | None = None
+        self._last_written_key: tuple[float, dt.datetime | None] | None = None
         self._unsub_live: Any = None
         self._unsub_reset: Any = None
 
@@ -263,7 +285,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         """Integrate a live power sample (W) using the trapezoidal rule into kWh."""
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)
         if power_w is None:
-            return round(self._energy_kwh, 4)
+            return round(self._energy_kwh, 3)
         w = max(0.0, float(power_w))
         if self._last_ts is not None and self._last_power_w is not None:
             dt_s = now - self._last_ts
@@ -272,7 +294,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
                 self._energy_kwh += 0.5 * (self._last_power_w + w) * dt_s / 3_600_000.0
         self._last_power_w = w
         self._last_ts = now
-        return round(self._energy_kwh, 4)
+        return round(self._energy_kwh, 3)
 
     @callback
     def reset_energy(self) -> None:
@@ -280,6 +302,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         self._energy_kwh = 0.0
         self._last_ts = time.monotonic()
         self._last_reset = dt.datetime.now(dt.timezone.utc)
+        self._last_written_key = (self.native_value, self._last_reset)
         if self.hass is not None:
             self.async_write_ha_state()
 
@@ -308,16 +331,21 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
     @callback
     def _handle_coordinator_update(self) -> None:
         self.integrate_sample(self._extract_power_w(self.coordinator.compute_live_rooms()))
+        self._last_written_key = (self.native_value, self._last_reset)
         self.async_write_ha_state()
 
     @callback
     def _on_live_update(self, live: dict[str, Any] | None) -> None:
         self.integrate_sample(self._extract_power_w(live))
+        key = (self.native_value, self._last_reset)
+        if key == self._last_written_key:
+            return
+        self._last_written_key = key
         self.async_write_ha_state()
 
     @property
     def native_value(self) -> float:
-        return round(self._energy_kwh, 4)
+        return round(self._energy_kwh, 3)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -368,6 +396,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         tot_m = (fit.get("total_metrics_sum_of_phases") or {}).get("test") or {}
         attrs: dict[str, Any] = {
             "wattology_role": "status",
+            "version": INTEGRATION_VERSION,
             "last_error": self.coordinator.last_error,
             "topology": topo.get("topology"),
             "topology_description": topo.get("description"),
