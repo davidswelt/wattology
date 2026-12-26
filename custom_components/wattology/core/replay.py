@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backends import FitConfig, HAInterface
-from .model import CompactSeries
+from .model import CompactSeries, _parse_ts
 
 REPLAY_SCHEMA_VERSION = 2
 _ENTITY_ID_RE = re.compile(r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b")
@@ -631,4 +631,32 @@ class ReplayHAInterface(HAInterface):
         end: dt.datetime,
         progress_cb: Callable[[int, int, bool], None] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        return {eid: copy.deepcopy(self._history.get(eid, [])) for eid in entity_ids}
+        start_utc = start if start.tzinfo is not None else start.replace(tzinfo=dt.timezone.utc)
+        end_utc = end if end.tzinfo is not None else end.replace(tzinfo=dt.timezone.utc)
+        start_ts = start_utc.timestamp()
+        end_ts = end_utc.timestamp()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for eid in entity_ids:
+            rows = self._history.get(eid, [])
+            if not rows:
+                out[eid] = []
+                continue
+            last_before: tuple[float, dict[str, Any]] | None = None
+            in_window: list[dict[str, Any]] = []
+            has_exact_start = False
+            for r in rows:
+                ts_str = r.get("last_updated") or r.get("last_changed")
+                t_val = _parse_ts(ts_str) if ts_str else None
+                if t_val is None:
+                    in_window.append(copy.deepcopy(r))
+                elif t_val < start_ts:
+                    if last_before is None or t_val >= last_before[0]:
+                        last_before = (t_val, r)
+                elif t_val <= end_ts:
+                    if t_val == start_ts:
+                        has_exact_start = True
+                    in_window.append(copy.deepcopy(r))
+            if last_before is not None and not has_exact_start:
+                in_window.insert(0, copy.deepcopy(last_before[1]))
+            out[eid] = in_window
+        return out

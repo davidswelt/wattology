@@ -227,6 +227,30 @@ class TestReplayBundle(unittest.TestCase):
         for w_o, w_r in zip(orig_watts, replay_watts):
             self.assertAlmostEqual(w_r, w_o, delta=0.5)
 
+    def test_replay_get_history_filters_window_and_keeps_start_state(self) -> None:
+        """ReplayHAInterface.get_history must filter rows to [start, end] while keeping
+        the latest pre-start sample (HA include_start_time_state=True semantics)."""
+        base = dt.datetime(2026, 6, 1, 0, 0, tzinfo=dt.timezone.utc)
+        rows = [
+            {"state": "100.0", "last_changed": (base + dt.timedelta(hours=h)).isoformat()}
+            for h in (0, 24, 48, 72, 96)
+        ]
+        rows[0]["state"] = "100.0"
+        rows[1]["state"] = "200.0"
+        rows[2]["state"] = "300.0"
+        rows[3]["state"] = "400.0"
+        rows[4]["state"] = "500.0"
+
+        replay = ReplayHAInterface({"history": {"sensor.tot": rows}})
+        # Request [36h, 80h]: must include 24h (start-time state), 48h, 72h; must exclude 0h and 96h
+        out = replay.get_history(
+            ["sensor.tot"],
+            start=base + dt.timedelta(hours=36),
+            end=base + dt.timedelta(hours=80),
+        )
+        states = [r["state"] for r in out["sensor.tot"]]
+        self.assertEqual(states, ["200.0", "300.0", "400.0"])
+
 
 if __name__ == "__main__":
     unittest.main()
