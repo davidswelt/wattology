@@ -1517,6 +1517,38 @@ class TestHAComponent(unittest.TestCase):
             else:
                 sys.modules["homeassistant.components.websocket_api"] = prev_ws
 
+    def test_cumulative_energy_left_riemann_step_and_no_reserved_last_reset(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.sensor import CumulativeEnergySensor
+
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="test_energy_step", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        en = CumulativeEnergySensor(coord, entry.entry_id, area="Kitchen")
+
+        # 0 W for 60s, then 1000 W turns ON at t=60 -> must NOT accrue phantom energy before turn-on!
+        en.integrate_sample(0.0, now_monotonic=0.0)
+        en.integrate_sample(1000.0, now_monotonic=60.0)
+        self.assertAlmostEqual(en.native_value, 0.0, places=4)
+
+        # Stays at 1000 W for 1800s (0.5 h) then turns OFF -> accrues exactly 0.500 kWh
+        en.integrate_sample(0.0, now_monotonic=1860.0)
+        self.assertAlmostEqual(en.native_value, 0.5, places=3)
+
+        # None sample clears integration state so a later reading does not integrate across an outage
+        en.integrate_sample(1000.0, now_monotonic=1860.0)
+        en.integrate_sample(None, now_monotonic=1900.0)
+        en.integrate_sample(1000.0, now_monotonic=2500.0)
+        self.assertAlmostEqual(en.native_value, 0.5, places=3)
+
+        # Reset must NOT expose HA's reserved "last_reset" attribute on TOTAL_INCREASING sensor
+        en.reset_energy()
+        self.assertEqual(en.native_value, 0.0)
+        attrs = en.extra_state_attributes
+        self.assertNotIn("last_reset", attrs)
+        self.assertIn("wattology_last_reset", attrs)
+
 
 if __name__ == "__main__":
     unittest.main()
