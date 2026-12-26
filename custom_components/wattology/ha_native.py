@@ -119,22 +119,24 @@ def _compact_sensor_rows(
     rows: list[Any],
     default_unit: str = "W",
     deadband_abs_w: float = 2.0,
-    deadband_rel: float = 0.005,
+    deadband_rel: float = 0.001,
+    deadband_max_w: float = 3.0,
     heartbeat_seconds: float = 300.0,
 ) -> CompactSeries:
     """Convert raw power-sensor history rows directly into a thinned `(ts, watts)` CompactSeries.
 
     Drops sub-deadband quantization chatter (e.g. a wallbox oscillating 1 W <-> 2 W
-    every few seconds) while keeping every real step change and a periodic heartbeat.
+    every few seconds) while capping the deadband at `deadband_max_w` (3 W) so small
+    LED lights remain visible even under 4-10 kW HVAC/EV loads.
     """
     default_scale = _POWER_UNIT_TO_W.get(default_unit, 1.0)
     ts_out: list[float] = []
     val_out: list[float] = []
     last_ts: float | None = None
     last_val: float | None = None
-    n_rows = len(rows)
+    final_valid: tuple[float, float] | None = None
 
-    for idx, row in enumerate(rows):
+    for row in rows:
         raw_st = row.get("state") if isinstance(row, dict) else getattr(row, "state", None)
         if raw_st in (None, "", "unknown", "unavailable"):
             continue
@@ -159,21 +161,25 @@ def _compact_sensor_rows(
                 row_unit = str(attrs.get("unit_of_measurement") or "").strip()
         scale = _POWER_UNIT_TO_W.get(row_unit, default_scale) if row_unit else default_scale
         w = v * scale
+        final_valid = (t, w)
 
-        is_edge = idx == 0 or idx == n_rows - 1
-        if last_ts is None or last_val is None or is_edge:
+        if last_ts is None or last_val is None:
             ts_out.append(t)
             val_out.append(w)
             last_ts = t
             last_val = w
             continue
 
-        thresh = max(deadband_abs_w, deadband_rel * abs(last_val))
+        thresh = min(deadband_max_w, max(deadband_abs_w, deadband_rel * abs(last_val)))
         if abs(w - last_val) >= thresh or (t - last_ts) >= heartbeat_seconds:
             ts_out.append(t)
             val_out.append(w)
             last_ts = t
             last_val = w
+
+    if final_valid is not None and (not ts_out or ts_out[-1] != final_valid[0]):
+        ts_out.append(final_valid[0])
+        val_out.append(final_valid[1])
 
     if not ts_out:
         return CompactSeries(np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), unit="W")

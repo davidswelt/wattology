@@ -845,6 +845,17 @@ class TestHAComponent(unittest.TestCase):
         self.assertAlmostEqual(float(cs_kw.vals[0]), 1250.0, places=2)
         self.assertAlmostEqual(float(cs_kw.vals[1]), 2500.0, places=2)
 
+        # High baseline load (8000 W) still preserves a 10 W LED step AND retains final valid row before unavailable
+        high_load_rows = [
+            {"state": "8000.0", "last_changed": t0.isoformat()},
+            {"state": "8010.0", "last_changed": (t0 + dt.timedelta(seconds=10)).isoformat()},
+            {"state": "8011.0", "last_changed": (t0 + dt.timedelta(seconds=20)).isoformat()},
+            {"state": "unavailable", "last_changed": (t0 + dt.timedelta(seconds=30)).isoformat()},
+        ]
+        cs_hi = _compact_sensor_rows(high_load_rows, default_unit="W")
+        self.assertIn(8010.0, cs_hi.vals.tolist())
+        self.assertAlmostEqual(float(cs_hi.vals[-1]), 8011.0, places=1)
+
     def test_native_history_trim_and_recording_replay_compat(self) -> None:
         _install_ha_stubs()
         from custom_components.wattology.core.model import CompactSeries
