@@ -40,6 +40,7 @@ class WattologySettingsCard extends HTMLElement {
             el.id === "dd-total-btn" ||
             el.id === "dd-phase-btn" ||
             el.id === "dd-circ-btn" ||
+            el.id === "dd-metered-btn" ||
             el.id === "dd-dom-btn")
       );
       if (!insidePicker) {
@@ -841,6 +842,14 @@ class WattologySettingsCard extends HTMLElement {
         : "No directly metered consumers";
       const domainSummary = `${domainCount} tracked domain${domainCount === 1 ? "" : "s"}`;
 
+      const warnings = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : [];
+      const warningsHtml = warnings.length
+        ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
+            <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Fit Warnings</div>
+            ${warnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
+          </div>`
+        : "";
+
       root.innerHTML = `
         ${styles}
         <div class="wrap">
@@ -877,6 +886,7 @@ class WattologySettingsCard extends HTMLElement {
                   <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""} title="Re-detect energy sensors &amp; defaults (keeps all device wattage overrides)">Reset &amp; Re-Detect</button>
                 </div>
               </div>
+              ${warningsHtml}
 
               <div style="display:flex;flex-direction:column;gap:12px">
                 <div class="sec-header">

@@ -27,8 +27,12 @@ from .const import (
     DOMAIN,
 )
 from .core.audit import discover_ha_kwh_rate
-from .core.topology import discover_power_meter_topology
-from .ha_native import snapshot_ha_context
+from .core.backends import TOPOLOGY_PREFETCH_HOURS
+from .core.topology import (
+    discover_metered_power_sensors,
+    discover_power_meter_topology,
+)
+from .ha_native import NativeHAInterface, snapshot_ha_context
 
 _CONTROLLABLE_DOMAIN_OPTIONS: list[str] = [
     "light",
@@ -91,13 +95,25 @@ def _current_assumed_rate(hass: Any, coordinator: Any, opts: dict[str, Any]) -> 
 
     if hass is not None and getattr(hass, "states", None) is not None:
         try:
+            energy_prefs: dict[str, Any] | None = None
+            hdata = getattr(hass, "data", None)
+            if isinstance(hdata, dict):
+                for key in ("energy", "energy_manager"):
+                    mgr = hdata.get(key)
+                    if isinstance(mgr, dict) and "energy_sources" in mgr:
+                        energy_prefs = mgr
+                        break
+                    mgr_data = getattr(mgr, "data", None)
+                    if isinstance(mgr_data, dict):
+                        energy_prefs = mgr_data
+                        break
             states_by_id = {
                 str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else "")): (
                     s if isinstance(s, dict) else {"entity_id": s.entity_id, "state": s.state, "attributes": dict(s.attributes)}
                 )
                 for s in hass.states.async_all()
             }
-            found = discover_ha_kwh_rate(states_by_id)
+            found = discover_ha_kwh_rate(states_by_id, energy_prefs)
             if found is not None:
                 return round(float(found[0]), 4)
         except Exception:
@@ -231,6 +247,48 @@ def _build_override_groups(
     return ordered
 
 
+async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
+    """Run the same 48h history-verified topology detection used by `PowerEstimator.fit()`.
+
+    Falls back to static detection if the recorder DB is unavailable or empty.
+    """
+    import datetime as dt
+
+    snap = snapshot_ha_context(hass)
+    states = snap["states"]
+    device_map = snap["device_map"]
+    candidate_power_ids = discover_metered_power_sensors(states, "", [])
+
+    def _run_sync() -> dict[str, Any]:
+        hist: dict[str, Any] = {}
+        if candidate_power_ids and hass is not None:
+            try:
+                end = dt.datetime.now(dt.timezone.utc)
+                start = end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS)
+                ha = NativeHAInterface(hass, snap)
+                hist = ha.get_history(candidate_power_ids, start, end)
+            except Exception:
+                hist = {}
+        return discover_power_meter_topology(
+            states,
+            history_by_entity=hist or None,
+            device_map=device_map,
+        )
+
+    rec = None
+    try:
+        from homeassistant.components.recorder import get_instance
+
+        rec = get_instance(hass)
+    except Exception:
+        rec = None
+    if rec is not None and hasattr(rec, "async_add_executor_job"):
+        return await rec.async_add_executor_job(_run_sync)
+    if hass is not None and hasattr(hass, "async_add_executor_job"):
+        return await hass.async_add_executor_job(_run_sync)
+    return _run_sync()
+
+
 class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Zero-config setup flow + Reconfigure flow (Meter & Model Settings + Topology Reset)."""
 
@@ -251,11 +309,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         detected_summary = "Automatic detection (will verify from recorder history on startup)"
         try:
-            snap = snapshot_ha_context(self.hass)
-            topo = discover_power_meter_topology(
-                snap["states"],
-                device_map=snap["device_map"],
-            )
+            topo = await _async_detect_topology_with_history(self.hass)
             detected_summary = f"{topo['topology']} — {topo['description']} ({topo['total_sensor']})"
         except ValueError:
             detected_summary = "No active power meter detected yet (will auto-detect as soon as sensors report)"
@@ -294,11 +348,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 detected_total = ""
                 detected_phases: list[str] = []
                 try:
-                    snap = snapshot_ha_context(self.hass)
-                    topo = discover_power_meter_topology(
-                        snap["states"],
-                        device_map=snap["device_map"],
-                    )
+                    topo = await _async_detect_topology_with_history(self.hass)
                     detected_total = str(topo.get("total_sensor") or "")
                     detected_phases = _parse_sensor_list(topo.get("phase_sensors"))
                 except Exception:

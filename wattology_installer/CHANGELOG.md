@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.11
+
+- **Exclude `config` & `diagnostic` entities automatically**: Skips Home Assistant `config` and `diagnostic` registry entities (camera notification switches, LED indicators, child locks, etc.) during load discovery to prevent overfitting and speed up history fetching.
+- **Fixed `+ Add metered device` dropdown**: Resolved an immediate-close click-handler bug in the Settings card.
+- **Fixed electricity price discovery**: Reads `number_energy_price` / `entity_energy_price` directly on HA Energy Dashboard `grid` sources (not only inside `flow_from`), converts sub-unit tariff sensors (`ct/kWh`, `¢/kWh`, `p/kWh`, etc.) by ÷100, and passes Energy Dashboard preferences in `config_flow.py`.
+- **Short-history & phase-mismatch fit warnings**: Automatically skips phase/circuit channels that would truncate >70% of training events (warns at 25–70%), warns when configured phases don't sum to `total_sensor` (e.g., negative grid import/export phases with PV/battery), and displays a **Fit Warnings** banner in Settings.
+- **Consistent setup preview**: Runs 48 h history-verified topology detection during the initial setup and Reconfigure dialogs so the preview matches the actual fit.
+
 ## 0.1.10
 
 - **Fixed Reconfigure / reload failure (`failed_unload`)**: Corrected `async_unload_entry` in `__init__.py` to call `hass.config_entries.async_unload_platforms(entry, PLATFORMS)`.

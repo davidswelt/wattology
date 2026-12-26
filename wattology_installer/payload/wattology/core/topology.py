@@ -1395,8 +1395,10 @@ def discover_entity_ids(
     domains: tuple[str, ...] = ("light", "switch", "humidifier", "fan", "climate", "media_player"),
     areas_filter: set[str] | None = None,
     area_map: dict[str, str] | None = None,
+    entity_category_map: dict[str, str] | None = None,
 ) -> list[str]:
     area_map = area_map or {}
+    entity_category_map = entity_category_map or {}
     out: list[str] = []
     for st in sorted(states, key=lambda x: x.get("entity_id", "")):
         eid = st.get("entity_id", "")
@@ -1405,6 +1407,8 @@ def discover_entity_ids(
         domain = eid.split(".", 1)[0]
         if domain not in domains:
             continue
+        if str(entity_category_map.get(eid) or "").lower() in ("config", "diagnostic"):
+            continue  # skip HA config/diagnostic toggles (LED indicators, camera settings, etc.)
         attrs = st.get("attributes") or {}
         if attrs.get("wattology_role"):
             continue  # skip Wattology's own entities (e.g. Show AC Phases switch)

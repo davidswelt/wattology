@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
+
 from .audit import (
     build_ai_audit_prompt,
     build_energy_audit,
@@ -39,6 +41,7 @@ from .ha_integration import (
     sync_room_sensors_to_ha,
 )
 from .model import (
+    _extract_watts_series,
     apply_incremental_warm_start,
     attach_group_priors,
     build_event_dataset,
@@ -101,6 +104,10 @@ class HAInterface(ABC):
     @abstractmethod
     def get_device_map(self) -> dict[str, str]:
         """Return `{entity_id: device_id}` from the device registry."""
+
+    def get_entity_category_map(self) -> dict[str, str]:
+        """Return `{entity_id: entity_category}` (`'config'` / `'diagnostic'`) from the entity registry."""
+        return {}
 
     @abstractmethod
     def get_history(
@@ -318,6 +325,7 @@ class PowerEstimator:
             )
         states_by_id = {s.get("entity_id", ""): s for s in states}
         device_map = self.ha.get_device_map()
+        entity_category_map = self.ha.get_entity_category_map()
 
         prev_model: dict[str, Any] | None = None
         if not cfg.fresh_start:
@@ -439,7 +447,13 @@ class PowerEstimator:
             metered_sensors = []
         else:
             metered_sensors = [x.strip() for x in ms_arg.split(",") if x.strip() and x.strip() in states_by_id]
-        device_ids = discover_entity_ids(states, domains=domains, areas_filter=areas_filter, area_map=area_map)
+        device_ids = discover_entity_ids(
+            states,
+            domains=domains,
+            areas_filter=areas_filter,
+            area_map=area_map,
+            entity_category_map=entity_category_map,
+        )
         self._log(
             f"Tracking {len(device_ids)} controllable devices and {len(metered_sensors)} discovered metered "
             f"power sensors across {effective_hours:.1f}h of history."
@@ -491,6 +505,73 @@ class PowerEstimator:
             for d_eid, d_reason in dropped_ms:
                 self._log(f"Excluding metered sensor {d_eid}: {d_reason}")
 
+        model_warnings: list[str] = []
+
+        # #5: Guard against a newly created phase/circuit sensor truncating the whole
+        # training window. If keeping a channel would drop >70% of total_sensor's
+        # events, drop that channel; if it trims >=25%, keep it and warn.
+        if not total_sensor.startswith("virtual:") and phase_sensors:
+            tot_pts_chk = _extract_watts_series(history_by_entity.get(total_sensor, []))
+            if len(tot_pts_chk) >= 20:
+                tot_n = len(tot_pts_chk)
+                dropped_short: set[str] = set()
+                for ps in list(phase_sensors):
+                    if ps.startswith("virtual:"):
+                        continue
+                    ps_pts = _extract_watts_series(history_by_entity.get(ps, []))
+                    if not ps_pts:
+                        loss_frac = 1.0
+                    else:
+                        ps_t0 = ps_pts[0][0]
+                        kept_n = sum(1 for t_ev, _ in tot_pts_chk if t_ev >= ps_t0)
+                        loss_frac = 1.0 - (kept_n / tot_n)
+                    if loss_frac > 0.70:
+                        dropped_short.add(ps)
+                        msg = (
+                            f"Skipped {ps} because its history starts late and would drop "
+                            f"{loss_frac * 100:.0f}% of training events."
+                        )
+                        model_warnings.append(msg)
+                        self._log(f"Warning: {msg}")
+                    elif loss_frac >= 0.25:
+                        msg = (
+                            f"{ps} has shorter history than {total_sensor} "
+                            f"(trimmed {loss_frac * 100:.0f}% of training events)."
+                        )
+                        model_warnings.append(msg)
+                        self._log(f"Warning: {msg}")
+
+                if dropped_short:
+                    phase_sensors = [p for p in phase_sensors if p not in dropped_short]
+                    monitored_circuits = [c for c in monitored_circuits if c not in dropped_short]
+                    parent_phase_sensors = [p for p in parent_phase_sensors if p not in dropped_short]
+                    cleaned_vpr: dict[str, Any] = {}
+                    for v_key, recipe in virtual_phase_residuals.items():
+                        parent = str(recipe.get("parent") or "")
+                        if parent in dropped_short:
+                            continue
+                        sub = {
+                            k: w for k, w in (recipe.get("subtract") or {}).items()
+                            if k not in dropped_short
+                        }
+                        if sub:
+                            cleaned_vpr[v_key] = {"parent": parent, "subtract": sub}
+                    virtual_phase_residuals = cleaned_vpr
+                    # Drop any virtual:* phase whose recipe was removed
+                    phase_sensors = [
+                        p for p in phase_sensors
+                        if not p.startswith("virtual:") or p in virtual_phase_residuals
+                    ]
+                    real_left = [p for p in phase_sensors if not p.startswith("virtual:")]
+                    if not real_left:
+                        phase_sensors = []
+                        virtual_phase_residuals = {}
+                        parent_phase_sensors = []
+                        monitored_circuits = []
+                        meter_topology = dict(meter_topology)
+                        meter_topology["topology"] = "single"
+                        meter_topology["phase_sensors"] = []
+
         self._log("Aligning meter events and excluding transients...")
         ts, X, y_phases, y_total, dstats, metered_power = build_event_dataset(
             history_by_entity, device_ids, total_sensor, phase_sensors,
@@ -502,6 +583,45 @@ class PowerEstimator:
         # Release raw/compacted history before building feature & regression matrices.
         history_by_entity.clear()
         history_span = summarize_history_span(ts, effective_hours)
+
+        # #6: Warn when configured phase/circuit sensors do not add up to total_sensor
+        # (e.g. grid import/export phases on a PV+battery home where total is net house load).
+        if phase_sensors and not total_sensor.startswith("virtual:") and len(ts) >= 20 and isinstance(y_phases, dict):
+            phase_arrays = [y_phases[ps] for ps in phase_sensors if ps in y_phases]
+            if phase_arrays:
+                ph_sum = np.sum(np.vstack(phase_arrays), axis=0)
+                diff_ps = y_total - ph_sum
+                abs_diff_ps = np.abs(diff_ps)
+                q95_ps = float(np.percentile(abs_diff_ps, 95))
+                keep_ps = abs_diff_ps <= max(q95_ps, 1e-6)
+                t_eval = y_total[keep_ps]
+                d_eval = diff_ps[keep_ps]
+                ss_res_ps = float(np.sum(d_eval * d_eval))
+                ss_tot_ps = float(np.sum((t_eval - float(np.mean(t_eval))) ** 2))
+                r2_ps = (1.0 - ss_res_ps / ss_tot_ps) if ss_tot_ps > 1e-6 else (1.0 if ss_res_ps < 1.0 else 0.0)
+                med_err_ps = float(np.median(abs_diff_ps))
+                med_tot_ps = max(float(np.median(np.abs(y_total))), 1.0)
+                if r2_ps < 0.85 and med_err_ps > 50.0 and (med_err_ps / med_tot_ps) > 0.15:
+                    real_neg = any(
+                        float(np.mean(y_phases[ps] < -25.0)) > 0.05
+                        for ps in phase_sensors
+                        if not ps.startswith("virtual:") and ps in y_phases
+                    )
+                    if real_neg:
+                        msg = (
+                            f"Configured phase/circuit sensors do not add up to {total_sensor} "
+                            f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W) and go negative "
+                            "(likely grid import/export with PV or battery). "
+                            "Consider switching to single-meter mode (clear Phases in Configure)."
+                        )
+                    else:
+                        msg = (
+                            f"Configured phase/circuit sensors do not add up to {total_sensor} "
+                            f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W). "
+                            "Check your phase/circuit configuration or try single-meter mode."
+                        )
+                    model_warnings.append(msg)
+                    self._log(f"Warning: {msg}")
         self._log(f"Dataset stats: {json.dumps(dstats)}")
         span_warn = format_history_span_warning(history_span)
         if span_warn:
@@ -670,6 +790,7 @@ class PowerEstimator:
             "features": [asdict(g) for g in sorted(groups, key=lambda x: -x.watts_total)],
             "unobserved_devices": unobserved,
             "uncertain_devices": uncertain_devices,
+            "warnings": model_warnings,
         }
         self.store.save(model)
         return model

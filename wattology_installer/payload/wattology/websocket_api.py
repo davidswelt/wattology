@@ -235,6 +235,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
         "uncertain_devices": uncertain_names,
+        "warnings": list((model or {}).get("warnings") or []),
         "currency": currency,
         "status": status_str,
         "version": INTEGRATION_VERSION,
