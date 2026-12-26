@@ -1029,7 +1029,7 @@ def build_features(
         for j in range(i + 1, m):
             if src_stds[j] < min_std:
                 continue
-            if abs(corr[i, j]) >= colinearity_threshold:
+            if corr[i, j] >= colinearity_threshold:
                 union(i, j)
 
     # Also merge entities explicitly linked by enabled HA automations (e.g.
@@ -1053,7 +1053,7 @@ def build_features(
         for grp_eids in ha_groups:
             present = [idx_by_eid[e] for e in grp_eids if e in idx_by_eid]
             for k in range(1, len(present)):
-                if abs(lvl_corr[present[0], present[k]]) >= ha_group_min_corr:
+                if lvl_corr[present[0], present[k]] >= ha_group_min_corr:
                     union(present[0], present[k])
 
     clusters: dict[int, list[int]] = {}

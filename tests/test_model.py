@@ -1038,6 +1038,24 @@ class TestPowerModel(unittest.TestCase):
         self.assertAlmostEqual(float(w[0]), 20.0, delta=1.5)
         self.assertAlmostEqual(float(w[1]), 400.0, delta=30.0)
 
+    def test_build_features_does_not_merge_anti_correlated_devices(self) -> None:
+        """Mutually exclusive devices (corr == -1.0, e.g. day/night switches) must stay
+        separate instead of being merged into a constant 1.0 column."""
+        n = 60
+        day = np.array([1.0 if (i % 10) < 5 else 0.0 for i in range(n)], dtype=float)
+        night = 1.0 - day
+        X = np.column_stack([day, night])
+        X_feat, groups, unobserved = pnf.build_features(
+            X,
+            ["switch.day_mode", "switch.night_mode"],
+            {"switch.day_mode": "Hallway", "switch.night_mode": "Hallway"},
+            colinearity_threshold=0.95,
+        )
+        self.assertEqual(unobserved, [])
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(X_feat.shape, (n, 2))
+        self.assertEqual({g.name for g in groups}, {"switch.day_mode", "switch.night_mode"})
+
 
 if __name__ == "__main__":
     unittest.main()
