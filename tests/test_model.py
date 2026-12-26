@@ -1730,13 +1730,13 @@ class TestPowerModel(unittest.TestCase):
         self.assertIn("G2", prompt)
         self.assertIn("Kitchen Track", prompt)
 
-        # Fenced JSON with one overlong name, one duplicate, and one 'Group of 4' echo
+        # Fenced JSON with one overlong name, one trailing count, and one 'Group of 4' echo
         raw_resp = {
             "data": (
                 "Here are your concise labels:\n"
                 "```json\n"
                 '{"G1": "Planets & Window Chandeliers Extra Long Name", '
-                '"G2": "Ceiling & Felt Tape", '
+                '"G2": "Ceiling & Felt Tape (4)", '
                 '"G3": "Group of 4 lights"}\n'
                 "```"
             )
@@ -1744,25 +1744,25 @@ class TestPowerModel(unittest.TestCase):
         parsed = parse_group_naming_response(
             raw_resp,
             {"G1": sig1, "G2": sig2, "G3": sig3},
-            max_chars=28,
+            max_chars=26,
         )
         self.assertIn(sig1, parsed)
-        self.assertLessEqual(len(parsed[sig1]), 28)
-        self.assertEqual(parsed[sig2], "Ceiling & Felt Tape")
+        self.assertLessEqual(len(parsed[sig1]), 26)
+        self.assertEqual(parsed[sig2], "Ceiling & Felt Tape")  # trailing '(4)' stripped before appending
         self.assertNotIn(sig3, parsed)  # generic "Group of 4 lights" rejected
 
         # Duplicate proposal rejected
         dup_parsed = parse_group_naming_response(
             {"G1": "Main Lights", "G2": "main lights"},
             {"G1": sig1, "G2": sig2},
-            max_chars=28,
+            max_chars=26,
         )
         self.assertEqual(dup_parsed, {sig1: "Main Lights"})
 
-        # Live display uses AI name while keeping group_details expandable; missing entry falls back
+        # Live display appends deterministic count '(4)' to AI name while keeping group_details expandable
         model = {
             "baseline_total": 50.0,
-            "_ai_group_names": {sig1: "Planets & Windows"},
+            "_ai_group_names": {sig1: "Planets, Windows & Art"},
             "features": [
                 {"name": "g1", "members": g1_members, "area": "Living Room", "watts_total": 120.0, "brightness_members": []},
                 {"name": "g2", "members": g2_members, "area": "Entrance", "watts_total": 80.0, "brightness_members": []},
@@ -1780,7 +1780,7 @@ class TestPowerModel(unittest.TestCase):
         }
         live = pnf.estimate_current_room_power(model, states)
         by_area = {c["area"]: c for c in live["active_consumers"]}
-        self.assertEqual(by_area["Living Room"]["name"], "Planets & Windows")
+        self.assertEqual(by_area["Living Room"]["name"], "Planets, Windows & Art (4)")
         self.assertIn("Planet Jupiter", by_area["Living Room"]["group_details"])
         # Unnamed group falls back to "Group of 4 lights"
         self.assertEqual(by_area["Entrance"]["name"], "Group of 4 lights")

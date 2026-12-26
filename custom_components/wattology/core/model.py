@@ -768,7 +768,8 @@ class FeatureGroup:
     carried_forward: bool = False
     model_type: str = "binary"  # "dimmer" or "binary"
 
-GROUP_NAME_MAX_CHARS = 32
+GROUP_NAME_MAX_CHARS = 26
+AI_GROUP_NAMES_PROMPT_VERSION = 2
 
 
 def group_members_signature(members: list[str]) -> str:
@@ -782,17 +783,22 @@ def build_group_naming_prompt(
     max_chars: int = GROUP_NAME_MAX_CHARS,
     existing_names: list[str] | None = None,
 ) -> str:
-    """Build ONE compact prompt asking an LLM for short, concrete, distinguishable group labels."""
+    """Build ONE compact prompt asking an LLM for short, concrete collective group labels."""
     cap = max(12, int(max_chars))
     lines = [
-        f"Propose ONE short, concrete label (maximum {cap} characters each) for each smart-home "
-        "device group below so they are easy to summarize and distinguish from one another.",
+        f"Propose ONE short, concrete collective label (maximum {cap} characters each) for each "
+        "smart-home device group below.",
         "Rules:",
         f"- Maximum {cap} characters per label.",
-        '- Combine the most distinctive words from the actual member names (e.g. "Pendants & Under-Cabinet", "Sconces & Track Lights").',
-        '- NEVER use generic categories like "Ambient Lighting", "Task Lighting", "Feature Lighting", "Main Lights", or "Group of N".',
-        "- NEVER include the room/area name (the room is already displayed in an adjacent column).",
-        "- Every label must be distinct from the others; do not add quotes or numbering.",
+        "- Summarize the whole set using concrete words from the member names.",
+        '- If the group has 3+ distinct themes, cover the main themes or end with "& more" '
+        '(e.g. "Pendants, Sconces & more", "Track, Strip & Art Lights") — NEVER make a large '
+        "mixed group look like only two single devices.",
+        '- NEVER use generic categories like "Ambient Lighting", "Task Lighting", "Feature Lighting", '
+        '"Main Lights", or "Group of N".',
+        "- NEVER include the room/area name (shown in an adjacent column) or a device count "
+        "(appended automatically).",
+        "- Every label must be distinct; no quotes or numbering.",
         '- Return ONLY a valid JSON object mapping each group ID (e.g. "G1") to its label.',
     ]
     clean_existing = [str(n).strip() for n in (existing_names or []) if str(n).strip()]
@@ -806,14 +812,16 @@ def build_group_naming_prompt(
     for grp in groups_to_name:
         gid = str(grp.get("id") or "").strip()
         area = str(grp.get("area") or "Unassigned").strip()
+        kind = str(grp.get("kind") or "devices").strip()
         m_names = [str(n).strip() for n in (grp.get("member_names") or []) if str(n).strip()]
-        lines.append(f"- {gid} (room: {area}): {', '.join(m_names)}")
+        lines.append(f"- {gid} (room: {area}, {len(m_names)} {kind}): {', '.join(m_names)}")
     return "\n".join(lines)
 
 
 def _truncate_group_name(text: str, max_chars: int) -> str:
-    """Clean and enforce `max_chars` at a word boundary when possible."""
+    """Clean, strip redundant trailing counts, and enforce `max_chars` at a word boundary."""
     s = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'`")
+    s = re.sub(r"\s*\(\d+(?:\s+(?:lights?|devices?))?\)\s*$", "", s, flags=re.IGNORECASE).strip()
     if len(s) <= max_chars:
         return s
     cut = s[: max_chars + 1].rsplit(" ", 1)[0].rstrip(" ,&-/:;")
@@ -900,7 +908,7 @@ def format_feature_display_name(
         sig = group_members_signature(members)
         ai_label = str((ai_group_names or {}).get(sig) or "").strip()
         if ai_label:
-            label = ai_label
+            label = f"{ai_label} ({len(uniq)})"
         else:
             kind = "lights" if all(str(m).startswith("light.") for m in members) else "devices"
             label = f"Group of {len(uniq)} {kind}"

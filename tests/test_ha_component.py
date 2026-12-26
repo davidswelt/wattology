@@ -1889,10 +1889,10 @@ class TestHAComponent(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(mock_call.await_count, 1)
 
-        # 4. Settings/OptionsFlow _build_override_groups surfaces the AI names & 3-unique-name list
+        # 4. Settings/OptionsFlow _build_override_groups surfaces the AI names with count & 3-unique-name list
         grouped = cf_mod._build_override_groups(hass_ai, coord_ai, {})
-        self.assertTrue(grouped["Living Room"][0]["label"].startswith("Planets & Windows"))
-        self.assertTrue(grouped["Entrance"][0]["label"].startswith("Ceiling & Felt Tape"))
+        self.assertTrue(grouped["Living Room"][0]["label"].startswith("Planets & Windows (4)"))
+        self.assertTrue(grouped["Entrance"][0]["label"].startswith("Ceiling & Felt Tape (4)"))
         self.assertTrue(grouped["Bath"][0]["label"].startswith("Bath West A & Bath West B"))
         self.assertTrue(grouped["Kitchen"][0]["label"].startswith("Bar Light, ILISM, & Pop Remix"))
 

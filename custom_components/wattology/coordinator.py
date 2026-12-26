@@ -47,6 +47,7 @@ from .core.audit import (
 )
 from .core.backends import FitConfig, PowerEstimator
 from .core.model import (
+    AI_GROUP_NAMES_PROMPT_VERSION,
     GROUP_NAME_MAX_CHARS,
     build_group_naming_prompt,
     estimate_current_room_power,
@@ -441,7 +442,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             # Preserve latest persisted audit report, cached tariff rate, dashboard version, and AI group names
             cur_model = self.model if isinstance(self.model, dict) else {}
-            for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version", "_ai_group_names"):
+            for carry_key in (
+                "_last_audit",
+                "_audit_updated_at",
+                "_cached_kwh_rate",
+                "_dashboard_version",
+                "_ai_group_names",
+                "_ai_group_names_v",
+            ):
                 if carry_key in cur_model and carry_key not in new_model:
                     new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
 
@@ -561,8 +569,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _has_unnamed_large_groups(self, model: dict[str, Any] | None) -> bool:
         if not isinstance(model, dict):
             return False
+        stale_prompt = int(model.get("_ai_group_names_v") or 0) < AI_GROUP_NAMES_PROMPT_VERSION
         cached = model.get("_ai_group_names")
-        cached_map = cached if isinstance(cached, dict) else {}
+        cached_map = {} if stale_prompt else (cached if isinstance(cached, dict) else {})
         fname_by_id = self._friendly_name_map()
         for f in model.get("features") or []:
             members = [str(m) for m in (f.get("members") or []) if m]
@@ -629,10 +638,15 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not ai_ent or services is None or not hasattr(services, "async_call"):
             return False
 
+        stale_prompt = int(model.get("_ai_group_names_v") or 0) < AI_GROUP_NAMES_PROMPT_VERSION
         cached: dict[str, str] = (
-            {str(k): str(v) for k, v in model["_ai_group_names"].items() if k and v}
-            if isinstance(model.get("_ai_group_names"), dict)
-            else {}
+            {}
+            if stale_prompt
+            else (
+                {str(k): str(v) for k, v in model["_ai_group_names"].items() if k and v}
+                if isinstance(model.get("_ai_group_names"), dict)
+                else {}
+            )
         )
 
         fname_by_id = self._friendly_name_map(snapshot)
@@ -696,6 +710,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
         cached.update(parsed)
         model["_ai_group_names"] = cached
+        model["_ai_group_names_v"] = AI_GROUP_NAMES_PROMPT_VERSION
         return True
 
     async def async_run_audit(self) -> dict[str, Any] | None:
