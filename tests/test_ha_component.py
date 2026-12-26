@@ -1809,6 +1809,85 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(entry_reconf.options[CONF_CIRCUIT_SENSORS], {"sensor.c1": ["sensor.p1"]})
         self.assertEqual(entry_reconf.options[CONF_METERED_SENSORS], ["sensor.plug1"])
 
+    def test_coordinator_single_batch_ai_group_naming_cache_and_fallback(self) -> None:
+        """Coordinator queries ai_task ONCE for all >=4-member groups, caches results in
+        model['_ai_group_names'], surfaces them in Settings/OptionsFlow, and falls back
+        silently when no ai_task entity is configured."""
+        from unittest.mock import AsyncMock
+
+        _install_ha_stubs()
+        import custom_components.wattology.config_flow as cf_mod
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.core.model import group_members_signature
+
+        g1_members = ["light.p1", "light.p2", "light.p3", "light.p4"]
+        g2_members = ["light.e1", "light.e2", "light.e3", "light.e4"]
+        base_states = [
+            {"entity_id": "light.p1", "state": "on", "attributes": {"friendly_name": "Planet Jupiter"}},
+            {"entity_id": "light.p2", "state": "on", "attributes": {"friendly_name": "Planet Mars"}},
+            {"entity_id": "light.p3", "state": "on", "attributes": {"friendly_name": "Window East"}},
+            {"entity_id": "light.p4", "state": "on", "attributes": {"friendly_name": "Window West"}},
+            {"entity_id": "light.e1", "state": "on", "attributes": {"friendly_name": "Entrance Ceiling 1"}},
+            {"entity_id": "light.e2", "state": "on", "attributes": {"friendly_name": "Entrance Ceiling 2"}},
+            {"entity_id": "light.e3", "state": "on", "attributes": {"friendly_name": "Felt Tape 1"}},
+            {"entity_id": "light.e4", "state": "on", "attributes": {"friendly_name": "Felt Tape 2"}},
+            {"entity_id": "light.bw1", "state": "on", "attributes": {"friendly_name": "Bath West A"}},
+            {"entity_id": "light.bw2", "state": "on", "attributes": {"friendly_name": "Bath West B"}},
+        ]
+        model = {
+            "baseline_total": 50.0,
+            "features": [
+                {"name": "g_living", "members": g1_members, "area": "Living Room", "watts_total": 120.0},
+                {"name": "g_entry", "members": g2_members, "area": "Entrance", "watts_total": 80.0},
+                {"name": "g_bath", "members": ["light.bw1", "light.bw2"], "area": "Bath", "watts_total": 40.0},
+            ],
+        }
+        entry = types.SimpleNamespace(entry_id="test_ai_names", data={}, options={})
+
+        # 1. No ai_task.* entity configured -> 0 LLM calls, falls back cleanly to "Group of 4 lights"
+        hass_no_ai = _FakeHass(base_states)
+        mock_call_no_ai = AsyncMock()
+        hass_no_ai.services = types.SimpleNamespace(async_call=mock_call_no_ai)
+        coord_no_ai = WattologyCoordinator(hass_no_ai, entry, store=_FakeStore())
+        changed_no_ai = asyncio.run(coord_no_ai._async_refresh_group_names(model))
+        self.assertFalse(changed_no_ai)
+        self.assertEqual(mock_call_no_ai.await_count, 0)
+        self.assertNotIn("_ai_group_names", model)
+
+        # 2. With ai_task.* configured -> ONE single batch query names both >=4-member groups (not the 2-member group)
+        hass_ai = _FakeHass(
+            base_states + [{"entity_id": "ai_task.gemini", "state": "unknown", "attributes": {}}]
+        )
+        mock_call = AsyncMock(return_value={
+            "data": '{"G1": "Planets & Windows", "G2": "Ceiling & Felt Tape"}'
+        })
+        hass_ai.services = types.SimpleNamespace(async_call=mock_call)
+        coord_ai = WattologyCoordinator(hass_ai, entry, store=_FakeStore())
+        coord_ai.model = model
+        changed = asyncio.run(coord_ai._async_refresh_group_names(model))
+        self.assertTrue(changed)
+        self.assertEqual(mock_call.await_count, 1)
+        prompt_sent = mock_call.await_args.args[2]["instructions"]
+        self.assertIn("Planet Jupiter", prompt_sent)
+        self.assertIn("Entrance Ceiling 1", prompt_sent)
+        self.assertNotIn("Bath West A", prompt_sent)  # 2-member group not sent
+
+        sig1 = group_members_signature(g1_members)
+        sig2 = group_members_signature(g2_members)
+        self.assertEqual(model["_ai_group_names"][sig1], "Planets & Windows")
+        self.assertEqual(model["_ai_group_names"][sig2], "Ceiling & Felt Tape")
+
+        # 3. Second call is a complete cache hit -> 0 additional LLM calls
+        changed_again = asyncio.run(coord_ai._async_refresh_group_names(model))
+        self.assertFalse(changed_again)
+        self.assertEqual(mock_call.await_count, 1)
+
+        # 4. Settings/OptionsFlow _build_override_groups surfaces the AI names
+        grouped = cf_mod._build_override_groups(hass_ai, coord_ai, {})
+        self.assertTrue(grouped["Living Room"][0]["label"].startswith("Planets & Windows"))
+        self.assertTrue(grouped["Entrance"][0]["label"].startswith("Ceiling & Felt Tape"))
+        self.assertTrue(grouped["Bath"][0]["label"].startswith("Bath West A & Bath West B"))
+
 
 if __name__ == "__main__":
     unittest.main()

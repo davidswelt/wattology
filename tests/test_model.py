@@ -1697,6 +1697,94 @@ class TestPowerModel(unittest.TestCase):
             "Planet Jupiter, Planet Mars, Planet Saturn, Planet Uranus",
         )
 
+    def test_ai_group_naming_prompt_parser_and_live_display_with_fallback(self) -> None:
+        """1. build_group_naming_prompt puts all groups into ONE prompt with an explicit
+        character limit.
+        2. parse_group_naming_response parses fenced/prose JSON, enforces max_chars,
+        rejects generic 'Group of N' echoes, and prevents duplicate names.
+        3. estimate_current_room_power displays AI names (while keeping group_details
+        expandable) and falls back cleanly when _ai_group_names is missing."""
+        from custom_components.wattology.core.model import (
+            build_group_naming_prompt,
+            group_members_signature,
+            parse_group_naming_response,
+        )
+
+        g1_members = ["light.p1", "light.p2", "light.p3", "light.p4"]
+        g2_members = ["light.e1", "light.e2", "light.e3", "light.e4"]
+        g3_members = ["light.x1", "light.x2", "light.x3", "light.x4"]
+        sig1 = group_members_signature(g1_members)
+        sig2 = group_members_signature(g2_members)
+        sig3 = group_members_signature(g3_members)
+
+        prompt = build_group_naming_prompt(
+            [
+                {"id": "G1", "area": "Living Room", "kind": "lights", "member_names": ["Planet Jupiter", "Planet Mars", "Window East", "Window West"]},
+                {"id": "G2", "area": "Entrance", "kind": "lights", "member_names": ["Ceiling 1", "Ceiling 2", "Felt Tape 1", "Felt Tape 2"]},
+            ],
+            max_chars=28,
+            existing_names=["Kitchen Track"],
+        )
+        self.assertIn("maximum 28 characters", prompt)
+        self.assertIn("G1", prompt)
+        self.assertIn("G2", prompt)
+        self.assertIn("Kitchen Track", prompt)
+
+        # Fenced JSON with one overlong name, one duplicate, and one 'Group of 4' echo
+        raw_resp = {
+            "data": (
+                "Here are your concise labels:\n"
+                "```json\n"
+                '{"G1": "Planets & Window Chandeliers Extra Long Name", '
+                '"G2": "Ceiling & Felt Tape", '
+                '"G3": "Group of 4 lights"}\n'
+                "```"
+            )
+        }
+        parsed = parse_group_naming_response(
+            raw_resp,
+            {"G1": sig1, "G2": sig2, "G3": sig3},
+            max_chars=28,
+        )
+        self.assertIn(sig1, parsed)
+        self.assertLessEqual(len(parsed[sig1]), 28)
+        self.assertEqual(parsed[sig2], "Ceiling & Felt Tape")
+        self.assertNotIn(sig3, parsed)  # generic "Group of 4 lights" rejected
+
+        # Duplicate proposal rejected
+        dup_parsed = parse_group_naming_response(
+            {"G1": "Main Lights", "G2": "main lights"},
+            {"G1": sig1, "G2": sig2},
+            max_chars=28,
+        )
+        self.assertEqual(dup_parsed, {sig1: "Main Lights"})
+
+        # Live display uses AI name while keeping group_details expandable; missing entry falls back
+        model = {
+            "baseline_total": 50.0,
+            "_ai_group_names": {sig1: "Planets & Windows"},
+            "features": [
+                {"name": "g1", "members": g1_members, "area": "Living Room", "watts_total": 120.0, "brightness_members": []},
+                {"name": "g2", "members": g2_members, "area": "Entrance", "watts_total": 80.0, "brightness_members": []},
+            ],
+        }
+        states = {
+            "light.p1": {"state": "on", "attributes": {"friendly_name": "Planet Jupiter"}},
+            "light.p2": {"state": "on", "attributes": {"friendly_name": "Planet Mars"}},
+            "light.p3": {"state": "on", "attributes": {"friendly_name": "Window East"}},
+            "light.p4": {"state": "on", "attributes": {"friendly_name": "Window West"}},
+            "light.e1": {"state": "on", "attributes": {"friendly_name": "Ceiling 1"}},
+            "light.e2": {"state": "on", "attributes": {"friendly_name": "Ceiling 2"}},
+            "light.e3": {"state": "on", "attributes": {"friendly_name": "Felt Tape 1"}},
+            "light.e4": {"state": "on", "attributes": {"friendly_name": "Felt Tape 2"}},
+        }
+        live = pnf.estimate_current_room_power(model, states)
+        by_area = {c["area"]: c for c in live["active_consumers"]}
+        self.assertEqual(by_area["Living Room"]["name"], "Planets & Windows")
+        self.assertIn("Planet Jupiter", by_area["Living Room"]["group_details"])
+        # Unnamed group falls back to "Group of 4 lights"
+        self.assertEqual(by_area["Entrance"]["name"], "Group of 4 lights")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,7 @@ from .const import (
 )
 from .core.audit import discover_ha_kwh_rate
 from .core.backends import TOPOLOGY_PREFETCH_HOURS
+from .core.model import format_feature_display_name
 from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
@@ -202,13 +203,8 @@ def _build_override_groups(
             seen.add(key)
             area = str(f.get("area") or "Unassigned")
             w_inf = float(f.get("watts_total") or 0.0)
-            if len(members) >= 4:
-                kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
-                disp = f"Group of {len(members)} {kind}"
-            elif len(members) == 1:
-                disp = _fname(members[0])
-            else:
-                disp = " & ".join(dict.fromkeys(_fname(m) for m in members))
+            ai_names = model.get("_ai_group_names") if isinstance(model.get("_ai_group_names"), dict) else None
+            disp, _ = format_feature_display_name(members, area, _fname, ai_names)
             by_room[area].append({
                 "key": key,
                 "label": f"{disp} (inferred {w_inf:.0f} W)",

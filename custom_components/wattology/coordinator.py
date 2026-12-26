@@ -46,7 +46,14 @@ from .core.audit import (
     parse_rate_from_llm_response,
 )
 from .core.backends import FitConfig, PowerEstimator
-from .core.model import estimate_current_room_power, resolve_virtual_total_channels
+from .core.model import (
+    GROUP_NAME_MAX_CHARS,
+    build_group_naming_prompt,
+    estimate_current_room_power,
+    group_members_signature,
+    parse_group_naming_response,
+    resolve_virtual_total_channels,
+)
 from .core.trends import build_long_term_trend, render_long_term_energy_svg
 from .ha_native import (
     BufferedModelStore,
@@ -250,6 +257,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.status = "ready"
             self._refresh_live_subscription()
             self.data = self._build_payload()
+            self._maybe_schedule_group_naming_backfill()
             return True
         self.status = "warming_up"
         self.data = self._build_payload()
@@ -431,17 +439,23 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     pass
                 self._unsub_warmup_retry = None
 
-            # Preserve latest persisted audit report, cached tariff rate, and dashboard version across refits
+            # Preserve latest persisted audit report, cached tariff rate, dashboard version, and AI group names
             cur_model = self.model if isinstance(self.model, dict) else {}
-            for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
+            for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version", "_ai_group_names"):
                 if carry_key in cur_model and carry_key not in new_model:
-                    new_model[carry_key] = cur_model[carry_key]
+                    new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
 
             self.model = new_model
             self.status = "ready"
             self.last_error = None
             self._live_rooms_cache = None
             self._refresh_live_subscription()
+            # Propose short, distinguishable AI names for >=4-member groups in one batch query (non-fatal)
+            try:
+                if await self._async_refresh_group_names(new_model, snapshot):
+                    self._live_rooms_cache = None
+            except Exception as exc:
+                _LOGGER.debug("AI group naming skipped: %s", exc)
             # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
             try:
                 tot_s = str(new_model.get("total_sensor") or "")
@@ -522,6 +536,148 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             return None
         return None
+
+    def _has_unnamed_large_groups(self, model: dict[str, Any] | None) -> bool:
+        if not isinstance(model, dict):
+            return False
+        cached = model.get("_ai_group_names")
+        cached_map = cached if isinstance(cached, dict) else {}
+        for f in model.get("features") or []:
+            members = [str(m) for m in (f.get("members") or []) if m]
+            if len(members) >= 4:
+                sig = group_members_signature(members)
+                if sig and not str(cached_map.get(sig) or "").strip():
+                    return True
+        return False
+
+    def _maybe_schedule_group_naming_backfill(self) -> None:
+        """Schedule a single non-blocking LLM group-naming pass for persisted models lacking names."""
+        if self._shutdown or self.hass is None or not self._has_unnamed_large_groups(self.model):
+            return
+        can_spawn = callable(getattr(self.entry, "async_create_background_task", None)) or hasattr(
+            self.hass, "async_create_task"
+        )
+        if not can_spawn:
+            return
+
+        def _launch(_event: Any = None) -> None:
+            if not self._shutdown and self._has_unnamed_large_groups(self.model) and self.get_ai_task_entity_id():
+                self.create_background_task(self._async_backfill_group_names(), "wattology_group_names")
+
+        bus = getattr(self.hass, "bus", None)
+        if not getattr(self.hass, "is_running", True) and bus is not None and hasattr(bus, "async_listen_once"):
+            bus.async_listen_once("homeassistant_started", _launch)
+        elif self.get_ai_task_entity_id():
+            _launch()
+
+    async def _async_backfill_group_names(self) -> None:
+        if self._shutdown or not isinstance(self.model, dict):
+            return
+        try:
+            updated = await self._async_refresh_group_names(self.model)
+        except Exception as exc:
+            _LOGGER.debug("Background AI group naming skipped: %s", exc)
+            return
+        if updated and not self._shutdown:
+            self._live_rooms_cache = None
+            try:
+                await self._store.async_save(self.model)
+            except Exception as exc:
+                _LOGGER.debug("Could not persist AI group names: %s", exc)
+            self.async_set_updated_data(self._build_payload())
+
+    async def _async_refresh_group_names(
+        self,
+        model: dict[str, Any],
+        snapshot: dict[str, Any] | None = None,
+    ) -> bool:
+        """Query HA's configured `ai_task.*` entity ONCE for short names of all >=4-member groups."""
+        if self._shutdown or not isinstance(model, dict):
+            return False
+        ai_ent = self.get_ai_task_entity_id()
+        services = getattr(self.hass, "services", None) if self.hass is not None else None
+        if not ai_ent or services is None or not hasattr(services, "async_call"):
+            return False
+
+        cached: dict[str, str] = (
+            {str(k): str(v) for k, v in model["_ai_group_names"].items() if k and v}
+            if isinstance(model.get("_ai_group_names"), dict)
+            else {}
+        )
+
+        # Resolve friendly names from snapshot or live HA states
+        fname_by_id: dict[str, str] = {}
+        raw_states = (
+            (snapshot.get("states") or [])
+            if isinstance(snapshot, dict)
+            else (self.hass.states.async_all() if getattr(self.hass, "states", None) is not None else [])
+        )
+        for st in raw_states:
+            eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+            if not eid:
+                continue
+            attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+            fn = str((attrs or {}).get("friendly_name") or "").strip()
+            if fn:
+                fname_by_id[eid] = fn
+
+        def _fname(eid: str) -> str:
+            return fname_by_id.get(eid) or eid.split(".", 1)[-1].replace("_", " ").strip().title()
+
+        groups_to_name: list[dict[str, Any]] = []
+        id_to_sig: dict[str, str] = {}
+        seen_sigs: set[str] = set()
+        for f in model.get("features") or []:
+            members = [str(m) for m in (f.get("members") or []) if m]
+            if len(members) < 4:
+                continue
+            sig = group_members_signature(members)
+            if not sig or sig in seen_sigs or cached.get(sig):
+                continue
+            seen_sigs.add(sig)
+            gid = f"G{len(groups_to_name) + 1}"
+            id_to_sig[gid] = sig
+            kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
+            groups_to_name.append({
+                "id": gid,
+                "area": str(f.get("area") or "Unassigned"),
+                "kind": kind,
+                "member_names": list(dict.fromkeys(_fname(m) for m in members)),
+            })
+
+        if not groups_to_name:
+            return False
+
+        existing_names = list(cached.values())
+        prompt = build_group_naming_prompt(
+            groups_to_name,
+            max_chars=GROUP_NAME_MAX_CHARS,
+            existing_names=existing_names,
+        )
+        resp = await services.async_call(
+            "ai_task",
+            "generate_data",
+            {
+                "entity_id": ai_ent,
+                "task_name": "Wattology Group Names",
+                "instructions": prompt,
+            },
+            blocking=True,
+            return_response=True,
+        )
+        if self._shutdown:
+            return False
+        parsed = parse_group_naming_response(
+            resp,
+            id_to_sig,
+            max_chars=GROUP_NAME_MAX_CHARS,
+            existing_names=set(existing_names),
+        )
+        if not parsed:
+            return False
+        cached.update(parsed)
+        model["_ai_group_names"] = cached
+        return True
 
     async def async_run_audit(self) -> dict[str, Any] | None:
         """Run a deterministic energy audit + native HA `ai_task` coaching report."""

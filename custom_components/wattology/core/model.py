@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import math
 import os
 import re
@@ -767,9 +768,118 @@ class FeatureGroup:
     carried_forward: bool = False
     model_type: str = "binary"  # "dimmer" or "binary"
 
+GROUP_NAME_MAX_CHARS = 32
+
+
 def group_members_signature(members: list[str]) -> str:
     """Return a stable cache key for a group's member entity IDs."""
     return "|".join(sorted(str(m).strip() for m in members if str(m).strip()))
+
+
+def build_group_naming_prompt(
+    groups_to_name: list[dict[str, Any]],
+    *,
+    max_chars: int = GROUP_NAME_MAX_CHARS,
+    existing_names: list[str] | None = None,
+) -> str:
+    """Build ONE compact prompt asking an LLM for short, distinguishable group labels."""
+    cap = max(12, int(max_chars))
+    lines = [
+        f"Propose ONE short, descriptive name (maximum {cap} characters each) for each smart-home "
+        "device group below so they are easy to summarize and distinguish from one another.",
+        "Rules:",
+        f"- Maximum {cap} characters per name.",
+        "- Summarize the devices in the group; keep every group's name distinct.",
+        "- Omit the room/area name unless needed to distinguish groups in the same room.",
+        "- Do NOT use generic phrases like 'Group of 17 lights', quotes, or numbering.",
+        "- Return ONLY a valid JSON object mapping each group ID (e.g. \"G1\") to its short name.",
+    ]
+    clean_existing = [str(n).strip() for n in (existing_names or []) if str(n).strip()]
+    if clean_existing:
+        lines.append(
+            "Already-used group names (keep new names distinct from these): "
+            + ", ".join(clean_existing)
+        )
+    lines.append("")
+    lines.append("Groups:")
+    for grp in groups_to_name:
+        gid = str(grp.get("id") or "").strip()
+        area = str(grp.get("area") or "Unassigned").strip()
+        kind = str(grp.get("kind") or "devices").strip()
+        m_names = [str(n).strip() for n in (grp.get("member_names") or []) if str(n).strip()]
+        lines.append(f"- {gid} | Area: {area} | {len(m_names)} {kind}: {', '.join(m_names)}")
+    return "\n".join(lines)
+
+
+def _truncate_group_name(text: str, max_chars: int) -> str:
+    """Clean and enforce `max_chars` at a word boundary when possible."""
+    s = re.sub(r"\s+", " ", str(text or "")).strip().strip("\"'`")
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars + 1].rsplit(" ", 1)[0].rstrip(" ,&-/:;")
+    if len(cut) >= max(8, max_chars // 2):
+        return cut
+    return s[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def parse_group_naming_response(
+    raw_response: Any,
+    id_to_sig: dict[str, str],
+    *,
+    max_chars: int = GROUP_NAME_MAX_CHARS,
+    existing_names: set[str] | None = None,
+) -> dict[str, str]:
+    """Parse an LLM JSON mapping `{group_id: short_name}` into `{members_sig: clean_name}`."""
+    if not id_to_sig:
+        return {}
+    parsed: dict[str, Any] | None = None
+    if isinstance(raw_response, dict):
+        inner = raw_response.get("data") if "data" in raw_response else raw_response.get("text")
+        if isinstance(inner, dict):
+            parsed = inner
+        elif isinstance(inner, str):
+            raw_response = inner
+        elif any(k in raw_response for k in id_to_sig):
+            parsed = raw_response
+    if parsed is None:
+        raw_txt = str(raw_response or "").strip()
+        if not raw_txt:
+            return {}
+        # Strip optional markdown code fences
+        fence_m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw_txt, flags=re.DOTALL | re.IGNORECASE)
+        candidates = [fence_m.group(1)] if fence_m else []
+        candidates.append(raw_txt)
+        brace_start = raw_txt.find("{")
+        brace_end = raw_txt.rfind("}")
+        if brace_start != -1 and brace_end > brace_start:
+            candidates.append(raw_txt[brace_start : brace_end + 1])
+        for cand in candidates:
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    parsed = obj
+                    break
+            except Exception:
+                continue
+    if not isinstance(parsed, dict):
+        return {}
+
+    cap = max(12, int(max_chars))
+    used_lower: set[str] = {str(x).strip().lower() for x in (existing_names or set()) if str(x).strip()}
+    out: dict[str, str] = {}
+    for gid, sig in id_to_sig.items():
+        val = parsed.get(gid)
+        if not isinstance(val, str):
+            continue
+        clean = _truncate_group_name(val, cap)
+        low = clean.lower()
+        if not clean or low == gid.lower() or re.match(r"^group of \d+\b", low):
+            continue
+        if low in used_lower:
+            continue
+        used_lower.add(low)
+        out[sig] = clean
+    return out
 
 
 def format_feature_display_name(
