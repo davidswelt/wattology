@@ -1833,6 +1833,11 @@ class TestHAComponent(unittest.TestCase):
             {"entity_id": "light.e4", "state": "on", "attributes": {"friendly_name": "Felt Tape 2"}},
             {"entity_id": "light.bw1", "state": "on", "attributes": {"friendly_name": "Bath West A"}},
             {"entity_id": "light.bw2", "state": "on", "attributes": {"friendly_name": "Bath West B"}},
+            {"entity_id": "light.bar", "state": "on", "attributes": {"friendly_name": "Bar Light"}},
+            {"entity_id": "switch.bar", "state": "on", "attributes": {"friendly_name": "Bar Light"}},
+            {"entity_id": "light.ilism", "state": "on", "attributes": {"friendly_name": "ILISM"}},
+            {"entity_id": "switch.ilism", "state": "on", "attributes": {"friendly_name": "ILISM"}},
+            {"entity_id": "light.pop", "state": "on", "attributes": {"friendly_name": "Pop Remix"}},
         ]
         model = {
             "baseline_total": 50.0,
@@ -1840,6 +1845,7 @@ class TestHAComponent(unittest.TestCase):
                 {"name": "g_living", "members": g1_members, "area": "Living Room", "watts_total": 120.0},
                 {"name": "g_entry", "members": g2_members, "area": "Entrance", "watts_total": 80.0},
                 {"name": "g_bath", "members": ["light.bw1", "light.bw2"], "area": "Bath", "watts_total": 40.0},
+                {"name": "g_kit_3uniq", "members": ["light.bar", "switch.bar", "light.ilism", "switch.ilism", "light.pop"], "area": "Kitchen", "watts_total": 30.0},
             ],
         }
         entry = types.SimpleNamespace(entry_id="test_ai_names", data={}, options={})
@@ -1854,7 +1860,7 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(mock_call_no_ai.await_count, 0)
         self.assertNotIn("_ai_group_names", model)
 
-        # 2. With ai_task.* configured -> ONE single batch query names both >=4-member groups (not the 2-member group)
+        # 2. With ai_task.* configured -> ONE single batch query names only >=4-unique-name groups
         hass_ai = _FakeHass(
             base_states + [{"entity_id": "ai_task.gemini", "state": "unknown", "attributes": {}}]
         )
@@ -1871,6 +1877,7 @@ class TestHAComponent(unittest.TestCase):
         self.assertIn("Planet Jupiter", prompt_sent)
         self.assertIn("Entrance Ceiling 1", prompt_sent)
         self.assertNotIn("Bath West A", prompt_sent)  # 2-member group not sent
+        self.assertNotIn("Pop Remix", prompt_sent)  # 5-entity / 3-unique-name group not sent
 
         sig1 = group_members_signature(g1_members)
         sig2 = group_members_signature(g2_members)
@@ -1882,11 +1889,12 @@ class TestHAComponent(unittest.TestCase):
         self.assertFalse(changed_again)
         self.assertEqual(mock_call.await_count, 1)
 
-        # 4. Settings/OptionsFlow _build_override_groups surfaces the AI names
+        # 4. Settings/OptionsFlow _build_override_groups surfaces the AI names & 3-unique-name list
         grouped = cf_mod._build_override_groups(hass_ai, coord_ai, {})
         self.assertTrue(grouped["Living Room"][0]["label"].startswith("Planets & Windows"))
         self.assertTrue(grouped["Entrance"][0]["label"].startswith("Ceiling & Felt Tape"))
         self.assertTrue(grouped["Bath"][0]["label"].startswith("Bath West A & Bath West B"))
+        self.assertTrue(grouped["Kitchen"][0]["label"].startswith("Bar Light, ILISM, & Pop Remix"))
 
 
 if __name__ == "__main__":

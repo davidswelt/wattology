@@ -782,17 +782,18 @@ def build_group_naming_prompt(
     max_chars: int = GROUP_NAME_MAX_CHARS,
     existing_names: list[str] | None = None,
 ) -> str:
-    """Build ONE compact prompt asking an LLM for short, distinguishable group labels."""
+    """Build ONE compact prompt asking an LLM for short, concrete, distinguishable group labels."""
     cap = max(12, int(max_chars))
     lines = [
-        f"Propose ONE short, descriptive name (maximum {cap} characters each) for each smart-home "
+        f"Propose ONE short, concrete label (maximum {cap} characters each) for each smart-home "
         "device group below so they are easy to summarize and distinguish from one another.",
         "Rules:",
-        f"- Maximum {cap} characters per name.",
-        "- Summarize the devices in the group; keep every group's name distinct.",
-        "- Omit the room/area name unless needed to distinguish groups in the same room.",
-        "- Do NOT use generic phrases like 'Group of 17 lights', quotes, or numbering.",
-        "- Return ONLY a valid JSON object mapping each group ID (e.g. \"G1\") to its short name.",
+        f"- Maximum {cap} characters per label.",
+        '- Combine the most distinctive words from the actual member names (e.g. "Pendants & Under-Cabinet", "Sconces & Track Lights").',
+        '- NEVER use generic categories like "Ambient Lighting", "Task Lighting", "Feature Lighting", "Main Lights", or "Group of N".',
+        "- NEVER include the room/area name (the room is already displayed in an adjacent column).",
+        "- Every label must be distinct from the others; do not add quotes or numbering.",
+        '- Return ONLY a valid JSON object mapping each group ID (e.g. "G1") to its label.',
     ]
     clean_existing = [str(n).strip() for n in (existing_names or []) if str(n).strip()]
     if clean_existing:
@@ -805,9 +806,8 @@ def build_group_naming_prompt(
     for grp in groups_to_name:
         gid = str(grp.get("id") or "").strip()
         area = str(grp.get("area") or "Unassigned").strip()
-        kind = str(grp.get("kind") or "devices").strip()
         m_names = [str(n).strip() for n in (grp.get("member_names") or []) if str(n).strip()]
-        lines.append(f"- {gid} | Area: {area} | {len(m_names)} {kind}: {', '.join(m_names)}")
+        lines.append(f"- {gid} (room: {area}): {', '.join(m_names)}")
     return "\n".join(lines)
 
 
@@ -896,14 +896,14 @@ def format_feature_display_name(
       verbatim in `display_name` (e.g. 2- or 3-device groups listed in full).
     """
     uniq = list(dict.fromkeys(str(friendly_name_fn(m)) for m in members))
-    if len(members) >= 4:
+    if len(uniq) >= 4:
         sig = group_members_signature(members)
         ai_label = str((ai_group_names or {}).get(sig) or "").strip()
         if ai_label:
             label = ai_label
         else:
             kind = "lights" if all(str(m).startswith("light.") for m in members) else "devices"
-            label = f"Group of {len(members)} {kind}"
+            label = f"Group of {len(uniq)} {kind}"
     elif len(uniq) == 1:
         label = uniq[0]
     elif len(uniq) == 2:

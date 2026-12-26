@@ -1785,6 +1785,28 @@ class TestPowerModel(unittest.TestCase):
         # Unnamed group falls back to "Group of 4 lights"
         self.assertEqual(by_area["Entrance"]["name"], "Group of 4 lights")
 
+        # Group with 5 entity IDs but only 3 unique friendly names renders directly (non-expandable)
+        model_dup = {
+            "baseline_total": 10.0,
+            "features": [{
+                "name": "g_kitchen",
+                "members": ["light.bar", "switch.bar", "light.ilism", "switch.ilism", "light.pop"],
+                "area": "Kitchen",
+                "watts_total": 30.0,
+                "brightness_members": [],
+            }],
+        }
+        states_dup = {
+            "light.bar": {"state": "on", "attributes": {"friendly_name": "Bar Light"}},
+            "switch.bar": {"state": "on", "attributes": {"friendly_name": "Bar Light"}},
+            "light.ilism": {"state": "on", "attributes": {"friendly_name": "ILISM"}},
+            "switch.ilism": {"state": "on", "attributes": {"friendly_name": "ILISM"}},
+            "light.pop": {"state": "on", "attributes": {"friendly_name": "Pop Remix"}},
+        }
+        live_dup = pnf.estimate_current_room_power(model_dup, states_dup)
+        self.assertEqual(live_dup["active_consumers"][0]["name"], "Bar Light, ILISM, & Pop Remix")
+        self.assertEqual(live_dup["active_consumers"][0]["group_details"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

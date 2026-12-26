@@ -537,14 +537,44 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         return None
 
+    def _friendly_name_map(self, snapshot: dict[str, Any] | None = None) -> dict[str, str]:
+        fname_by_id: dict[str, str] = {}
+        raw_states = (
+            (snapshot.get("states") or [])
+            if isinstance(snapshot, dict)
+            else (
+                self.hass.states.async_all()
+                if self.hass is not None and getattr(self.hass, "states", None) is not None
+                else []
+            )
+        )
+        for st in raw_states:
+            eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+            if not eid:
+                continue
+            attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+            fn = str((attrs or {}).get("friendly_name") or "").strip()
+            if fn:
+                fname_by_id[eid] = fn
+        return fname_by_id
+
     def _has_unnamed_large_groups(self, model: dict[str, Any] | None) -> bool:
         if not isinstance(model, dict):
             return False
         cached = model.get("_ai_group_names")
         cached_map = cached if isinstance(cached, dict) else {}
+        fname_by_id = self._friendly_name_map()
         for f in model.get("features") or []:
             members = [str(m) for m in (f.get("members") or []) if m]
-            if len(members) >= 4:
+            if len(members) < 4:
+                continue
+            uniq_names = list(
+                dict.fromkeys(
+                    fname_by_id.get(m) or m.split(".", 1)[-1].replace("_", " ").strip().title()
+                    for m in members
+                )
+            )
+            if len(uniq_names) >= 4:
                 sig = group_members_signature(members)
                 if sig and not str(cached_map.get(sig) or "").strip():
                     return True
@@ -591,7 +621,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         model: dict[str, Any],
         snapshot: dict[str, Any] | None = None,
     ) -> bool:
-        """Query HA's configured `ai_task.*` entity ONCE for short names of all >=4-member groups."""
+        """Query HA's configured `ai_task.*` entity ONCE for short names of all >=4-unique-name groups."""
         if self._shutdown or not isinstance(model, dict):
             return False
         ai_ent = self.get_ai_task_entity_id()
@@ -605,21 +635,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else {}
         )
 
-        # Resolve friendly names from snapshot or live HA states
-        fname_by_id: dict[str, str] = {}
-        raw_states = (
-            (snapshot.get("states") or [])
-            if isinstance(snapshot, dict)
-            else (self.hass.states.async_all() if getattr(self.hass, "states", None) is not None else [])
-        )
-        for st in raw_states:
-            eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
-            if not eid:
-                continue
-            attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
-            fn = str((attrs or {}).get("friendly_name") or "").strip()
-            if fn:
-                fname_by_id[eid] = fn
+        fname_by_id = self._friendly_name_map(snapshot)
 
         def _fname(eid: str) -> str:
             return fname_by_id.get(eid) or eid.split(".", 1)[-1].replace("_", " ").strip().title()
@@ -630,6 +646,9 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for f in model.get("features") or []:
             members = [str(m) for m in (f.get("members") or []) if m]
             if len(members) < 4:
+                continue
+            uniq_names = list(dict.fromkeys(_fname(m) for m in members))
+            if len(uniq_names) < 4:
                 continue
             sig = group_members_signature(members)
             if not sig or sig in seen_sigs or cached.get(sig):
@@ -642,7 +661,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "id": gid,
                 "area": str(f.get("area") or "Unassigned"),
                 "kind": kind,
-                "member_names": list(dict.fromkeys(_fname(m) for m in members)),
+                "member_names": uniq_names,
             })
 
         if not groups_to_name:
