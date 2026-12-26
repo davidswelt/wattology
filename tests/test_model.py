@@ -1056,6 +1056,51 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(X_feat.shape, (n, 2))
         self.assertEqual({g.name for g in groups}, {"switch.day_mode", "switch.night_mode"})
 
+    def test_metered_smart_plug_on_monitored_circuit_not_double_counted(self) -> None:
+        """A metered smart plug routed onto a monitored circuit must be deducted from that
+        circuit's live residual R_k so it is never counted twice."""
+        model = {
+            "total_sensor": "sensor.panel_total",
+            "monitored_circuits": ["sensor.circuit_kitchen"],
+            "circuit_areas": {"sensor.circuit_kitchen": "Kitchen"},
+            "baseline_by_phase": {"virtual:unmonitored": 100.0},
+            "baseline_total": 100.0,
+            "features": [
+                {
+                    "name": "light.kitchen_pendants",
+                    "members": ["light.kitchen_pendants"],
+                    "area": "Kitchen",
+                    "watts_total": 60.0,
+                    "watts_by_phase": {"sensor.circuit_kitchen": 60.0},
+                    "brightness_members": [],
+                }
+            ],
+            "metered_consumers": [
+                {
+                    "entity_id": "sensor.fridge_plug_power",
+                    "area": "Kitchen",
+                    "phase_splits": {"sensor.circuit_kitchen": 1.0},
+                }
+            ],
+        }
+        # Circuit total = 300 W = 60 W light + 150 W metered fridge + 90 W dumb toaster
+        live = pnf.estimate_current_room_power(
+            model,
+            {
+                "sensor.panel_total": {"state": "400.0", "attributes": {"unit_of_measurement": "W"}},
+                "sensor.circuit_kitchen": {"state": "300.0", "attributes": {"unit_of_measurement": "W", "friendly_name": "Kitchen Circuit"}},
+                "sensor.fridge_plug_power": {"state": "150.0", "attributes": {"unit_of_measurement": "W", "friendly_name": "Fridge Plug"}},
+                "light.kitchen_pendants": {"state": "on", "attributes": {"friendly_name": "Kitchen Pendants"}},
+            },
+        )
+        self.assertAlmostEqual(live["rooms"]["Kitchen"], 300.0, places=1)
+        self.assertAlmostEqual(live["estimated_total_w"], 400.0, places=1)
+        self.assertAlmostEqual(live["unaccounted_w"], 0.0, places=1)
+        by_kind = {c["kind"]: c["watts"] for c in live["active_consumers"]}
+        self.assertAlmostEqual(by_kind["metered"], 150.0, places=1)
+        self.assertAlmostEqual(by_kind["estimated"], 60.0, places=1)
+        self.assertAlmostEqual(by_kind["circuit_residual"], 90.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

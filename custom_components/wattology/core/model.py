@@ -791,6 +791,13 @@ def estimate_current_room_power(
             return f"{uniq[0]} & {uniq[1]}"
         return f"{', '.join(uniq[:-1])}, & {uniq[-1]}"
 
+    # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
+    monitored_circuits = list(model.get("monitored_circuits") or [])
+    monitored_set = set(monitored_circuits)
+    circuit_smart_sum: dict[str, float] = {c: 0.0 for c in monitored_circuits}
+    circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
+    metered_splits_map: dict[str, Any] = dict((model.get("fit") or {}).get("metered_phase_splits") or {})
+
     rooms: dict[str, float] = {}
     active_consumers: list[dict[str, Any]] = []
     for mc in model.get("metered_consumers", []):
@@ -799,6 +806,13 @@ def estimate_current_room_power(
         cur_w = _safe_float_watts(states_by_id.get(ms, {}))
         val_w = cur_w if cur_w is not None else 0.0
         rooms[area] = rooms.get(area, 0.0) + val_w
+        if monitored_set and val_w > 0.0:
+            splits = mc.get("phase_splits") or metered_splits_map.get(ms) or {}
+            if isinstance(splits, dict):
+                for c_eid in monitored_circuits:
+                    frac = float(splits.get(c_eid) or 0.0)
+                    if frac > 0.0:
+                        circuit_smart_sum[c_eid] += val_w * frac
         if val_w >= 1.0:
             active_consumers.append({
                 "name": _friendly_name(ms),
@@ -809,12 +823,6 @@ def estimate_current_room_power(
                 "entity_id": ms,
                 "group_details": "",
             })
-
-    # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
-    monitored_circuits = list(model.get("monitored_circuits") or [])
-    monitored_set = set(monitored_circuits)
-    circuit_smart_sum: dict[str, float] = {c: 0.0 for c in monitored_circuits}
-    circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
 
     # Optional manual per-device / per-group wattage overrides
     raw_ov = device_overrides if device_overrides is not None else (model.get("device_overrides") or {})
