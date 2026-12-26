@@ -1356,6 +1356,295 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(t_arr.tolist(), [100.0, 300.0])
         self.assertEqual(v_arr.tolist(), [100.0, 300.0])
 
+    def test_build_event_dataset_vectorized_matches_edge_cases(self) -> None:
+        """Green-refactor-green: verify vectorized build_event_dataset across unsorted inputs,
+        skew boundaries, sub-1e-3 jitter, overlapping blackout/transient/missing-phase priority,
+        hybrid virtual_phase_residuals, virtual:sum_of_phases, downsampling, and empty edges."""
+        from custom_components.wattology.core.model import CompactSeries, build_event_dataset
+
+        base_t = 1_700_100_000.0
+        _iso = lambda dt_s: dt.datetime.fromtimestamp(base_t + dt_s, tz=dt.timezone.utc).isoformat()
+
+        # 12 samples at t = 0, 10, 20, ..., 110 (deliberately unsorted in CompactSeries!)
+        offsets = np.array([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110], dtype=np.float64)
+        perm = np.array([5, 0, 11, 2, 7, 1, 9, 4, 8, 3, 10, 6])
+        tot_vals = np.array([500, 500, 600, 600, 600, 600, 700, 700, 700, 800, 800, 800], dtype=np.float64)
+        pa_vals = tot_vals * 0.6
+        # Circuit c1 starts at t=10.4 (within +0.5s skew of t=10, NOT seen at t=0 -> t=0 dropped missing phase!)
+        # At t=100, c1=1200 > pa=480 so hybrid residual must clamp at 0.0!
+        c1_ts = base_t + np.array([10.4, 30.0, 60.0, 100.0], dtype=np.float64)
+        c1_vals = np.array([100.0, 100.0, 200.0, 1200.0], dtype=np.float64)
+
+        history: dict[str, Any] = {
+            "sensor.tot": CompactSeries(base_t + offsets[perm], tot_vals[perm], unit="W"),
+            "sensor.pa": CompactSeries(base_t + offsets, pa_vals, unit="W"),
+            "sensor.pb": CompactSeries(base_t + offsets, tot_vals * 0.4, unit="W"),
+            "sensor.c1": CompactSeries(c1_ts, c1_vals, unit="W"),
+            "sensor.plug": [
+                {"state": "80.0", "last_updated": _iso(50.0), "attributes": {"unit_of_measurement": "W"}},
+                {"state": "40.0", "last_updated": _iso(20.0), "attributes": {"unit_of_measurement": "W"}},
+            ],
+            "light.d1": [
+                # Initial state at t=0; real toggle at t=20 (t=20 dropped by guard=10s, t=30 kept!);
+                # sub-1e-3 jitter at t=40 (0.5000 -> 0.5005) must NOT trigger transient drop!
+                {"state": "on", "last_updated": _iso(40.0), "attributes": {"brightness": 128}},
+                {"state": "off", "last_updated": _iso(0.0)},
+                {"state": "on", "last_updated": _iso(20.0), "attributes": {"brightness": 128}},
+            ],
+            "switch.d2": [
+                # Duplicate timestamp at t=60: off -> on -> must end at 1.0 and trigger transient at t=60
+                {"state": "off", "last_updated": _iso(0.0)},
+                {"state": "off", "last_updated": _iso(60.0)},
+                {"state": "on", "last_updated": _iso(60.0)},
+            ],
+        }
+        # Blackout [55, 65] overlaps transient at t=60 -> must be counted as blackout, NOT transient!
+        kept_t, X, y_ph, y_tot, stats, y_met = build_event_dataset(
+            history,
+            ["light.d1", "switch.d2"],
+            "sensor.tot",
+            ["sensor.c1", "virtual:unmonitored_A", "sensor.pb"],
+            guard_seconds=10.0,
+            metered_sensors=["sensor.plug"],
+            blackout_windows=[(base_t + 55.0, base_t + 65.0)],
+            virtual_phase_residuals={
+                "virtual:unmonitored_A": {
+                    "parent": "sensor.pa",
+                    "subtract": {"sensor.c1": 0.5},
+                }
+            },
+        )
+        # Breakdown of 12 rows:
+        # t=0: missing phase (c1 starts at 10.4) -> dropped_missing_phase=1
+        # t=10: c1=10.4 <= 10+0.5 (seen!) -> KEPT
+        # t=20: light.d1 toggled at 20 -> dropped_transient=1
+        # t=30: dt=10 == guard_seconds -> KEPT
+        # t=40: identical brightness -> KEPT
+        # t=50: KEPT
+        # t=60: blackout [55,65] overlaps d2 toggle -> dropped_blackout=1 (NOT transient)
+        # t=70, 80, 90, 100, 110: KEPT
+        self.assertEqual(stats["dropped_missing_phase"], 1)
+        self.assertEqual(stats["dropped_transient"], 1)
+        self.assertEqual(stats["dropped_blackout"], 1)
+        self.assertEqual(stats["kept_rows"], 9)
+        self.assertEqual((kept_t - base_t).tolist(), [10.0, 30.0, 40.0, 50.0, 70.0, 80.0, 90.0, 100.0, 110.0])
+        # At t=10 (idx 0): pa=300, c1=100, weight=0.5 -> virtual:unmonitored_A = 250.0; plug unseen -> 0.0
+        self.assertAlmostEqual(float(y_ph["virtual:unmonitored_A"][0]), 250.0, places=2)
+        self.assertAlmostEqual(float(y_met["sensor.plug"][0]), 0.0, places=2)
+        # At t=30 (idx 1): plug=40.0; at t=50 (idx 3): plug=80.0
+        self.assertAlmostEqual(float(y_met["sensor.plug"][1]), 40.0, places=2)
+        self.assertAlmostEqual(float(y_met["sensor.plug"][3]), 80.0, places=2)
+        # At t=70 (idx 4): switch.d2 is 1.0 after duplicate-timestamp transition at t=60
+        self.assertEqual(float(X[4, 1]), 1.0)
+        # At t=100 (idx 7): pa=480, 0.5*c1=600 -> clamped at 0.0
+        self.assertAlmostEqual(float(y_ph["virtual:unmonitored_A"][7]), 0.0, places=2)
+
+        # Edge cases: virtual:sum_of_phases total + max_rows downsampling + device_ids=[] + kept_n==0
+        _, X_empty_dev, _, y_synth, st_ds, _ = build_event_dataset(
+            history,
+            [],
+            "virtual:sum_of_phases",
+            ["sensor.pa", "sensor.pb"],
+            guard_seconds=0.0,
+            max_rows=4,
+        )
+        self.assertEqual(X_empty_dev.shape, (st_ds["kept_rows"], 0))
+        self.assertGreater(st_ds["downsample_stride"], 1)
+        self.assertEqual(st_ds["raw_meter_events"], 12)
+        self.assertAlmostEqual(float(y_synth[0]), 500.0, places=2)
+
+        kept_none, X_none, y_ph_none, y_tot_none, st_none, _ = build_event_dataset(
+            history,
+            ["light.d1"],
+            "sensor.tot",
+            ["sensor.pa"],
+            blackout_windows=[(base_t - 10.0, base_t + 200.0)],
+        )
+        self.assertEqual(len(kept_none), 0)
+        self.assertEqual(X_none.shape, (0, 1))
+        self.assertEqual(len(y_ph_none["sensor.pa"]), 0)
+        self.assertEqual(len(y_tot_none), 0)
+        self.assertEqual(st_none["dropped_blackout"], 12)
+
+    def test_detect_momentary_power_triggers_switch_pulses_and_window_merge(self) -> None:
+        """Green-refactor-green: short-ON switches trigger blackout windows (merged when
+        overlapping), while long-ON switches (>max_pulse_s) are ignored."""
+        from custom_components.wattology.core.model import CompactSeries, detect_momentary_power_triggers
+
+        base_t = 1_700_200_000.0
+        _iso = lambda dt_s: dt.datetime.fromtimestamp(base_t + dt_s, tz=dt.timezone.utc).isoformat()
+        ts = base_t + np.arange(0, 400, 5, dtype=np.float64)
+        watts = np.full(len(ts), 300.0, dtype=np.float64)
+        # Espresso spikes after pulses at t=60 and t=120 (within 60s of each other -> blackouts merge)
+        watts[(ts >= base_t + 65) & (ts <= base_t + 85)] = 1600.0
+        watts[(ts >= base_t + 125) & (ts <= base_t + 145)] = 1600.0
+        # Space heater stays ON for 120s (t=200..320) -> long ON, NOT momentary!
+        watts[(ts >= base_t + 200) & (ts <= base_t + 320)] = 1800.0
+
+        history: dict[str, Any] = {
+            "sensor.tot": CompactSeries(ts, watts, unit="W"),
+            "switch.espresso_relay": [
+                {"state": "on", "last_updated": _iso(60)},
+                {"state": "off", "last_updated": _iso(63)},
+                {"state": "on", "last_updated": _iso(120)},
+                {"state": "off", "last_updated": _iso(124)},
+            ],
+            "switch.space_heater": [
+                {"state": "on", "last_updated": _iso(200)},
+                {"state": "off", "last_updated": _iso(320)},
+            ],
+        }
+        triggers, blackouts = detect_momentary_power_triggers(
+            history,
+            ["switch.espresso_relay", "switch.space_heater"],
+            "sensor.tot",
+            max_pulse_s=15.0,
+            min_power_jump_w=500.0,
+            blackout_seconds=100.0,
+        )
+        self.assertEqual([t["entity_id"] for t in triggers], ["switch.espresso_relay"])
+        # [60, 160] and [120, 220] merge into single window [60, 220]
+        self.assertEqual(len(blackouts), 1)
+        self.assertAlmostEqual(blackouts[0][0] - base_t, 60.0, places=1)
+        self.assertAlmostEqual(blackouts[0][1] - base_t, 220.0, places=1)
+
+    def test_group_mode_dimmer_gamma_solo_fixed_dim_and_level_partial_residuals(self) -> None:
+        """1. Multi-device mode='group' applies dimmer_gamma=2.0 to both solo dimmers and
+        colinear dimmer+switch groups.
+        2. Solo fixed-dim light (constant 0.30) is NOT marked unrecorded_brightness=True.
+        3. Level-mode upper-tail recovery divides partial residuals by X_final[on_rows, j]."""
+        n = 80
+        b_dim = np.tile([0.0, 0.5, 1.0, 0.5, 0.0], n // 5).astype(float)
+        sw_comp = (b_dim > 0.0).astype(float)
+        other_sw = np.tile([0.0, 0.0, 1.0, 1.0], n // 4).astype(float)
+        # Colinear group: light.dim_a (varying brightness) + switch.dim_a_relay (binary companion),
+        # alongside independent switch.other so build_features takes the multi-device group branch.
+        X_grp = np.column_stack([b_dim, sw_comp, other_sw])
+        X_feat, groups, _ = pnf.build_features(
+            X_grp,
+            ["light.dim_a", "switch.dim_a_relay", "switch.other"],
+            {"light.dim_a": "Living", "switch.dim_a_relay": "Living", "switch.other": "Kitchen"},
+            colinearity_threshold=0.80,
+            dimmable_ids={"light.dim_a"},
+            dimmer_gamma=2.0,
+        )
+        dim_idx = next(i for i, g in enumerate(groups) if "light.dim_a" in g.members)
+        # At b=0.5 (row 1), gamma=2.0 produces 0.25 (not 0.5 or 1.0 from companion switch)
+        self.assertAlmostEqual(float(X_feat[1, dim_idx]), 0.25, places=4)
+        y_grp = 100.0 + 100.0 * (b_dim ** 2) + 60.0 * other_sw
+        pnf.fit_nnls_model(X_feat, groups, {}, y_grp, [], ridge=1e-4, regression="level")
+        self.assertAlmostEqual(groups[dim_idx].watts_total, 100.0, delta=2.0)
+
+        # 2. Solo fixed-dim light (constant recorded 0.30) must NOT be unrecorded_brightness
+        x_solo_fixed = np.tile([0.0, 0.30, 0.30, 0.0], 10).reshape(-1, 1)
+        _, solo_groups, _ = pnf.build_features(
+            x_solo_fixed,
+            ["light.nightlight"],
+            {"light.nightlight": "Hall"},
+            dimmable_ids={"light.nightlight"},
+        )
+        self.assertEqual(len(solo_groups), 1)
+        self.assertFalse(solo_groups[0].unrecorded_brightness)
+
+        # 3. Level-mode partial residuals divide by X_final (e.g. X=0.5 -> full-scale residual=200 W, not 100 W)
+        x_half = np.tile([0.0, 0.5], 40).astype(float)
+        # On rows (x=0.5), actual draw varies between 40 W (20 W @0.5? no: 0.5*80=40 W) and 0.5*200=100 W
+        draws_at_half = np.tile([40.0, 40.0, 40.0, 100.0], 10)
+        y_lvl = np.full(80, 50.0, dtype=float)
+        y_lvl[1::2] += draws_at_half
+        g_lvl = [pnf.FeatureGroup(name="light.u", members=["light.u"], area="A", unrecorded_brightness=True)]
+        pnf.fit_nnls_model(x_half.reshape(-1, 1), g_lvl, {}, y_lvl, [], ridge=1e-4, regression="level", dimmer_upper_sigma=1.5)
+        # Average slope is ~110 W (55 W / 0.5); upper tail at 100 W / 0.5 = 200 W -> recovered > 150 W
+        self.assertGreater(g_lvl[0].watts_total, 150.0)
+
+    def test_kalman_warm_start_topology_change_zero_fit_and_group_member_clamped(self) -> None:
+        """Green-refactor-green:
+        1. When topology changed AND new fit collapsed to 0 W, incompatible prior phase keys
+           are NOT copied into watts_by_phase.
+        2. A colinear group with ANY member in clamped_keys skips Kalman blending.
+        3. Compatible-topology carry-forward preserves phase split and ages variance by 1.15x."""
+        from custom_components.wattology.core.model import apply_incremental_warm_start
+
+        prev_model = {
+            "features": [
+                {
+                    "name": "light.porch",
+                    "members": ["light.porch"],
+                    "area": "Porch",
+                    "watts_total": 90.0,
+                    "watts_by_phase": {"sensor.old_a": 90.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 25.0,
+                    "transition_count": 12,
+                },
+                {
+                    "name": "light.g1+light.g2",
+                    "members": ["light.g1", "light.g2"],
+                    "area": "Den",
+                    "watts_total": 120.0,
+                    "watts_by_phase": {"sensor.new_a": 120.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 16.0,
+                    "transition_count": 10,
+                },
+                {
+                    "name": "light.attic",
+                    "members": ["light.attic"],
+                    "area": "Attic",
+                    "watts_total": 60.0,
+                    "watts_by_phase": {"sensor.new_a": 60.0, "sensor.new_b": 0.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 100.0,
+                    "transition_count": 5,
+                },
+            ]
+        }
+        new_groups = [
+            pnf.FeatureGroup(
+                name="light.porch",
+                members=["light.porch"],
+                area="Porch",
+                watts_total=0.0,
+                watts_by_phase={"sensor.new_a": 0.0, "sensor.new_b": 0.0},
+                watts_var=900.0,
+                transition_count=2,
+            ),
+            pnf.FeatureGroup(
+                name="light.g1+light.g2",
+                members=["light.g1", "light.g2"],
+                area="Den",
+                watts_total=50.0,
+                watts_by_phase={"sensor.new_a": 50.0, "sensor.new_b": 0.0},
+                watts_var=4.0,
+                transition_count=10,
+            ),
+        ]
+        states_by_id = {
+            e: {"entity_id": e, "state": "off", "attributes": {}}
+            for e in ("light.porch", "light.g1", "light.g2", "light.attic")
+        }
+        merged, rem = apply_incremental_warm_start(
+            new_groups,
+            ["light.attic"],
+            prev_model,
+            states_by_id,
+            ["sensor.new_a", "sensor.new_b"],
+            clamped_keys={"light.g2"},
+        )
+        by_name = {g.name: g for g in merged}
+        # 1. Porch merged total > 0, but old_a is NOT in new phases -> no stale phase keys leaked
+        self.assertGreater(by_name["light.porch"].watts_total, 60.0)
+        self.assertNotIn("sensor.old_a", by_name["light.porch"].watts_by_phase)
+        # 2. Group with clamped member light.g2 kept exact 50.0 W without Kalman pull toward 120 W
+        self.assertAlmostEqual(by_name["light.g1+light.g2"].watts_total, 50.0, places=2)
+        # 3. Attic carried forward on compatible topology with 1.15x aged variance
+        attic = by_name["light.attic"]
+        self.assertTrue(attic.carried_forward)
+        self.assertEqual(attic.watts_by_phase, {"sensor.new_a": 60.0, "sensor.new_b": 0.0})
+        self.assertEqual(attic.dominant_phases, ["A"])
+        self.assertAlmostEqual(attic.watts_var or 0.0, 115.0, places=2)
+        self.assertEqual(rem, [])
+
 
 if __name__ == "__main__":
     unittest.main()
