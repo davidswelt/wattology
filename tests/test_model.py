@@ -1101,6 +1101,51 @@ class TestPowerModel(unittest.TestCase):
         self.assertAlmostEqual(by_kind["estimated"], 60.0, places=1)
         self.assertAlmostEqual(by_kind["circuit_residual"], 90.0, places=1)
 
+    def test_dimmer_gamma_training_parity_and_fixed_dim_not_unrecorded(self) -> None:
+        """1. Training with dimmer_gamma=2.0 applies b^2 to features so full-scale wattage
+        matches live b^2 inference.
+        2. A dimmable light kept at a constant recorded 20% level must NOT be misclassified
+        as unrecorded_brightness=True."""
+        # 1. Gamma=2.0 dimmer: true power = 100 * b^2 across b in {0, 0.5, 1.0}
+        b_seq = np.array([0.0, 0.5, 1.0, 0.5, 0.0, 1.0, 0.5, 0.0] * 10, dtype=float)
+        X_dim = b_seq.reshape(-1, 1)
+        X_feat, groups, _ = pnf.build_features(
+            X_dim, ["light.dimmer"], {"light.dimmer": "Living"}, dimmer_gamma=2.0
+        )
+        # At b=0.5, transformed feature is 0.25 (not 0.5)
+        self.assertAlmostEqual(float(X_feat[1, 0]), 0.25, places=4)
+        y = 50.0 + 100.0 * (b_seq ** 2)
+        fit = pnf.fit_nnls_model(X_feat, groups, {}, y, [], ridge=1e-4, regression="level")
+        self.assertAlmostEqual(groups[0].watts_total, 100.0, delta=1.0)
+        live_half = pnf.estimate_current_room_power(
+            {
+                "dimmer_gamma": 2.0,
+                "baseline_total": fit["baseline_total"],
+                "features": [{
+                    "name": "light.dimmer",
+                    "members": ["light.dimmer"],
+                    "area": "Living",
+                    "watts_total": groups[0].watts_total,
+                    "brightness_members": ["light.dimmer"],
+                }],
+            },
+            {"light.dimmer": {"state": "on", "attributes": {"brightness": 127.5}}},
+        )
+        self.assertAlmostEqual(live_half["rooms"]["Living"], 25.0, delta=1.0)
+
+        # 2. Fixed-dim light stuck at recorded 0.20 alongside companion binary switch (1.0)
+        on_mask = np.array([0.0, 1.0, 1.0, 0.0] * 15, dtype=float)
+        X_fixed = np.column_stack([0.20 * on_mask, on_mask])
+        _, f_groups, _ = pnf.build_features(
+            X_fixed,
+            ["light.fixed_dim", "switch.companion"],
+            {"light.fixed_dim": "Hall", "switch.companion": "Hall"},
+            dimmable_ids={"light.fixed_dim"},
+        )
+        self.assertEqual(len(f_groups), 1)
+        self.assertFalse(f_groups[0].unrecorded_brightness)
+        self.assertEqual(f_groups[0].brightness_members, [])
+
 
 if __name__ == "__main__":
     unittest.main()

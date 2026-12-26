@@ -686,6 +686,7 @@ class PowerEstimator:
             linked_groups=linked_groups,
             ha_groups=ha_groups,
             dimmable_ids=dimmable_ids,
+            dimmer_gamma=cfg.dimmer_gamma,
         )
         rec_dim = sum(bool(g.brightness_members) and not g.unrecorded_brightness for g in groups)
         unrec_dim = sum(g.unrecorded_brightness for g in groups)

@@ -997,6 +997,12 @@ def _is_varying_dimmer(col: np.ndarray, min_on_std: float = 0.03) -> bool:
         return False
     return bool(np.any(on_vals < 0.95) and float(np.std(on_vals)) >= min_on_std)
 
+def _has_recorded_binary_on(col: np.ndarray) -> bool:
+    """Return True when recorded ON observations are strictly binary (~1.0), not fixed-dim."""
+    on_vals = col[col > 0.05]
+    return len(on_vals) == 0 or bool(np.all(on_vals >= 0.95))
+
+
 def build_features(
     X: np.ndarray,
     device_ids: list[str],
@@ -1010,6 +1016,7 @@ def build_features(
     ha_groups: list[list[str]] | None = None,
     ha_group_min_corr: float = 0.80,
     dimmable_ids: set[str] | None = None,
+    dimmer_gamma: float = 1.0,
 ) -> tuple[np.ndarray, list[FeatureGroup], list[str]]:
     """Drop constant devices and optionally merge colinear devices into groups.
 
@@ -1047,23 +1054,28 @@ def build_features(
 
     if mode != "group" or len(act_ids) == 1:
         groups = []
+        out_cols: list[np.ndarray] = []
+        gamma = float(dimmer_gamma) if dimmer_gamma > 0.0 else 1.0
         for k, eid in enumerate(act_ids):
-            has_rec_br = _is_varying_dimmer(X_act[:, k])
-            is_unrec_dim = (not has_rec_br) and (eid in dimmable_set)
+            raw_col = X_act[:, k]
+            has_rec_br = _is_varying_dimmer(raw_col)
+            is_unrec_dim = (not has_rec_br) and (eid in dimmable_set) and _has_recorded_binary_on(raw_col)
+            col = np.power(np.clip(raw_col, 0.0, 1.0), gamma) if (has_rec_br and gamma != 1.0) else raw_col
+            out_cols.append(col)
             groups.append(
                 FeatureGroup(
                     name=eid,
                     members=[eid],
                     area=area_map.get(eid, "Unassigned"),
                     is_colinear_group=False,
-                    mean_activation=round(float(np.mean(X_act[:, k])), 4),
-                    std_activation=round(float(np.std(X_act[:, k])), 4),
+                    mean_activation=round(float(np.mean(col)), 4),
+                    std_activation=round(float(np.std(col)), 4),
                     brightness_members=[eid] if (has_rec_br or is_unrec_dim) else [],
                     unrecorded_brightness=is_unrec_dim,
                     model_type="dimmer" if (has_rec_br or is_unrec_dim) else "binary",
                 )
             )
-        return X_act, groups, unobserved
+        return np.column_stack(out_cols), groups, unobserved
 
     # Choose matrix for colinearity clustering: transition dX (when requested) or level X
     corr_source = X_act
@@ -1134,14 +1146,18 @@ def build_features(
 
     cols: list[np.ndarray] = []
     groups: list[FeatureGroup] = []
+    gamma = float(dimmer_gamma) if dimmer_gamma > 0.0 else 1.0
     for member_idxs in clusters.values():
         member_eids = sorted(act_ids[i] for i in member_idxs)
         varying_dim_idxs = [i for i in member_idxs if _is_varying_dimmer(X_act[:, i])]
         if varying_dim_idxs:
             # Preserve continuous dimmer brightness across actively dimmed members instead of
-            # letting companion on/off switches (1.0) clamp the group via np.max. Fall back to
-            # remaining binary members only on rows where all dimmers are off.
-            dim_mean = np.mean(X_act[:, varying_dim_idxs], axis=1)
+            # letting companion on/off switches (1.0) clamp the group via np.max. Apply
+            # dimmer_gamma during training so fitted weights match live `b ** gamma` inference.
+            dim_mat = X_act[:, varying_dim_idxs]
+            if gamma != 1.0:
+                dim_mat = np.power(np.clip(dim_mat, 0.0, 1.0), gamma)
+            dim_mean = np.mean(dim_mat, axis=1)
             dim_set = set(varying_dim_idxs)
             other_idxs = [i for i in member_idxs if i not in dim_set]
             if other_idxs:
@@ -1153,11 +1169,13 @@ def build_features(
         else:
             # No varying dimmers recorded in history: use max so mixing an on/off relay (1.0)
             # with a permanently fixed-dim channel (e.g. always 0.20) doesn't shrink to 0.60.
-            # If live HA states report dimmable lights in the group (HA >= 2024.8 omits
-            # brightness from recorder), still record them for upper-tail 100% estimation
-            # and live inference scaling.
+            # Only mark unrecorded_brightness=True when recorded ON values are actually binary
+            # (>= 0.95), never when history already captured a fixed interior dim level.
             col = np.max(X_act[:, member_idxs], axis=1)
-            live_dim_eids = sorted(e for e in member_eids if e in dimmable_set)
+            live_dim_eids = sorted(
+                e for e in member_eids
+                if e in dimmable_set and _has_recorded_binary_on(X_act[:, idx_by_eid[e]])
+            )
             brightness_members = live_dim_eids
             unrecorded_brightness = bool(live_dim_eids)
         cols.append(col)
@@ -2229,7 +2247,7 @@ def fit_nnls_model(
         if len(on_rows) == 0:
             return np.zeros(0, dtype=float)
         other_pred = float(w_full[0]) + (X_final[on_rows] @ w_vec) - (X_final[on_rows, j_idx] * w_vec[j_idx])
-        return y_level[on_rows] - other_pred
+        return (y_level[on_rows] - other_pred) / np.maximum(X_final[on_rows, j_idx], 0.05)
 
     baseline_by_phase: dict[str, float] = {
         ps: round(float(w_p[0]), 2) for ps, w_p in phase_weights.items()
