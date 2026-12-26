@@ -53,8 +53,10 @@ from .model import (
     extract_uncertain_devices,
     fit_nnls_model,
     format_history_span_warning,
+    resolve_virtual_total_channels,
     suggest_active_learning_toggles,
     summarize_history_span,
+    synthesize_virtual_total_series,
 )
 from .topology import (
     compile_manual_topology,
@@ -482,6 +484,14 @@ class PowerEstimator:
                 self.ha.get_history(remaining_ids, start, end, progress_cb=progress_cb)
             )
 
+        if total_sensor.startswith("virtual:") and total_sensor not in history_by_entity:
+            v_channels = resolve_virtual_total_channels(
+                phase_sensors, parent_phase_sensors, virtual_phase_residuals
+            )
+            history_by_entity[total_sensor] = synthesize_virtual_total_series(
+                history_by_entity, v_channels
+            )
+
         momentary_triggers: list[dict[str, Any]] = []
         blackout_windows: list[tuple[float, float]] = []
         if not cfg.no_auto_blackout:
@@ -862,6 +872,14 @@ class PowerEstimator:
         tot_s = str(m.get("total_sensor") or "")
         if tot_s and not tot_s.startswith("virtual:"):
             ent_ids.append(tot_s)
+        elif tot_s.startswith("virtual:"):
+            ent_ids.extend(
+                resolve_virtual_total_channels(
+                    m.get("phase_sensors"),
+                    m.get("parent_phase_sensors"),
+                    m.get("virtual_phase_residuals"),
+                )
+            )
         for mc in m.get("metered_consumers") or []:
             eid = str(mc.get("entity_id") or "")
             if eid:

@@ -21,6 +21,8 @@ from .model import (
     _extract_series,
     _extract_watts_series,
     _state_to_feature,
+    resolve_virtual_total_channels,
+    synthesize_virtual_total_series,
 )
 
 # Default currency by country when HA config omits `currency`
@@ -503,7 +505,15 @@ def build_energy_audit(
     rate = float(loc["kwh_rate"])
 
     total_sensor = str(model.get("total_sensor") or "")
-    tot_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
+    if total_sensor.startswith("virtual:") and total_sensor not in history_by_entity:
+        v_channels = resolve_virtual_total_channels(
+            model.get("phase_sensors"),
+            model.get("parent_phase_sensors"),
+            model.get("virtual_phase_residuals"),
+        )
+        tot_pts = _extract_watts_series(synthesize_virtual_total_series(history_by_entity, v_channels))
+    else:
+        tot_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
     if len(tot_pts) >= 2:
         t_start = tot_pts[0][0]
         t_end = tot_pts[-1][0]

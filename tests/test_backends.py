@@ -228,6 +228,74 @@ class TestBackends(unittest.TestCase):
         )
         self.assertTrue(any("do not add up to sensor.tot" in w and "negative" in w for w in m2["warnings"]))
 
+    def test_virtual_sum_of_phases_hybrid_total_live_and_audit(self) -> None:
+        """Hybrid topology with virtual:sum_of_phases must sum parent_phase_sensors
+        (not drop virtual:unmonitored_*), track them in coordinator, and compute
+        non-zero whole-house energy audits."""
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        n = 48
+        ts_iso = [(t0 + dt.timedelta(hours=i)).isoformat() for i in range(n)]
+
+        def _rows(val: float) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{val:.1f}", "last_changed": ts_iso[i], "attributes": {"unit_of_measurement": "W"}}
+                for i in range(n)
+            ]
+
+        hist = {
+            "sensor.phase_a": _rows(500.0),
+            "sensor.phase_b": _rows(300.0),
+            "sensor.circuit_1": _rows(100.0),
+            "light.k": [{"state": "off", "last_changed": ts_iso[0], "attributes": {}}],
+        }
+        v_recipes = {
+            "virtual:unmonitored_phase_a": {
+                "parent": "sensor.phase_a",
+                "subtract": {"sensor.circuit_1": 1.0},
+            }
+        }
+        phase_sensors = ["sensor.circuit_1", "virtual:unmonitored_phase_a", "sensor.phase_b"]
+        _ts, _X, _yph, y_tot, _st, _mp = pe.build_event_dataset(
+            hist, ["light.k"], "virtual:sum_of_phases", phase_sensors,
+            guard_seconds=0.0, virtual_phase_residuals=v_recipes,
+        )
+        # True house total is phase_a (500) + phase_b (300) = 800 W (NOT circuit_1 + phase_b = 400 W!)
+        self.assertAlmostEqual(float(np.median(y_tot)), 800.0, delta=1.0)
+
+        model = {
+            "total_sensor": "virtual:sum_of_phases",
+            "phase_sensors": phase_sensors,
+            "parent_phase_sensors": ["sensor.phase_a", "sensor.phase_b"],
+            "monitored_circuits": ["sensor.circuit_1"],
+            "circuit_areas": {"sensor.circuit_1": "Kitchen"},
+            "virtual_phase_residuals": v_recipes,
+            "baseline_total": 700.0,
+            "baseline_by_phase": {"virtual:unmonitored_phase_a": 400.0, "sensor.phase_b": 300.0},
+            "features": [],
+            "metered_consumers": [],
+        }
+        live = pe.estimate_current_room_power(
+            model,
+            {
+                "sensor.phase_a": {"state": "500.0", "attributes": {"unit_of_measurement": "W"}},
+                "sensor.phase_b": {"state": "300.0", "attributes": {"unit_of_measurement": "W"}},
+                "sensor.circuit_1": {"state": "100.0", "attributes": {"unit_of_measurement": "W"}},
+            },
+        )
+        self.assertAlmostEqual(live["actual_total_w"], 800.0, places=1)
+        self.assertAlmostEqual(live["unaccounted_w"], 0.0, places=1)
+
+        # Audit fetches parent phases and computes real whole-house kWh/month (~576 kWh/mo at 800 W)
+        states = [
+            {"entity_id": "sensor.phase_a", "state": "500.0", "attributes": {"unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phase_b", "state": "300.0", "attributes": {"unit_of_measurement": "W"}},
+            {"entity_id": "sensor.circuit_1", "state": "100.0", "attributes": {"unit_of_measurement": "W"}},
+        ]
+        ha = FakeHAInterface(states, {}, {}, hist)
+        est = pe.PowerEstimator(ha=ha, store=pe.MemoryModelStore())
+        audit = est.run_audit(model=model, hours=48.0, kwh_rate=0.20, now=t0 + dt.timedelta(hours=n))
+        self.assertGreater(audit["summary"]["total_kwh_month"], 500.0)
+
 
 if __name__ == "__main__":
     unittest.main()

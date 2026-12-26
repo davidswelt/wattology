@@ -188,6 +188,82 @@ class CompactSeries:
         return len(self.ts) > 0
 
 
+def resolve_virtual_total_channels(
+    phase_sensors: list[str] | None,
+    parent_phase_sensors: list[str] | None = None,
+    virtual_phase_residuals: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return the independent top-level physical channels that sum to whole-house power."""
+    parents = [
+        str(p) for p in (parent_phase_sensors or [])
+        if p and not str(p).startswith("virtual:")
+    ]
+    if parents:
+        return list(dict.fromkeys(parents))
+
+    real_ph = [
+        str(p) for p in (phase_sensors or [])
+        if p and not str(p).startswith("virtual:")
+    ]
+    v_recipes = virtual_phase_residuals or {}
+    recipe_parents: list[str] = []
+    subtracted_children: set[str] = set()
+    for recipe in v_recipes.values():
+        if not isinstance(recipe, dict):
+            continue
+        p = str(recipe.get("parent") or "")
+        if p and not p.startswith("virtual:"):
+            recipe_parents.append(p)
+        for c in (recipe.get("subtract") or {}).keys():
+            subtracted_children.add(str(c))
+    if recipe_parents:
+        top_channels = recipe_parents + [p for p in real_ph if p not in subtracted_children]
+        return list(dict.fromkeys(top_channels))
+    return list(dict.fromkeys(real_ph))
+
+
+def synthesize_virtual_total_series(
+    history_by_entity: dict[str, Any],
+    channel_ids: list[str],
+    skew_tolerance_s: float = 0.5,
+) -> CompactSeries:
+    """Synthesize a whole-house `(ts, watts)` CompactSeries by ZOH-summing physical channels."""
+    real_ids = [c for c in dict.fromkeys(channel_ids) if c and not str(c).startswith("virtual:")]
+    if not real_ids:
+        return CompactSeries(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), unit="W")
+    ch_pts = {c: _extract_watts_series(history_by_entity.get(c, [])) for c in real_ids}
+    if any(not ch_pts[c] for c in real_ids):
+        return CompactSeries(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), unit="W")
+    anchor_c = max(real_ids, key=lambda c: len(ch_pts[c]))
+    anchor_pts = ch_pts[anchor_c]
+    idxs = {c: 0 for c in real_ids}
+    curs: dict[str, float | None] = {c: None for c in real_ids}
+    out_ts: list[float] = []
+    out_vals: list[float] = []
+    for t_ev, _ in anchor_pts:
+        tot_v = 0.0
+        ok = True
+        for c in real_ids:
+            pts_c = ch_pts[c]
+            i = idxs[c]
+            while i < len(pts_c) and pts_c[i][0] <= t_ev + skew_tolerance_s:
+                curs[c] = pts_c[i][1]
+                i += 1
+            idxs[c] = i
+            if curs[c] is None:
+                ok = False
+                break
+            tot_v += float(curs[c])
+        if ok:
+            out_ts.append(t_ev)
+            out_vals.append(tot_v)
+    return CompactSeries(
+        np.asarray(out_ts, dtype=np.float64),
+        np.asarray(out_vals, dtype=np.float64),
+        unit="W",
+    )
+
+
 def _extract_series(rows: list[dict[str, Any]] | CompactSeries, parser: Any) -> list[tuple[float, float]]:
     if isinstance(rows, CompactSeries):
         if len(rows.ts) == 0:
@@ -430,28 +506,12 @@ def build_event_dataset(
         ps: _extract_watts_series(history_by_entity.get(ps, []))
         for ps in all_real_channel_ids
     }
-    if total_sensor.startswith("virtual:") and real_phase_sensors:
-        anchor_ps = max(real_phase_sensors, key=lambda ps: len(phase_pts.get(ps, [])))
-        anchor_pts = phase_pts.get(anchor_ps, [])
-        p_idx = {ps: 0 for ps in real_phase_sensors}
-        p_cur: dict[str, float | None] = {ps: None for ps in real_phase_sensors}
-        total_pts = []
-        for t_ev, _ in anchor_pts:
-            tot_v = 0.0
-            ok = True
-            for ps in real_phase_sensors:
-                pts_p = phase_pts.get(ps, [])
-                idx = p_idx[ps]
-                while idx < len(pts_p) and pts_p[idx][0] <= t_ev:
-                    p_cur[ps] = pts_p[idx][1]
-                    idx += 1
-                p_idx[ps] = idx
-                if p_cur[ps] is None:
-                    ok = False
-                    break
-                tot_v += float(p_cur[ps])
-            if ok:
-                total_pts.append((t_ev, tot_v))
+    if total_sensor.startswith("virtual:") and all_real_channel_ids:
+        sum_channels = resolve_virtual_total_channels(
+            phase_sensors, virtual_phase_residuals=v_recipes
+        )
+        synth_cs = synthesize_virtual_total_series(history_by_entity, sum_channels)
+        total_pts = _extract_watts_series(synth_cs)
     else:
         total_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
     metered_pts = {
@@ -894,12 +954,16 @@ def estimate_current_room_power(
     if total_sensor and not str(total_sensor).startswith("virtual:"):
         actual_total_w = _safe_float_watts(states_by_id.get(total_sensor, {}))
     elif total_sensor and str(total_sensor).startswith("virtual:"):
-        real_ph = [
-            ps for ps in (model.get("phase_sensors") or []) if ps and not str(ps).startswith("virtual:")
-        ]
-        ph_vals = [_safe_float_watts(states_by_id.get(ps, {})) for ps in real_ph]
-        valid_ph = [v for v in ph_vals if v is not None]
-        actual_total_w = sum(valid_ph) if valid_ph else None
+        sum_channels = resolve_virtual_total_channels(
+            model.get("phase_sensors"),
+            model.get("parent_phase_sensors"),
+            model.get("virtual_phase_residuals"),
+        )
+        if sum_channels:
+            ph_vals = [_safe_float_watts(states_by_id.get(ps, {})) for ps in sum_channels]
+            actual_total_w = sum(ph_vals) if all(v is not None for v in ph_vals) else None
+        else:
+            actual_total_w = None
     else:
         actual_total_w = None
     unaccounted_w = round(actual_total_w - estimated_total_w, 1) if actual_total_w is not None else None

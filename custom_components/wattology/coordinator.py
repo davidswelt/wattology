@@ -43,7 +43,7 @@ from .core.audit import (
     parse_rate_from_llm_response,
 )
 from .core.backends import FitConfig, PowerEstimator
-from .core.model import estimate_current_room_power
+from .core.model import estimate_current_room_power, resolve_virtual_total_channels
 from .core.trends import build_long_term_trend, render_long_term_energy_svg
 from .ha_native import (
     BufferedModelStore,
@@ -736,6 +736,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tot = str(self.model.get("total_sensor") or "")
         if tot and not tot.startswith("virtual:"):
             tracked.add(tot)
+        elif tot.startswith("virtual:"):
+            for ch in resolve_virtual_total_channels(
+                self.model.get("phase_sensors"),
+                self.model.get("parent_phase_sensors"),
+                self.model.get("virtual_phase_residuals"),
+            ):
+                tracked.add(ch)
         for mc in self.model.get("metered_consumers") or []:
             eid = str(mc.get("entity_id") or "")
             if eid:
