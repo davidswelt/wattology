@@ -1154,8 +1154,15 @@ class TestHAComponent(unittest.TestCase):
             model = None
 
             def __init__(self, _hass: Any, _entry: Any) -> None:
+                self._hass = _hass
                 self.refresh_called = False
                 self.request_refresh_called = False
+
+            def async_shutdown_listeners(self) -> None:
+                pass
+
+            def create_background_task(self, coro: Any, _name: str) -> Any:
+                return self._hass.async_create_task(coro)
 
             async def async_load_persisted(self) -> bool:
                 return False
@@ -1356,6 +1363,43 @@ class TestHAComponent(unittest.TestCase):
                 sys.modules.pop("homeassistant.components.frontend", None)
             else:
                 sys.modules["homeassistant.components.frontend"] = prev_fe
+
+    def test_coordinator_shutdown_guard_and_cancellation_status(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        store = _FakeStore()
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="test_shutdown_guard", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=store)
+
+        # 1. Shutting down mid-fit prevents persisting model or leaking listeners
+        async def _fake_fit_then_shutdown(_fn: Any, *_args: Any) -> dict[str, Any]:
+            await coord.async_shutdown()
+            return {"total_sensor": "sensor.tot", "phase_sensors": [], "features": []}
+
+        coord._async_run_recorder_job = _fake_fit_then_shutdown  # type: ignore[method-assign]
+        asyncio.run(coord._async_update_data())
+        self.assertIsNone(store.saved)
+        self.assertIsNone(coord.model)
+        self.assertIsNone(coord._unsub_state_listener)
+
+        # 2. CancelledError during fit restores status instead of getting stuck in "learning"
+        coord2 = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord2.status = "ready"
+        coord2.model = {"total_sensor": "sensor.tot"}
+
+        async def _cancel_fit(_fn: Any, *_args: Any) -> dict[str, Any]:
+            raise asyncio.CancelledError()
+
+        coord2._async_run_recorder_job = _cancel_fit  # type: ignore[method-assign]
+
+        async def _run_cancel() -> None:
+            with self.assertRaises(asyncio.CancelledError):
+                await coord2._async_update_data()
+
+        asyncio.run(_run_cancel())
+        self.assertEqual(coord2.status, "ready")
 
 
 if __name__ == "__main__":

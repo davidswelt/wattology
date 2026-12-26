@@ -27,6 +27,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_register_settings_card_frontend(hass)
 
     coordinator = WattologyCoordinator(hass, entry)
+    entry.async_on_unload(coordinator.async_shutdown_listeners)
 
     # 1. Load persisted model immediately so sensors have values at boot without waiting.
     has_saved = await coordinator.async_load_persisted()
@@ -39,14 +40,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     #    never cancelled by Home Assistant's setup timeout on slower hardware.
     if not has_saved:
         if getattr(hass, "is_running", True):
-            hass.async_create_task(coordinator.async_request_refresh())
+            coordinator.create_background_task(
+                coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
+            )
         else:
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
             from homeassistant.core import callback
 
             @callback
             def _on_ha_started(_event: object) -> None:
-                hass.async_create_task(coordinator.async_request_refresh())
+                coordinator.create_background_task(
+                    coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
+                )
 
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
@@ -82,14 +87,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             needs_force = coordinator.model.get("_dashboard_version") != DASHBOARD_SCHEMA_VERSION
         await _sync_dashboard(force=needs_force)
 
-    hass.async_create_task(_sync_initial_dashboard())
+    coordinator.create_background_task(_sync_initial_dashboard(), f"{DOMAIN}_sync_dashboard")
 
     def _on_coord_topology_change() -> None:
         nonlocal last_sig
         new_sig = _topo_sig()
         if new_sig is not None and new_sig != last_sig:
             last_sig = new_sig
-            hass.async_create_task(_sync_dashboard(force=True))
+            coordinator.create_background_task(_sync_dashboard(force=True), f"{DOMAIN}_refresh_dashboard")
 
     entry.async_on_unload(coordinator.async_add_listener(_on_coord_topology_change))
 
@@ -100,10 +105,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Wattology config entry."""
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is not None:
-        coordinator.async_shutdown_listeners()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        if coordinator is not None:
+            if hasattr(coordinator, "async_shutdown"):
+                await coordinator.async_shutdown()
+            else:
+                coordinator.async_shutdown_listeners()
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unload_ok
 

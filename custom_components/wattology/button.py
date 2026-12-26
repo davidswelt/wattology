@@ -50,9 +50,9 @@ class RefitModelButton(ButtonEntity):
         self._attr_device_info = _device_info(entry_id)
 
     async def async_press(self) -> None:
-        if self.hass is not None and hasattr(self.hass, "async_create_task"):
-            self.hass.async_create_task(self._coordinator.async_request_refresh())
-        else:
+        if self._coordinator.create_background_task(
+            self._coordinator.async_request_refresh(), f"{DOMAIN}_manual_refit"
+        ) is None:
             await self._coordinator.async_request_refresh()
 
 
@@ -86,9 +86,9 @@ class RunEnergyAuditButton(ButtonEntity):
         return self._coordinator.get_ai_task_entity_id() is not None
 
     async def async_press(self) -> None:
-        if self.hass is not None and hasattr(self.hass, "async_create_task"):
-            self.hass.async_create_task(self._coordinator.async_run_audit())
-        else:
+        if self._coordinator.create_background_task(
+            self._coordinator.async_run_audit(), f"{DOMAIN}_manual_audit"
+        ) is None:
             await self._coordinator.async_run_audit()
 
 

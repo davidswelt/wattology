@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import datetime as dt
 import logging
 import time
@@ -101,6 +103,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_live_dispatch: float = 0.0
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
+        self._shutdown: bool = False
+        self._fit_lock: asyncio.Lock = asyncio.Lock()
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -328,75 +332,111 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return await self.hass.async_add_executor_job(_build_svg)
 
+    def create_background_task(self, coro: Any, name: str) -> Any:
+        """Spawn a task tied to the config entry lifecycle when supported by HA."""
+        entry_bg = getattr(self.entry, "async_create_background_task", None)
+        if callable(entry_bg) and self.hass is not None:
+            return entry_bg(self.hass, coro, name)
+        if self.hass is not None and hasattr(self.hass, "async_create_task"):
+            return self.hass.async_create_task(coro)
+        return None
+
+    async def async_shutdown(self) -> None:
+        """Mark coordinator shut down and cancel all timers/listeners."""
+        self._shutdown = True
+        self.async_shutdown_listeners()
+        parent_shutdown = getattr(super(), "async_shutdown", None)
+        if callable(parent_shutdown):
+            await parent_shutdown()
+
     async def _async_update_data(self) -> dict[str, Any]:
-        """Run a non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
-        self.status = "learning"
-        self.async_set_updated_data(self._build_payload())
+        """Run a serialized, non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
+        async with self._fit_lock:
+            if self._shutdown:
+                return self._build_payload()
+            prev_status = self.status
+            self.status = "learning"
+            self.async_set_updated_data(self._build_payload())
 
-        snapshot = snapshot_ha_context(self.hass)
-        cfg = self.build_fit_config()
-        prev_model = self.model if isinstance(self.model, dict) else {}
+            snapshot = snapshot_ha_context(self.hass)
+            cfg = self.build_fit_config()
+            model_snapshot = copy.deepcopy(self.model) if isinstance(self.model, dict) else None
 
-        def _fit_sync() -> dict[str, Any]:
-            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
-            buf = BufferedModelStore(self.model)
-            est = PowerEstimator(ha=ha, store=buf, log_cb=lambda m: _LOGGER.debug("%s", m))
-            return est.fit(cfg)
+            def _fit_sync() -> dict[str, Any]:
+                ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+                buf = BufferedModelStore(model_snapshot)
+                est = PowerEstimator(ha=ha, store=buf, log_cb=lambda m: _LOGGER.debug("%s", m))
+                return est.fit(cfg)
 
-        try:
-            new_model = await self._async_run_recorder_job(_fit_sync)
-        except ValueError as exc:
-            # Cold-start or sparse history: keep existing model (if any) and auto-retry later
-            self.last_error = str(exc)
-            self.status = "ready" if self.model is not None else "warming_up"
-            if self.model is None:
-                self._schedule_warmup_retry()
-            _LOGGER.info("Wattology waiting for more history: %s", exc)
-            return self._build_payload()
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.status = "error" if self.model is None else "ready"
-            _LOGGER.warning("Wattology refit failed: %s", exc)
-            return self._build_payload()
-
-        if self._unsub_warmup_retry is not None:
             try:
-                self._unsub_warmup_retry()
-            except Exception:
-                pass
-            self._unsub_warmup_retry = None
+                new_model = await self._async_run_recorder_job(_fit_sync)
+            except asyncio.CancelledError:
+                self.status = "ready" if self.model is not None else prev_status
+                raise
+            except ValueError as exc:
+                if self._shutdown:
+                    return self._build_payload()
+                # Cold-start or sparse history: keep existing model (if any) and auto-retry later
+                self.last_error = str(exc)
+                self.status = "ready" if self.model is not None else "warming_up"
+                if self.model is None:
+                    self._schedule_warmup_retry()
+                _LOGGER.info("Wattology waiting for more history: %s", exc)
+                return self._build_payload()
+            except Exception as exc:
+                if self._shutdown:
+                    return self._build_payload()
+                self.last_error = str(exc)
+                self.status = "error" if self.model is None else "ready"
+                _LOGGER.warning("Wattology refit failed: %s", exc)
+                return self._build_payload()
 
-        # Preserve persisted audit report, cached tariff rate, and dashboard version across refits
-        for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
-            if carry_key in prev_model and carry_key not in new_model:
-                new_model[carry_key] = prev_model[carry_key]
+            if self._shutdown:
+                return self._build_payload()
 
-        self.model = new_model
-        self.status = "ready"
-        self.last_error = None
-        self._live_rooms_cache = None
-        self._refresh_live_subscription()
-        # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
-        try:
-            tot_s = str(new_model.get("total_sensor") or "")
-            ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
-            lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
-            if lt is not None:
-                self.long_term_trend, self.long_term_svg = lt
-                self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
-                new_model["_long_term_trend"] = self.long_term_trend
-        except Exception as exc:
-            _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
+            if self._unsub_warmup_retry is not None:
+                try:
+                    self._unsub_warmup_retry()
+                except Exception:
+                    pass
+                self._unsub_warmup_retry = None
 
-        try:
-            await self._store.async_save(new_model)
-        except Exception as exc:
-            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
+            # Preserve latest persisted audit report, cached tariff rate, and dashboard version across refits
+            cur_model = self.model if isinstance(self.model, dict) else {}
+            for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
+                if carry_key in cur_model and carry_key not in new_model:
+                    new_model[carry_key] = cur_model[carry_key]
 
-        # Send a concise HA persistent notification summarizing what was learned
-        await self._async_notify_model_learned(new_model)
+            self.model = new_model
+            self.status = "ready"
+            self.last_error = None
+            self._live_rooms_cache = None
+            self._refresh_live_subscription()
+            # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
+            try:
+                tot_s = str(new_model.get("total_sensor") or "")
+                ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
+                lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
+                if not self._shutdown and lt is not None:
+                    self.long_term_trend, self.long_term_svg = lt
+                    self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                    new_model["_long_term_trend"] = self.long_term_trend
+            except Exception as exc:
+                _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
 
-        return self._build_payload()
+            if self._shutdown:
+                return self._build_payload()
+
+            try:
+                await self._store.async_save(new_model)
+            except Exception as exc:
+                _LOGGER.warning("Failed to persist Wattology model: %s", exc)
+
+            # Send a concise HA persistent notification summarizing what was learned
+            if not self._shutdown:
+                await self._async_notify_model_learned(new_model)
+
+            return self._build_payload()
 
     async def _async_notify_model_learned(self, model: dict[str, Any]) -> None:
         """Post a user-friendly HA notification summarizing recognized meters and learned loads."""
@@ -531,12 +571,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as exc:
                 _LOGGER.debug("LLM electricity rate lookup skipped: %s", exc)
 
+        audit_model_snapshot = copy.deepcopy(self.model)
+
         def _audit_sync() -> dict[str, Any]:
             ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
-            buf = BufferedModelStore(self.model)
+            buf = BufferedModelStore(audit_model_snapshot)
             est = PowerEstimator(ha=ha, store=buf)
             return est.run_audit(
-                model=self.model,
+                model=audit_model_snapshot,
                 hours=hours,
                 kwh_rate=kwh_rate,
                 rate_source=rate_source,
@@ -546,6 +588,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             audit = await self._async_run_recorder_job(_audit_sync)
+            if self._shutdown:
+                return None
             prompt = build_ai_audit_prompt(audit)
             ai_advice = ""
             if services is not None and hasattr(services, "async_call"):
@@ -568,6 +612,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if ai_advice:
                 audit["ai_advice"] = ai_advice
 
+            if self._shutdown:
+                return None
             self.last_audit = audit
             self.audit_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
             if isinstance(self.model, dict):
@@ -575,8 +621,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.model["_audit_updated_at"] = self.audit_updated_at
                 try:
                     await self._store.async_save(self.model)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("Could not persist audit result: %s", exc)
                 await self._async_notify_audit_complete(self.last_audit)
             return self.last_audit
         except Exception as exc:
@@ -657,6 +703,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def async_shutdown_listeners(self) -> None:
         """Clean up centralized state and timer listeners on unload."""
+        self._shutdown = True
         if self._unsub_state_listener is not None:
             self._unsub_state_listener()
             self._unsub_state_listener = None
@@ -673,7 +720,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _refresh_live_subscription(self) -> None:
-        if self.hass is None:
+        if self.hass is None or self._shutdown:
             return
         new_ids = self.get_tracked_entity_ids()
         if new_ids != self._tracked_ids or self._unsub_state_listener is None:
