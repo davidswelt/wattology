@@ -634,7 +634,11 @@ def _discover_topology_from_history(
                 rem_panel = [
                     i
                     for i in other_idxs
-                    if i not in chan_idxs and dev_map.get(active_ids[i], "") in panel_devs
+                    if i not in chan_idxs
+                    and i not in static_peak_idxs
+                    and i not in generation_idxs
+                    and float(np.mean(Y[:, i] < -25.0)) <= 0.05
+                    and dev_map.get(active_ids[i], "") in panel_devs
                 ]
                 if rem_panel:
                     # Route each panel sub-circuit to 1 or 2 parent phases via delta/level NNLS
@@ -709,18 +713,26 @@ def _discover_topology_from_history(
                             circ_eids = sorted(active_ids[i] for i in valid_circs)
                             eid_to_idx = {active_ids[i]: i for i in valid_circs}
                             v_residuals: dict[str, dict[str, Any]] = {}
-                            for p_idx, p_eid in zip(chan_idxs, chan_eids):
-                                v_name = f"virtual:unmonitored_{_channel_short_label(p_eid)}"
+                            out_phase_sensors: list[str] = list(circ_eids)
+                            short_labels = [_channel_short_label(p) for p in chan_eids]
+                            use_full_slug = len(set(short_labels)) < len(short_labels)
+                            for p_idx, p_eid, s_lbl in zip(chan_idxs, chan_eids, short_labels):
                                 sub_map = {
                                     c_eid: round(circ_weights[eid_to_idx[c_eid]][p_idx], 4)
                                     for c_eid in circ_eids
                                     if circ_weights[eid_to_idx[c_eid]].get(p_idx, 0.0) > 0.0
                                 }
-                                v_residuals[v_name] = {"parent": p_eid, "subtract": sub_map}
+                                if sub_map:
+                                    p_tag = p_eid.split(".", 1)[-1] if use_full_slug else s_lbl
+                                    v_name = f"virtual:unmonitored_{p_tag}"
+                                    v_residuals[v_name] = {"parent": p_eid, "subtract": sub_map}
+                                    out_phase_sensors.append(v_name)
+                                else:
+                                    out_phase_sensors.append(p_eid)
                             return {
                                 "topology": "hybrid",
                                 "total_sensor": t_eid,
-                                "phase_sensors": circ_eids + list(v_residuals.keys()),
+                                "phase_sensors": out_phase_sensors,
                                 "parent_phase_sensors": chan_eids,
                                 "monitored_circuits": circ_eids,
                                 "virtual_phase_residuals": v_residuals,
@@ -763,10 +775,17 @@ def _discover_topology_from_history(
         # Partial-panel per-circuit monitor (e.g. Emporia Vue without Balance sensor
         # or AMPds2 without UNE): >= 4 non-overlapping circuits covering >= 50% of T
         # with sum(circuits) <= T. Synthesize `virtual:unmonitored = max(0, T - sum)`.
-        if len(other_idxs) >= 4:
-            X_part = np.hstack([np.ones((n_samples, 1), dtype=float), Y[:, other_idxs]])
+        load_other = [
+            i
+            for i in other_idxs
+            if i not in static_peak_idxs
+            and i not in generation_idxs
+            and float(np.mean(Y[:, i] < -25.0)) <= 0.05
+        ]
+        if len(load_other) >= 4:
+            X_part = np.hstack([np.ones((n_samples, 1), dtype=float), Y[:, load_other]])
             w_part = solve_nnls(X_part, t_y, ridge=1e-4, has_intercept=True)
-            sel = [other_idxs[k] for k, wk in enumerate(w_part[1:]) if 0.70 <= wk <= 1.30]
+            sel = [load_other[k] for k, wk in enumerate(w_part[1:]) if 0.70 <= wk <= 1.30]
             # Expand any nested sub-panel inside sel so circuits are never double-counted
             if len(sel) >= 2:
                 used_p = {t_idx, *sel}
@@ -774,7 +793,7 @@ def _discover_topology_from_history(
                     expanded = False
                     new_sel: list[int] = []
                     for c in sel:
-                        rem = [i for i in other_idxs if i not in used_p]
+                        rem = [i for i in load_other if i not in used_p]
                         sub_found: list[int] | None = None
                         if len(rem) >= 2:
                             w_sub = solve_nnls(Y[:, rem], Y[:, c], ridge=1e-4, has_intercept=False)
@@ -849,17 +868,26 @@ def _discover_topology_from_history(
 
     # 4. No single dominating total sensor: check multi-channel device_id groups
     #    (e.g. 2-phase/3-phase/per-circuit meter with no separate total entity).
+    #    Exclude static peak demand and solar/generation sensors consistently with Step 3.
+    excl_group_idxs = static_peak_idxs | generation_idxs
     best_group: tuple[float, float, list[int]] | None = None
     for did, idxs in by_dev.items():
-        grp = [active_ids.index(e) for e in (active_ids[i] for i in range(n_sensors)) if dev_map.get(e, "") == did]
+        grp = [
+            i for i in range(n_sensors)
+            if dev_map.get(active_ids[i], "") == did and i not in excl_group_idxs
+        ]
         if len(grp) < 2:
             continue
         grp_sum = Y[:, grp].sum(axis=1)
-        ext = [i for i in range(n_sensors) if i not in set(grp)]
+        ext = [i for i in range(n_sensors) if i not in set(grp) and i not in excl_group_idxs]
         if ext:
             ext_max = np.max(Y[:, ext], axis=1)
             tol = np.maximum(20.0, 0.05 * np.maximum(np.abs(grp_sum), np.abs(ext_max)))
-            dom = float(np.mean(grp_sum >= ext_max - tol))
+            pos_mask = grp_sum >= -5.0
+            if int(np.sum(pos_mask)) >= max(5, int(0.5 * n_samples)):
+                dom = float(np.mean(grp_sum[pos_mask] >= ext_max[pos_mask] - tol[pos_mask]))
+            else:
+                dom = float(np.mean(grp_sum >= ext_max - tol))
         else:
             dom = 1.0
         frac_gt_5 = float(np.mean(np.abs(grp_sum) > 5.0))

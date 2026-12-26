@@ -296,6 +296,61 @@ class TestBackends(unittest.TestCase):
         audit = est.run_audit(model=model, hours=48.0, kwh_rate=0.20, now=t0 + dt.timedelta(hours=n))
         self.assertGreater(audit["summary"]["total_kwh_month"], 500.0)
 
+    def test_short_history_hybrid_circuit_pruning_restores_parent_phase(self) -> None:
+        """When a short-history sub-circuit on a hybrid panel is pruned, its parent AC
+        phase must be restored to phase_sensors (not silently deleted)."""
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        n = 120
+        ts_iso = [(t0 + dt.timedelta(minutes=10 * i)).isoformat() for i in range(n)]
+        x_k = np.array([1.0 if (i % 10) < 4 else 0.0 for i in range(n)], dtype=float)
+        ph_a = 200.0 + 100.0 * x_k
+        ph_b = np.full(n, 150.0)
+        tot = ph_a + ph_b
+        circ_short = np.full(n, 50.0)
+
+        def _rows(vals: np.ndarray, start_idx: int = 0, is_dev: bool = False) -> list[dict[str, Any]]:
+            return [
+                {
+                    "state": ("on" if vals[i] > 0.5 else "off") if is_dev else f"{float(vals[i]):.1f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {} if is_dev else {"unit_of_measurement": "W"},
+                }
+                for i in range(start_idx, len(vals))
+            ]
+
+        states = [
+            {"entity_id": "sensor.tot", "state": "350", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_a", "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_b", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.circ_new", "state": "50", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.k", "state": "off", "attributes": {}},
+        ]
+        hist = {
+            "sensor.tot": _rows(tot, 0),
+            "sensor.ph_a": _rows(ph_a, 0),
+            "sensor.ph_b": _rows(ph_b, 0),
+            "sensor.circ_new": _rows(circ_short, 105),  # >85% loss -> pruned!
+            "light.k": _rows(x_k, 0, is_dev=True),
+        }
+        ha = FakeHAInterface(states, {"light.k": "Kitchen"}, {}, hist)
+        m = pe.PowerEstimator(ha=ha, store=pe.MemoryModelStore()).fit(
+            pe.FitConfig(
+                total_sensor="sensor.tot",
+                phase_sensors="sensor.ph_a,sensor.ph_b",
+                circuit_sensors={"sensor.circ_new": ["sensor.ph_a"]},
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=10 * n),
+        )
+        self.assertNotIn("sensor.circ_new", m["phase_sensors"])
+        self.assertIn("sensor.ph_a", m["phase_sensors"])
+        self.assertIn("sensor.ph_b", m["phase_sensors"])
+        self.assertEqual(m["meter_topology"]["phase_sensors"], m["phase_sensors"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -775,6 +775,50 @@ class TestPowerTopology(unittest.TestCase):
             {"sensor.panel_base", "sensor.panel_hvac", "sensor.panel_micro", "sensor.panel_kettle"},
         )
 
+    def test_step4_no_total_device_group_excludes_peak_and_solar(self) -> None:
+        """Multi-phase device without a separate total sensor must exclude static monthly
+        peak demand and solar PV generation sensors from both the group and dominance."""
+        rng = np.random.default_rng(101)
+        n = 90
+        t0 = dt.datetime(2026, 12, 24, 8, 0, tzinfo=dt.timezone.utc)
+        l1 = 300.0 + 400.0 * (rng.random(n) < 0.4)
+        l2 = 250.0 + 300.0 * (rng.random(n) < 0.3)
+        l3 = 200.0 + 200.0 * (rng.random(n) < 0.3)
+        peak_month = np.full(n, 6040.0)
+        pv = 3500.0 * (rng.random(n) < 0.5)
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(minutes=5 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        states = [
+            {"entity_id": "sensor.p1_l1_w", "state": "300", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.p1_l2_w", "state": "250", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.p1_l3_w", "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.p1_maand_piek", "state": "6040", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.pv_power", "state": "3500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ]
+        dev_map = {
+            "sensor.p1_l1_w": "dev_p1",
+            "sensor.p1_l2_w": "dev_p1",
+            "sensor.p1_l3_w": "dev_p1",
+            "sensor.p1_maand_piek": "dev_p1",
+            "sensor.pv_power": "dev_pv",
+        }
+        hist = {
+            "sensor.p1_l1_w": _rows(l1),
+            "sensor.p1_l2_w": _rows(l2),
+            "sensor.p1_l3_w": _rows(l3),
+            "sensor.p1_maand_piek": _rows(peak_month),
+            "sensor.pv_power": _rows(pv),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "3-phase")
+        self.assertEqual(topo["total_sensor"], "virtual:sum_of_phases")
+        self.assertEqual(topo["phase_sensors"], ["sensor.p1_l1_w", "sensor.p1_l2_w", "sensor.p1_l3_w"])
+
 
 if __name__ == "__main__":
     unittest.main()
