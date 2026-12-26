@@ -27,6 +27,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_register_settings_card_frontend(hass)
 
     coordinator = WattologyCoordinator(hass, entry)
+    entry.async_on_unload(coordinator.async_shutdown_listeners)
 
     # 1. Load persisted model immediately so sensors have values at boot without waiting.
     has_saved = await coordinator.async_load_persisted()
@@ -39,55 +40,61 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     #    never cancelled by Home Assistant's setup timeout on slower hardware.
     if not has_saved:
         if getattr(hass, "is_running", True):
-            hass.async_create_task(coordinator.async_request_refresh())
+            coordinator.create_background_task(
+                coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
+            )
         else:
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
             from homeassistant.core import callback
 
             @callback
             def _on_ha_started(_event: object) -> None:
-                hass.async_create_task(coordinator.async_request_refresh())
+                coordinator.create_background_task(
+                    coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
+                )
 
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
             )
 
     # 3. Auto-create the sidebar Wattology dashboard once entities are registered,
-    #    and refresh it automatically if a subsequent refit changes meter topology/phases.
-    def _topo_sig() -> tuple[str, tuple[str, ...]] | None:
+    #    and refresh it automatically if a subsequent refit changes meter topology/total/phases.
+    def _topo_sig() -> tuple[str, str, tuple[str, ...]] | None:
         m = coordinator.model
         if not m:
             return None
         topo = str((m.get("meter_topology") or {}).get("topology") or "")
+        total = str(m.get("total_sensor") or "")
         phases = tuple(str(p) for p in (m.get("phase_sensors") or []))
-        return (topo, phases)
+        return (topo, total, phases)
 
     last_sig = _topo_sig()
+
+    async def _sync_dashboard(*, force: bool) -> None:
+        ok = await async_ensure_wattology_dashboard(
+            hass, coordinator, entry.entry_id, force_update=force
+        )
+        if ok and isinstance(coordinator.model, dict) and force:
+            coordinator.model["_dashboard_version"] = DASHBOARD_SCHEMA_VERSION
+            try:
+                await coordinator.async_save_model()
+            except Exception as exc:
+                _LOGGER.debug("Could not persist _dashboard_version: %s", exc)
 
     async def _sync_initial_dashboard() -> None:
         needs_force = True
         if isinstance(coordinator.model, dict):
             needs_force = coordinator.model.get("_dashboard_version") != DASHBOARD_SCHEMA_VERSION
-        ok = await async_ensure_wattology_dashboard(
-            hass, coordinator, entry.entry_id, force_update=needs_force
-        )
-        if ok and isinstance(coordinator.model, dict) and needs_force:
-            coordinator.model["_dashboard_version"] = DASHBOARD_SCHEMA_VERSION
-            try:
-                await coordinator.async_save_model()
-            except Exception:
-                pass
+        await _sync_dashboard(force=needs_force)
 
-    hass.async_create_task(_sync_initial_dashboard())
+    coordinator.create_background_task(_sync_initial_dashboard(), f"{DOMAIN}_sync_dashboard")
 
     def _on_coord_topology_change() -> None:
         nonlocal last_sig
         new_sig = _topo_sig()
         if new_sig is not None and new_sig != last_sig:
             last_sig = new_sig
-            hass.async_create_task(
-                async_ensure_wattology_dashboard(hass, coordinator, entry.entry_id, force_update=True)
-            )
+            coordinator.create_background_task(_sync_dashboard(force=True), f"{DOMAIN}_refresh_dashboard")
 
     entry.async_on_unload(coordinator.async_add_listener(_on_coord_topology_change))
 
@@ -98,10 +105,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a Wattology config entry."""
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if coordinator is not None:
-        coordinator.async_shutdown_listeners()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        if coordinator is not None:
+            if hasattr(coordinator, "async_shutdown"):
+                await coordinator.async_shutdown()
+            else:
+                coordinator.async_shutdown_listeners()
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     return unload_ok
 
@@ -109,7 +119,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Clean up persisted model storage, auto-created dashboard, and Lovelace resource on uninstall."""
     from .const import DASHBOARD_URL_PATH, SETTINGS_CARD_URL
+    from .dashboard import _remove_tracked_extra_js_urls
     from .ha_native import create_ha_store
+
+    _remove_tracked_extra_js_urls(hass)
 
     try:
         store = create_ha_store(hass, entry.entry_id)
@@ -126,6 +139,8 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             else getattr(lovelace_data, "resources", None)
         )
         if resources is not None and hasattr(resources, "async_delete_item") and hasattr(resources, "async_items"):
+            if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
+                await resources.async_load()
             for item in list(resources.async_items()):
                 if str(item.get("url") or "").startswith(SETTINGS_CARD_URL):
                     await resources.async_delete_item(item["id"])
@@ -136,7 +151,19 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
             else getattr(lovelace_data, "dashboards", None)
         )
         if dashboards is not None and DASHBOARD_URL_PATH in dashboards:
-            dashboards.pop(DASHBOARD_URL_PATH, None)
+            popped = dashboards.pop(DASHBOARD_URL_PATH, None)
+            if popped is not None and hasattr(popped, "async_delete"):
+                try:
+                    await popped.async_delete()
+                except Exception:
+                    pass
+        try:
+            from homeassistant.components import frontend
+
+            if hasattr(frontend, "async_remove_panel"):
+                frontend.async_remove_panel(hass, DASHBOARD_URL_PATH)
+        except Exception:
+            pass
         from homeassistant.components.lovelace.const import CONF_URL_PATH
         from homeassistant.components.lovelace.dashboard import DashboardsCollection
 

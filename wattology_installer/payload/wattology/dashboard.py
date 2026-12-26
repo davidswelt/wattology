@@ -451,15 +451,79 @@ def build_wattology_dashboard_config(
     }
 
 
+def _remove_tracked_extra_js_urls(hass: Any) -> None:
+    """Remove any previously registered Wattology extra_js_url entries."""
+    prev_urls = hass.data.pop(f"{DOMAIN}_extra_js_urls", None)
+    if not prev_urls:
+        return
+    try:
+        from homeassistant.components.frontend import remove_extra_js_url
+
+        for url in list(prev_urls):
+            try:
+                remove_extra_js_url(hass, url)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+async def _async_register_storage_resource(hass: Any, versioned_url: str) -> bool:
+    """Create or update a single Lovelace storage resource for `wattology-settings-card.js`."""
+    lovelace_data = hass.data.get("lovelace")
+    if lovelace_data is None:
+        return False
+    resources = (
+        lovelace_data.get("resources")
+        if isinstance(lovelace_data, dict)
+        else getattr(lovelace_data, "resources", None)
+    )
+    if (
+        resources is None
+        or not hasattr(resources, "async_items")
+        or not hasattr(resources, "async_create_item")
+    ):
+        return False
+    if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
+        await resources.async_load()
+    matches = [
+        r
+        for r in list(resources.async_items())
+        if str(r.get("url") or "").startswith(SETTINGS_CARD_URL)
+    ]
+    if not matches:
+        await resources.async_create_item({"res_type": "module", "url": versioned_url})
+    else:
+        primary = matches[0]
+        if primary.get("url") != versioned_url and hasattr(resources, "async_update_item"):
+            await resources.async_update_item(
+                primary["id"], {"res_type": "module", "url": versioned_url}
+            )
+        # Prune any duplicate storage resource entries
+        if hasattr(resources, "async_delete_item"):
+            for dup in matches[1:]:
+                await resources.async_delete_item(dup["id"])
+    return True
+
+
+def _stat_frontend_js(js_path: Path) -> tuple[bool, int]:
+    """Check existence and mtime of the frontend JS file (run on executor thread)."""
+    try:
+        st = js_path.stat()
+        return True, int(st.st_mtime)
+    except OSError:
+        return False, 0
+
+
 async def async_register_settings_card_frontend(hass: Any) -> bool:
     """Serve `wattology-settings-card.js` statically and register it as a Lovelace module resource."""
-    js_path = Path(__file__).resolve().parent / "frontend" / "wattology-settings-card.js"
-    if not js_path.exists():
+    js_path = Path(__file__).parent / "frontend" / "wattology-settings-card.js"
+    if hasattr(hass, "async_add_executor_job"):
+        exists, js_mtime = await hass.async_add_executor_job(_stat_frontend_js, js_path)
+    else:
+        exists, js_mtime = _stat_frontend_js(js_path)
+    if not exists:
         return False
-    try:
-        js_mtime = int(js_path.stat().st_mtime)
-    except OSError:
-        js_mtime = 0
     versioned_url = f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}-{INTEGRATION_VERSION}-{js_mtime}"
     try:
         if not hass.data.get(f"{DOMAIN}_static_registered"):
@@ -476,53 +540,47 @@ async def async_register_settings_card_frontend(hass: Any) -> bool:
             hass.data[f"{DOMAIN}_static_registered"] = True
 
         # Register as an official Lovelace storage resource (awaited by Lovelace before
-        # rendering custom cards, eliminating race-condition "Configuration error" on reload).
-        # YAML-mode Lovelace uses ResourceYAMLCollection (no async_create_item), so fall back
-        # to add_extra_js_url when storage-mode resource mutations are unavailable.
+        # rendering custom cards, eliminating race-condition "Custom element doesn't exist").
         registered_storage = False
-        lovelace_data = hass.data.get("lovelace")
-        resources = (
-            lovelace_data.get("resources")
-            if isinstance(lovelace_data, dict)
-            else getattr(lovelace_data, "resources", None)
-        )
-        if (
-            resources is not None
-            and hasattr(resources, "async_items")
-            and hasattr(resources, "async_create_item")
-        ):
-            try:
-                if hasattr(resources, "loaded") and not resources.loaded and hasattr(resources, "async_load"):
-                    await resources.async_load()
-                existing = next(
-                    (
-                        r
-                        for r in resources.async_items()
-                        if str(r.get("url") or "").startswith(SETTINGS_CARD_URL)
-                    ),
-                    None,
-                )
-                if existing is None:
-                    await resources.async_create_item({"res_type": "module", "url": versioned_url})
-                elif existing.get("url") != versioned_url and hasattr(resources, "async_update_item"):
-                    await resources.async_update_item(
-                        existing["id"], {"res_type": "module", "url": versioned_url}
-                    )
-                registered_storage = True
-            except Exception as exc:
-                _LOGGER.debug("Lovelace storage resource registration failed, falling back to extra JS: %s", exc)
-
-        # Always also register via add_extra_js_url so the module is loaded on every
-        # frontend boot (both storage-mode and YAML-mode Lovelace). `customElements.get`
-        # inside the module guarantees safe idempotency if loaded via both paths.
         try:
-            from homeassistant.components.frontend import add_extra_js_url
-
-            add_extra_js_url(hass, versioned_url)
+            registered_storage = await _async_register_storage_resource(hass, versioned_url)
         except Exception as exc:
-            if not registered_storage:
-                raise
-            _LOGGER.debug("add_extra_js_url skipped (storage resource active): %s", exc)
+            _LOGGER.debug("Lovelace storage resource registration failed, falling back to extra JS: %s", exc)
+
+        if registered_storage:
+            # Remove any stale extra_js_url entries so Lovelace deterministically awaits storage
+            _remove_tracked_extra_js_urls(hass)
+        else:
+            # Fallback for YAML-mode Lovelace or when Lovelace hasn't initialized yet
+            _remove_tracked_extra_js_urls(hass)
+            try:
+                from homeassistant.components.frontend import add_extra_js_url
+
+                add_extra_js_url(hass, versioned_url)
+                hass.data.setdefault(f"{DOMAIN}_extra_js_urls", []).append(versioned_url)
+            except Exception as exc:
+                _LOGGER.debug("add_extra_js_url unavailable: %s", exc)
+
+            # If Lovelace was not ready yet during boot, retry storage registration once HA starts
+            if hass.data.get("lovelace") is None and hasattr(hass, "bus") and hasattr(hass.bus, "async_listen_once"):
+                try:
+                    from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+                    from homeassistant.core import callback
+
+                    @callback
+                    def _retry_on_started(_event: object) -> None:
+                        async def _do_retry() -> None:
+                            try:
+                                if await _async_register_storage_resource(hass, versioned_url):
+                                    _remove_tracked_extra_js_urls(hass)
+                            except Exception as retry_exc:
+                                _LOGGER.debug("Deferred Lovelace storage registration skipped: %s", retry_exc)
+
+                        hass.async_create_task(_do_retry())
+
+                    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _retry_on_started)
+                except Exception:
+                    pass
 
         _LOGGER.info("Registered Wattology Settings card resource at %s", versioned_url)
         return True

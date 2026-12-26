@@ -260,26 +260,49 @@ class WattologySettingsCard extends HTMLElement {
     }, 3000);
   }
 
-  async _resetTopology() {
+  async _resetTopology(apply = true) {
     if (!this._hass || this._saving) return;
+    const prevUpdated = this._data?.topology?.updated_at || null;
+    this._error = null;
     this._saving = true;
     this._render();
     try {
       const res = await this._hass.callWS({
         type: "wattology/reset_topology",
-        apply: true,
+        apply: Boolean(apply),
       });
-      this._data = res;
-      this._topoDraft = this._makeTopoDraft(res.options);
       this._saving = false;
+      const detObj = res.detected || {};
+      if (apply) {
+        this._data = res;
+        this._topoDraft = this._makeTopoDraft(res.options);
+      } else {
+        this._topoDraft = this._makeTopoDraft({
+          ...(this._topoDraft || res.options || {}),
+          total_sensor: detObj.total_sensor || "",
+          phase_sensors: detObj.phase_sensors || [],
+          circuit_sensors: detObj.circuit_sensors || {},
+          metered_sensors: detObj.metered_sensors || [],
+        });
+      }
       const nPh = this._topoDraft.phase_sensors.length;
       const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
-      const det = res.detected?.total_sensor || res.options.total_sensor || "auto";
-      this._showToast(
-        `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
-          nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
-        }).`
-      );
+      const det = detObj.total_sensor || res.options?.total_sensor || "auto";
+      if (apply && res.refit_started) {
+        this._relearning = true;
+        this._showToast(
+          `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
+            nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
+          }) — re-learning loads in background…`
+        );
+        this._startRelearnPoll(prevUpdated);
+      } else {
+        this._showToast(
+          `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
+            nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
+          })${apply ? "." : " — click Save to apply."}`
+        );
+      }
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -289,6 +312,8 @@ class WattologySettingsCard extends HTMLElement {
 
   async _saveTopology() {
     if (!this._hass || this._saving || !this._topoDraft) return;
+    const prevUpdated = this._data?.topology?.updated_at || null;
+    this._error = null;
     this._saving = true;
     this._render();
     try {
@@ -306,7 +331,13 @@ class WattologySettingsCard extends HTMLElement {
       this._saving = false;
       this._screen = "main";
       this._openDropdown = null;
-      this._showToast("Saved Energy Sensors & Settings (device overrides preserved).");
+      if (res.refit_started) {
+        this._relearning = true;
+        this._showToast("Saved Energy Sensors & Settings — re-learning loads in background…");
+        this._startRelearnPoll(prevUpdated);
+      } else {
+        this._showToast("Saved Energy Sensors & Settings (device overrides preserved).");
+      }
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -716,6 +747,15 @@ class WattologySettingsCard extends HTMLElement {
 
     if (this._loading) {
       root.innerHTML = `${styles}<div class="wrap"><div class="card"><div class="body"><div class="muted">Loading Wattology settings…</div></div></div></div>`;
+      return;
+    }
+
+    if (!this._data) {
+      root.innerHTML = `${styles}<div class="wrap"><div class="card"><div class="body" style="gap:12px">
+        <div class="banner banner-err"><span>${this._esc(this._error || "Unable to load Wattology settings.")}</span></div>
+        <div><button type="button" id="retry-load" class="btn-secondary">Retry</button></div>
+      </div></div></div>`;
+      root.getElementById("retry-load")?.addEventListener("click", () => this._fetchConfig());
       return;
     }
 
@@ -1266,6 +1306,7 @@ class WattologySettingsCard extends HTMLElement {
   _bindMainEvents() {
     const root = this.shadowRoot;
     root.getElementById("open-topo")?.addEventListener("click", () => {
+      if (!this._topoDraft) return;
       this._screen = "topology";
       this._openDropdown = null;
       this._render();
@@ -1361,7 +1402,7 @@ class WattologySettingsCard extends HTMLElement {
     };
     root.getElementById("back-main")?.addEventListener("click", goBack);
     root.getElementById("cancel-topo")?.addEventListener("click", goBack);
-    root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology());
+    root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology(false));
     root.getElementById("save-topo")?.addEventListener("click", () => {
       const r = Number(root.getElementById("inp-rate")?.value);
       if (!isNaN(r)) this._topoDraft.kwh_rate = r;
@@ -1592,9 +1633,7 @@ const WATTOLOGY_TABLE_STYLES = `
     color: var(--secondary-text-color);
   }
   .grp-btn {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 5px;
+    display: inline;
     padding: 0;
     margin: 0;
     border: none;
@@ -1606,14 +1645,14 @@ const WATTOLOGY_TABLE_STYLES = `
   }
   .grp-btn:hover .grp-lbl { text-decoration: underline dotted; }
   .chev {
-    display: inline-block;
-    width: 11px;
+    display: inline;
+    margin-left: 4px;
     color: var(--secondary-text-color);
     font-size: 12px;
+    white-space: nowrap;
   }
   .grp-details {
     margin-top: 4px;
-    padding-left: 16px;
     font-size: 12.5px;
     line-height: 1.45;
     color: var(--secondary-text-color);
@@ -1633,6 +1672,15 @@ function _wattologyEsc(s) {
     .replace(/"/g, "&quot;");
 }
 
+function _wattologyDetailsAddInfo(name, details) {
+  const d = String(details || "").trim();
+  if (!d) return false;
+  const nLow = String(name || "").toLowerCase();
+  const parts = d.split(",").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return false;
+  return !parts.every((p) => nLow.includes(p.toLowerCase()));
+}
+
 /* Stateful Top Consumers table card — preserves expanded group details across live updates. */
 class WattologyTopConsumersCard extends HTMLElement {
   constructor() {
@@ -1642,11 +1690,15 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._config = {};
     this._expanded = new Set();
     this._lastSig = null;
+    this._lastStateRef = undefined;
+    this._lastAreasRef = undefined;
   }
 
   setConfig(config) {
     this._config = config || {};
     this._lastSig = null;
+    this._lastStateRef = undefined;
+    this._lastAreasRef = undefined;
     this._render();
   }
 
@@ -1654,6 +1706,12 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._hass = hass;
     const eid = this._config.entity;
     const st = eid && hass && hass.states ? hass.states[eid] : null;
+    const areas = hass ? hass.areas : null;
+    if (st === this._lastStateRef && areas === this._lastAreasRef) {
+      return;
+    }
+    this._lastStateRef = st;
+    this._lastAreasRef = areas;
     const items = (st && st.attributes && Array.isArray(st.attributes.top_consumers))
       ? st.attributes.top_consumers
       : [];
@@ -1693,11 +1751,9 @@ class WattologyTopConsumersCard extends HTMLElement {
         ? `${watts}&nbsp;W&nbsp;<a class="ext" href="/history?entity_id=${encodeURIComponent(cEid)}" title="View history">↗</a>`
         : `${watts}&nbsp;W`;
 
-      const nameCell = details
-        ? `<button type="button" class="grp-btn" data-grp-key="${_wattologyEsc(key)}" title="${_wattologyEsc(details)}" aria-expanded="${isOpen ? "true" : "false"}">
-             <span class="chev">${isOpen ? "▾" : "▸"}</span>
-             <span class="grp-lbl">${_wattologyEsc(name)}</span>
-           </button>
+      const isExpandable = _wattologyDetailsAddInfo(name, details);
+      const nameCell = isExpandable
+        ? `<button type="button" class="grp-btn" data-grp-key="${_wattologyEsc(key)}" title="${_wattologyEsc(details)}" aria-expanded="${isOpen ? "true" : "false"}"><span class="grp-lbl">${_wattologyEsc(name)}</span><span class="chev">${isOpen ? "▾" : "▸"}</span></button>
            ${isOpen ? `<div class="grp-details">${_wattologyEsc(details)}</div>` : ""}`
         : `<span>${_wattologyEsc(name)}</span>`;
 
@@ -1750,11 +1806,17 @@ class WattologyRoomsCard extends HTMLElement {
     this._hass = null;
     this._config = {};
     this._lastSig = null;
+    this._trackedRefs = null;
+    this._lastAreasRef = undefined;
+    this._lastFullScanTs = 0;
   }
 
   setConfig(config) {
     this._config = config || {};
     this._lastSig = null;
+    this._trackedRefs = null;
+    this._lastAreasRef = undefined;
+    this._lastFullScanTs = 0;
     this._render();
   }
 
@@ -1856,7 +1918,45 @@ class WattologyRoomsCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    const states = hass && hass.states ? hass.states : null;
+    const areas = hass ? hass.areas : null;
+    const now = Date.now();
+    // Fast O(|tracked|) reference-identity short-circuit to avoid scanning all HA entities on every tick.
+    if (
+      states &&
+      this._trackedRefs &&
+      areas === this._lastAreasRef &&
+      now - this._lastFullScanTs < 30000
+    ) {
+      let changed = false;
+      for (const [eid, prevRef] of this._trackedRefs) {
+        if (states[eid] !== prevRef) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+    }
+
     const data = this._collectData();
+    if (states) {
+      const refs = new Map();
+      for (const [eid, st] of Object.entries(states)) {
+        if (
+          eid.startsWith("light.") ||
+          (st && st.attributes && (st.attributes.wattology_role === "room_power" || st.attributes.wattology_role === "room_energy"))
+        ) {
+          refs.set(eid, st);
+        }
+      }
+      for (const cfgKey of ["baseline_power", "baseline_energy", "estimated_total", "status_entity"]) {
+        const cid = this._config[cfgKey];
+        if (cid) refs.set(cid, states[cid]);
+      }
+      this._trackedRefs = refs;
+      this._lastAreasRef = areas;
+      this._lastFullScanTs = now;
+    }
     const sig = JSON.stringify(data);
     if (sig !== this._lastSig) {
       this._lastSig = sig;

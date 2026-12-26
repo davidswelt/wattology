@@ -1,5 +1,5 @@
 name: Wattology Installer
-version: "0.1.11"
+version: "0.1.12"
 slug: wattology_installer
 description: Installs and updates the Wattology custom integration in Home Assistant.
 url: https://github.com/davidswelt/wattology

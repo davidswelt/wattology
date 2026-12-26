@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import datetime as dt
 import logging
+import math
 import time
 from typing import Any, Callable
 
@@ -43,7 +46,15 @@ from .core.audit import (
     parse_rate_from_llm_response,
 )
 from .core.backends import FitConfig, PowerEstimator
-from .core.model import estimate_current_room_power
+from .core.model import (
+    AI_GROUP_NAMES_PROMPT_VERSION,
+    GROUP_NAME_MAX_CHARS,
+    build_group_naming_prompt,
+    estimate_current_room_power,
+    group_members_signature,
+    parse_group_naming_response,
+    resolve_virtual_total_channels,
+)
 from .core.trends import build_long_term_trend, render_long_term_energy_svg
 from .ha_native import (
     BufferedModelStore,
@@ -101,6 +112,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_live_dispatch: float = 0.0
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
+        self._shutdown: bool = False
+        self._fit_lock: asyncio.Lock = asyncio.Lock()
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -155,10 +168,39 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             domains_str = str(raw_domains or DEFAULT_DOMAINS)
 
         raw_ov = self._get_opt(CONF_DEVICE_OVERRIDES, {}) or {}
-        clean_ov = (
-            {str(k): float(v) for k, v in raw_ov.items() if v is not None and float(v) >= 0.0}
-            if isinstance(raw_ov, dict)
-            else {}
+        clean_ov: dict[str, float] = {}
+        if isinstance(raw_ov, dict):
+            for k, v in raw_ov.items():
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv >= 0.0:
+                    clean_ov[str(k)] = fv
+
+        def _safe_pos_float(raw: Any, default: float, lo: float, hi: float) -> float:
+            try:
+                val = float(raw)
+                if not math.isfinite(val) or val <= 0.0:
+                    return float(default)
+                return max(lo, min(val, hi))
+            except (TypeError, ValueError):
+                return float(default)
+
+        hours_val = _safe_pos_float(self._get_opt(CONF_HOURS, DEFAULT_HOURS), DEFAULT_HOURS, 1.0, 2160.0)
+        half_life_val = _safe_pos_float(
+            self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS),
+            DEFAULT_HALF_LIFE_HOURS,
+            1.0,
+            2160.0,
+        )
+        dimmer_gamma_val = _safe_pos_float(
+            self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA),
+            DEFAULT_DIMMER_GAMMA,
+            0.1,
+            5.0,
         )
 
         raw_circuits = self._get_opt(CONF_CIRCUIT_SENSORS, None)
@@ -184,10 +226,10 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             phase_sensors=phase_str,
             circuit_sensors=clean_circuits,
             metered_sensors=metered_str,
-            hours=DEFAULT_HOURS,
+            hours=hours_val,
             domains=domains_str,
-            half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
-            dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
+            half_life_hours=half_life_val,
+            dimmer_gamma=dimmer_gamma_val,
             regression="delta",
             device_overrides=clean_ov or None,
         )
@@ -216,6 +258,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.status = "ready"
             self._refresh_live_subscription()
             self.data = self._build_payload()
+            self._maybe_schedule_group_naming_backfill()
             return True
         self.status = "warming_up"
         self.data = self._build_payload()
@@ -277,21 +320,34 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
 
-        # 1. Recorder DB query runs strictly on the recorder executor
+        # 1. Recorder DB query runs strictly on the recorder executor.
+        #    `fetch_monthly_long_term_stats` requests HA unit conversion to W / kWh;
+        #    custom `_stats_fn` callers may return native units, so normalize via snapshot.
+        unit_by_eid = {
+            str(s.get("entity_id") or ""): str((s.get("attributes") or {}).get("unit_of_measurement") or "").strip()
+            for s in (snapshot.get("states") or [])
+            if s.get("entity_id")
+        }
         if self._stats_fn is not None:
             stats_map = await self._async_run_recorder_job(self._stats_fn, self.hass, stat_ids)
+            power_unit = unit_by_eid.get(total_sensor, "W") if not is_virtual_total else "W"
+            energy_unit = unit_by_eid.get(energy_sensor, "kWh") if energy_sensor else "kWh"
         else:
             stats_map = await self._async_run_recorder_job(fetch_monthly_long_term_stats, self.hass, stat_ids)
+            power_unit = "W"
+            energy_unit = "kWh"
 
         if is_virtual_total:
             # Sum monthly mean power across phases for no-total-sensor setups
             by_start: dict[float, float] = {}
+            _p_factors = {"W": 1.0, "w": 1.0, "kW": 1000.0, "kw": 1000.0, "KW": 1000.0, "mW": 0.001, "MW": 1e6}
             for ps in real_phases:
+                p_mult = _p_factors.get(unit_by_eid.get(ps, "W"), 1.0) if self._stats_fn is not None else 1.0
                 for row in stats_map.get(ps) or []:
                     st_val = row.get("start")
                     m_val = row.get("mean")
                     if st_val is not None and m_val is not None:
-                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val)
+                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val) * p_mult
             power_rows = [{"start": k, "mean": v} for k, v in sorted(by_start.items())]
             energy_rows = None
         else:
@@ -308,80 +364,131 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 energy_rows,
                 ha_config=snapshot.get("ha_config"),
                 fetch_temps=self._fetch_temps,
+                power_unit=power_unit,
+                energy_unit=energy_unit,
             )
             return trend, render_long_term_energy_svg(trend)
 
         return await self.hass.async_add_executor_job(_build_svg)
 
+    def create_background_task(self, coro: Any, name: str) -> Any:
+        """Spawn a task tied to the config entry lifecycle when supported by HA."""
+        entry_bg = getattr(self.entry, "async_create_background_task", None)
+        if callable(entry_bg) and self.hass is not None:
+            return entry_bg(self.hass, coro, name)
+        if self.hass is not None and hasattr(self.hass, "async_create_task"):
+            return self.hass.async_create_task(coro)
+        return None
+
+    async def async_shutdown(self) -> None:
+        """Mark coordinator shut down and cancel all timers/listeners."""
+        self._shutdown = True
+        self.async_shutdown_listeners()
+        parent_shutdown = getattr(super(), "async_shutdown", None)
+        if callable(parent_shutdown):
+            await parent_shutdown()
+
     async def _async_update_data(self) -> dict[str, Any]:
-        """Run a non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
-        self.status = "learning"
-        self.async_set_updated_data(self._build_payload())
+        """Run a serialized, non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
+        async with self._fit_lock:
+            if self._shutdown:
+                return self._build_payload()
+            prev_status = self.status
+            self.status = "learning"
+            self.async_set_updated_data(self._build_payload())
 
-        snapshot = snapshot_ha_context(self.hass)
-        cfg = self.build_fit_config()
-        prev_model = self.model if isinstance(self.model, dict) else {}
+            snapshot = snapshot_ha_context(self.hass)
+            cfg = self.build_fit_config()
+            model_snapshot = copy.deepcopy(self.model) if isinstance(self.model, dict) else None
 
-        def _fit_sync() -> dict[str, Any]:
-            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
-            buf = BufferedModelStore(self.model)
-            est = PowerEstimator(ha=ha, store=buf, log_cb=lambda m: _LOGGER.debug("%s", m))
-            return est.fit(cfg)
+            def _fit_sync() -> dict[str, Any]:
+                ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+                buf = BufferedModelStore(model_snapshot)
+                est = PowerEstimator(ha=ha, store=buf, log_cb=lambda m: _LOGGER.debug("%s", m))
+                return est.fit(cfg)
 
-        try:
-            new_model = await self._async_run_recorder_job(_fit_sync)
-        except ValueError as exc:
-            # Cold-start or sparse history: keep existing model (if any) and auto-retry later
-            self.last_error = str(exc)
-            self.status = "ready" if self.model is not None else "warming_up"
-            if self.model is None:
-                self._schedule_warmup_retry()
-            _LOGGER.info("Wattology waiting for more history: %s", exc)
-            return self._build_payload()
-        except Exception as exc:
-            self.last_error = str(exc)
-            self.status = "error" if self.model is None else "ready"
-            _LOGGER.warning("Wattology refit failed: %s", exc)
-            return self._build_payload()
-
-        if self._unsub_warmup_retry is not None:
             try:
-                self._unsub_warmup_retry()
-            except Exception:
-                pass
-            self._unsub_warmup_retry = None
+                new_model = await self._async_run_recorder_job(_fit_sync)
+            except asyncio.CancelledError:
+                self.status = "ready" if self.model is not None else prev_status
+                raise
+            except ValueError as exc:
+                if self._shutdown:
+                    return self._build_payload()
+                # Cold-start or sparse history: keep existing model (if any) and auto-retry later
+                self.last_error = str(exc)
+                self.status = "ready" if self.model is not None else "warming_up"
+                if self.model is None:
+                    self._schedule_warmup_retry()
+                _LOGGER.info("Wattology waiting for more history: %s", exc)
+                return self._build_payload()
+            except Exception as exc:
+                if self._shutdown:
+                    return self._build_payload()
+                self.last_error = str(exc)
+                self.status = "error" if self.model is None else "ready"
+                _LOGGER.warning("Wattology refit failed: %s", exc)
+                return self._build_payload()
 
-        # Preserve persisted audit report, cached tariff rate, and dashboard version across refits
-        for carry_key in ("_last_audit", "_audit_updated_at", "_cached_kwh_rate", "_dashboard_version"):
-            if carry_key in prev_model and carry_key not in new_model:
-                new_model[carry_key] = prev_model[carry_key]
+            if self._shutdown:
+                return self._build_payload()
 
-        self.model = new_model
-        self.status = "ready"
-        self.last_error = None
-        self._live_rooms_cache = None
-        self._refresh_live_subscription()
-        # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
-        try:
-            tot_s = str(new_model.get("total_sensor") or "")
-            ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
-            lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
-            if lt is not None:
-                self.long_term_trend, self.long_term_svg = lt
-                self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
-                new_model["_long_term_trend"] = self.long_term_trend
-        except Exception as exc:
-            _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
+            if self._unsub_warmup_retry is not None:
+                try:
+                    self._unsub_warmup_retry()
+                except Exception:
+                    pass
+                self._unsub_warmup_retry = None
 
-        try:
-            await self._store.async_save(new_model)
-        except Exception as exc:
-            _LOGGER.warning("Failed to persist Wattology model: %s", exc)
+            # Preserve latest persisted audit report, cached tariff rate, dashboard version, and AI group names
+            cur_model = self.model if isinstance(self.model, dict) else {}
+            for carry_key in (
+                "_last_audit",
+                "_audit_updated_at",
+                "_cached_kwh_rate",
+                "_dashboard_version",
+                "_ai_group_names",
+                "_ai_group_names_v",
+            ):
+                if carry_key in cur_model and carry_key not in new_model:
+                    new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
 
-        # Send a concise HA persistent notification summarizing what was learned
-        await self._async_notify_model_learned(new_model)
+            self.model = new_model
+            self.status = "ready"
+            self.last_error = None
+            self._live_rooms_cache = None
+            self._refresh_live_subscription()
+            # Propose short, distinguishable AI names for >=4-member groups in one batch query (non-fatal)
+            try:
+                if await self._async_refresh_group_names(new_model, snapshot):
+                    self._live_rooms_cache = None
+            except Exception as exc:
+                _LOGGER.debug("AI group naming skipped: %s", exc)
+            # Refresh long-term monthly energy + outside temperature SVG (non-fatal)
+            try:
+                tot_s = str(new_model.get("total_sensor") or "")
+                ph_list = [str(p) for p in (new_model.get("phase_sensors") or []) if p]
+                lt = await self._async_compute_long_term(snapshot, tot_s, ph_list)
+                if not self._shutdown and lt is not None:
+                    self.long_term_trend, self.long_term_svg = lt
+                    self.long_term_updated_at = dt.datetime.now(dt.timezone.utc)
+                    new_model["_long_term_trend"] = self.long_term_trend
+            except Exception as exc:
+                _LOGGER.debug("Long-term trend refresh skipped: %s", exc)
 
-        return self._build_payload()
+            if self._shutdown:
+                return self._build_payload()
+
+            try:
+                await self._store.async_save(new_model)
+            except Exception as exc:
+                _LOGGER.warning("Failed to persist Wattology model: %s", exc)
+
+            # Send a concise HA persistent notification summarizing what was learned
+            if not self._shutdown:
+                await self._async_notify_model_learned(new_model)
+
+            return self._build_payload()
 
     async def _async_notify_model_learned(self, model: dict[str, Any]) -> None:
         """Post a user-friendly HA notification summarizing recognized meters and learned loads."""
@@ -437,6 +544,174 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             return None
         return None
+
+    def _friendly_name_map(self, snapshot: dict[str, Any] | None = None) -> dict[str, str]:
+        fname_by_id: dict[str, str] = {}
+        raw_states = (
+            (snapshot.get("states") or [])
+            if isinstance(snapshot, dict)
+            else (
+                self.hass.states.async_all()
+                if self.hass is not None and getattr(self.hass, "states", None) is not None
+                else []
+            )
+        )
+        for st in raw_states:
+            eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+            if not eid:
+                continue
+            attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+            fn = str((attrs or {}).get("friendly_name") or "").strip()
+            if fn:
+                fname_by_id[eid] = fn
+        return fname_by_id
+
+    def _has_unnamed_large_groups(self, model: dict[str, Any] | None) -> bool:
+        if not isinstance(model, dict):
+            return False
+        stale_prompt = int(model.get("_ai_group_names_v") or 0) < AI_GROUP_NAMES_PROMPT_VERSION
+        cached = model.get("_ai_group_names")
+        cached_map = {} if stale_prompt else (cached if isinstance(cached, dict) else {})
+        fname_by_id = self._friendly_name_map()
+        for f in model.get("features") or []:
+            members = [str(m) for m in (f.get("members") or []) if m]
+            if len(members) < 4:
+                continue
+            uniq_names = list(
+                dict.fromkeys(
+                    fname_by_id.get(m) or m.split(".", 1)[-1].replace("_", " ").strip().title()
+                    for m in members
+                )
+            )
+            if len(uniq_names) >= 4:
+                sig = group_members_signature(members)
+                if sig and not str(cached_map.get(sig) or "").strip():
+                    return True
+        return False
+
+    def _maybe_schedule_group_naming_backfill(self) -> None:
+        """Schedule a single non-blocking LLM group-naming pass for persisted models lacking names."""
+        if self._shutdown or self.hass is None or not self._has_unnamed_large_groups(self.model):
+            return
+        can_spawn = callable(getattr(self.entry, "async_create_background_task", None)) or hasattr(
+            self.hass, "async_create_task"
+        )
+        if not can_spawn:
+            return
+
+        def _launch(_event: Any = None) -> None:
+            if not self._shutdown and self._has_unnamed_large_groups(self.model) and self.get_ai_task_entity_id():
+                self.create_background_task(self._async_backfill_group_names(), "wattology_group_names")
+
+        bus = getattr(self.hass, "bus", None)
+        if not getattr(self.hass, "is_running", True) and bus is not None and hasattr(bus, "async_listen_once"):
+            bus.async_listen_once("homeassistant_started", _launch)
+        elif self.get_ai_task_entity_id():
+            _launch()
+
+    async def _async_backfill_group_names(self) -> None:
+        if self._shutdown or not isinstance(self.model, dict):
+            return
+        try:
+            updated = await self._async_refresh_group_names(self.model)
+        except Exception as exc:
+            _LOGGER.debug("Background AI group naming skipped: %s", exc)
+            return
+        if updated and not self._shutdown:
+            self._live_rooms_cache = None
+            try:
+                await self._store.async_save(self.model)
+            except Exception as exc:
+                _LOGGER.debug("Could not persist AI group names: %s", exc)
+            self.async_set_updated_data(self._build_payload())
+
+    async def _async_refresh_group_names(
+        self,
+        model: dict[str, Any],
+        snapshot: dict[str, Any] | None = None,
+    ) -> bool:
+        """Query HA's configured `ai_task.*` entity ONCE for short names of all >=4-unique-name groups."""
+        if self._shutdown or not isinstance(model, dict):
+            return False
+        ai_ent = self.get_ai_task_entity_id()
+        services = getattr(self.hass, "services", None) if self.hass is not None else None
+        if not ai_ent or services is None or not hasattr(services, "async_call"):
+            return False
+
+        stale_prompt = int(model.get("_ai_group_names_v") or 0) < AI_GROUP_NAMES_PROMPT_VERSION
+        cached: dict[str, str] = (
+            {}
+            if stale_prompt
+            else (
+                {str(k): str(v) for k, v in model["_ai_group_names"].items() if k and v}
+                if isinstance(model.get("_ai_group_names"), dict)
+                else {}
+            )
+        )
+
+        fname_by_id = self._friendly_name_map(snapshot)
+
+        def _fname(eid: str) -> str:
+            return fname_by_id.get(eid) or eid.split(".", 1)[-1].replace("_", " ").strip().title()
+
+        groups_to_name: list[dict[str, Any]] = []
+        id_to_sig: dict[str, str] = {}
+        seen_sigs: set[str] = set()
+        for f in model.get("features") or []:
+            members = [str(m) for m in (f.get("members") or []) if m]
+            if len(members) < 4:
+                continue
+            uniq_names = list(dict.fromkeys(_fname(m) for m in members))
+            if len(uniq_names) < 4:
+                continue
+            sig = group_members_signature(members)
+            if not sig or sig in seen_sigs or cached.get(sig):
+                continue
+            seen_sigs.add(sig)
+            gid = f"G{len(groups_to_name) + 1}"
+            id_to_sig[gid] = sig
+            kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
+            groups_to_name.append({
+                "id": gid,
+                "area": str(f.get("area") or "Unassigned"),
+                "kind": kind,
+                "member_names": uniq_names,
+            })
+
+        if not groups_to_name:
+            return False
+
+        existing_names = list(cached.values())
+        prompt = build_group_naming_prompt(
+            groups_to_name,
+            max_chars=GROUP_NAME_MAX_CHARS,
+            existing_names=existing_names,
+        )
+        resp = await services.async_call(
+            "ai_task",
+            "generate_data",
+            {
+                "entity_id": ai_ent,
+                "task_name": "Wattology Group Names",
+                "instructions": prompt,
+            },
+            blocking=True,
+            return_response=True,
+        )
+        if self._shutdown:
+            return False
+        parsed = parse_group_naming_response(
+            resp,
+            id_to_sig,
+            max_chars=GROUP_NAME_MAX_CHARS,
+            existing_names=set(existing_names),
+        )
+        if not parsed:
+            return False
+        cached.update(parsed)
+        model["_ai_group_names"] = cached
+        model["_ai_group_names_v"] = AI_GROUP_NAMES_PROMPT_VERSION
+        return True
 
     async def async_run_audit(self) -> dict[str, Any] | None:
         """Run a deterministic energy audit + native HA `ai_task` coaching report."""
@@ -516,12 +791,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as exc:
                 _LOGGER.debug("LLM electricity rate lookup skipped: %s", exc)
 
+        audit_model_snapshot = copy.deepcopy(self.model)
+
         def _audit_sync() -> dict[str, Any]:
             ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
-            buf = BufferedModelStore(self.model)
+            buf = BufferedModelStore(audit_model_snapshot)
             est = PowerEstimator(ha=ha, store=buf)
             return est.run_audit(
-                model=self.model,
+                model=audit_model_snapshot,
                 hours=hours,
                 kwh_rate=kwh_rate,
                 rate_source=rate_source,
@@ -531,6 +808,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             audit = await self._async_run_recorder_job(_audit_sync)
+            if self._shutdown:
+                return None
             prompt = build_ai_audit_prompt(audit)
             ai_advice = ""
             if services is not None and hasattr(services, "async_call"):
@@ -553,6 +832,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if ai_advice:
                 audit["ai_advice"] = ai_advice
 
+            if self._shutdown:
+                return None
             self.last_audit = audit
             self.audit_updated_at = dt.datetime.now(dt.timezone.utc).isoformat()
             if isinstance(self.model, dict):
@@ -560,8 +841,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.model["_audit_updated_at"] = self.audit_updated_at
                 try:
                     await self._store.async_save(self.model)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("Could not persist audit result: %s", exc)
                 await self._async_notify_audit_complete(self.last_audit)
             return self.last_audit
         except Exception as exc:
@@ -642,6 +923,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def async_shutdown_listeners(self) -> None:
         """Clean up centralized state and timer listeners on unload."""
+        self._shutdown = True
         if self._unsub_state_listener is not None:
             self._unsub_state_listener()
             self._unsub_state_listener = None
@@ -658,7 +940,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @callback
     def _refresh_live_subscription(self) -> None:
-        if self.hass is None:
+        if self.hass is None or self._shutdown:
             return
         new_ids = self.get_tracked_entity_ids()
         if new_ids != self._tracked_ids or self._unsub_state_listener is None:
@@ -721,6 +1003,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tot = str(self.model.get("total_sensor") or "")
         if tot and not tot.startswith("virtual:"):
             tracked.add(tot)
+        elif tot.startswith("virtual:"):
+            for ch in resolve_virtual_total_channels(
+                self.model.get("phase_sensors"),
+                self.model.get("parent_phase_sensors"),
+                self.model.get("virtual_phase_residuals"),
+            ):
+                tracked.add(ch)
         for mc in self.model.get("metered_consumers") or []:
             eid = str(mc.get("entity_id") or "")
             if eid:

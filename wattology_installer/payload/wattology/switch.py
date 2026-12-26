@@ -30,6 +30,7 @@ class ShowACPhasesSwitch(SwitchEntity):
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_icon = "mdi:sine-wave"
+    _attr_should_poll = False
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator

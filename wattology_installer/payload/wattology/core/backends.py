@@ -53,8 +53,10 @@ from .model import (
     extract_uncertain_devices,
     fit_nnls_model,
     format_history_span_warning,
+    resolve_virtual_total_channels,
     suggest_active_learning_toggles,
     summarize_history_span,
+    synthesize_virtual_total_series,
 )
 from .topology import (
     compile_manual_topology,
@@ -407,9 +409,20 @@ class PowerEstimator:
             if "verification" in topo and tot_arg.lower() == "auto" and ph_arg.lower() == "auto":
                 meter_topology["verification"] = topo["verification"]
             if ph_arg.lower() == "auto":
+                orig_tot = str(topo.get("total_sensor") or "")
                 for extra_k in ("parent_phase_sensors", "virtual_phase_residuals", "monitored_circuits"):
                     if extra_k in topo:
-                        meter_topology[extra_k] = topo[extra_k]
+                        val = topo[extra_k]
+                        if extra_k == "virtual_phase_residuals" and isinstance(val, dict) and tot_arg.lower() != "auto":
+                            rewritten: dict[str, Any] = {}
+                            for vk, rec in val.items():
+                                if isinstance(rec, dict):
+                                    rec_copy = dict(rec)
+                                    if str(rec_copy.get("parent") or "") == orig_tot:
+                                        rec_copy["parent"] = total_sensor
+                                    rewritten[vk] = rec_copy
+                            val = rewritten
+                        meter_topology[extra_k] = val
         else:
             total_sensor = tot_arg
             phase_sensors = (
@@ -461,7 +474,12 @@ class PowerEstimator:
         if metered_sensors:
             self._log(f"Metered power sensors: {', '.join(metered_sensors)}")
 
-        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + metered_sensors + device_ids))
+        recipe_parents = [
+            str(r.get("parent") or "")
+            for r in virtual_phase_residuals.values()
+            if isinstance(r, dict) and r.get("parent") and not str(r.get("parent")).startswith("virtual:")
+        ]
+        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + recipe_parents + metered_sensors + device_ids))
         all_id_set = set(all_ids)
         if prefetched_full_window:
             # Reuse only the sensors we actually need; drop unused candidate power sensors.
@@ -480,6 +498,14 @@ class PowerEstimator:
         if remaining_ids:
             history_by_entity.update(
                 self.ha.get_history(remaining_ids, start, end, progress_cb=progress_cb)
+            )
+
+        if total_sensor.startswith("virtual:") and total_sensor not in history_by_entity:
+            v_channels = resolve_virtual_total_channels(
+                phase_sensors, parent_phase_sensors, virtual_phase_residuals
+            )
+            history_by_entity[total_sensor] = synthesize_virtual_total_series(
+                history_by_entity, v_channels
             )
 
         momentary_triggers: list[dict[str, Any]] = []
@@ -510,14 +536,16 @@ class PowerEstimator:
         # #5: Guard against a newly created phase/circuit sensor truncating the whole
         # training window. If keeping a channel would drop >70% of total_sensor's
         # events, drop that channel; if it trims >=25%, keep it and warn.
-        if not total_sensor.startswith("virtual:") and phase_sensors:
+        if not total_sensor.startswith("virtual:") and (phase_sensors or parent_phase_sensors):
             tot_pts_chk = _extract_watts_series(history_by_entity.get(total_sensor, []))
             if len(tot_pts_chk) >= 20:
                 tot_n = len(tot_pts_chk)
                 dropped_short: set[str] = set()
-                for ps in list(phase_sensors):
-                    if ps.startswith("virtual:"):
-                        continue
+                check_channels = list(dict.fromkeys(
+                    [p for p in phase_sensors if not p.startswith("virtual:")]
+                    + [p for p in parent_phase_sensors if not p.startswith("virtual:")]
+                ))
+                for ps in check_channels:
                     ps_pts = _extract_watts_series(history_by_entity.get(ps, []))
                     if not ps_pts:
                         loss_frac = 1.0
@@ -546,6 +574,7 @@ class PowerEstimator:
                     monitored_circuits = [c for c in monitored_circuits if c not in dropped_short]
                     parent_phase_sensors = [p for p in parent_phase_sensors if p not in dropped_short]
                     cleaned_vpr: dict[str, Any] = {}
+                    restored_parents: dict[str, str] = {}
                     for v_key, recipe in virtual_phase_residuals.items():
                         parent = str(recipe.get("parent") or "")
                         if parent in dropped_short:
@@ -556,21 +585,45 @@ class PowerEstimator:
                         }
                         if sub:
                             cleaned_vpr[v_key] = {"parent": parent, "subtract": sub}
+                        elif parent and parent != total_sensor:
+                            # All sub-circuits on this phase were pruned -> restore raw parent phase
+                            restored_parents[v_key] = parent
                     virtual_phase_residuals = cleaned_vpr
-                    # Drop any virtual:* phase whose recipe was removed
-                    phase_sensors = [
-                        p for p in phase_sensors
-                        if not p.startswith("virtual:") or p in virtual_phase_residuals
-                    ]
+                    rebuilt_phases: list[str] = []
+                    for p in phase_sensors:
+                        if not p.startswith("virtual:"):
+                            rebuilt_phases.append(p)
+                        elif p in virtual_phase_residuals:
+                            rebuilt_phases.append(p)
+                        elif p in restored_parents:
+                            rebuilt_phases.append(restored_parents[p])
+                    phase_sensors = list(dict.fromkeys(rebuilt_phases))
                     real_left = [p for p in phase_sensors if not p.startswith("virtual:")]
+                    meter_topology = dict(meter_topology)
                     if not real_left:
                         phase_sensors = []
                         virtual_phase_residuals = {}
                         parent_phase_sensors = []
                         monitored_circuits = []
-                        meter_topology = dict(meter_topology)
                         meter_topology["topology"] = "single"
                         meter_topology["phase_sensors"] = []
+                        meter_topology.pop("parent_phase_sensors", None)
+                        meter_topology.pop("monitored_circuits", None)
+                        meter_topology.pop("virtual_phase_residuals", None)
+                    else:
+                        meter_topology["phase_sensors"] = list(phase_sensors)
+                        if parent_phase_sensors:
+                            meter_topology["parent_phase_sensors"] = list(parent_phase_sensors)
+                        else:
+                            meter_topology.pop("parent_phase_sensors", None)
+                        if monitored_circuits:
+                            meter_topology["monitored_circuits"] = list(monitored_circuits)
+                        else:
+                            meter_topology.pop("monitored_circuits", None)
+                        if virtual_phase_residuals:
+                            meter_topology["virtual_phase_residuals"] = dict(virtual_phase_residuals)
+                        else:
+                            meter_topology.pop("virtual_phase_residuals", None)
 
         self._log("Aligning meter events and excluding transients...")
         ts, X, y_phases, y_total, dstats, metered_power = build_event_dataset(
@@ -633,6 +686,7 @@ class PowerEstimator:
             linked_groups=linked_groups,
             ha_groups=ha_groups,
             dimmable_ids=dimmable_ids,
+            dimmer_gamma=cfg.dimmer_gamma,
         )
         rec_dim = sum(bool(g.brightness_members) and not g.unrecorded_brightness for g in groups)
         unrec_dim = sum(g.unrecorded_brightness for g in groups)
@@ -862,6 +916,14 @@ class PowerEstimator:
         tot_s = str(m.get("total_sensor") or "")
         if tot_s and not tot_s.startswith("virtual:"):
             ent_ids.append(tot_s)
+        elif tot_s.startswith("virtual:"):
+            ent_ids.extend(
+                resolve_virtual_total_channels(
+                    m.get("phase_sensors"),
+                    m.get("parent_phase_sensors"),
+                    m.get("virtual_phase_residuals"),
+                )
+            )
         for mc in m.get("metered_consumers") or []:
             eid = str(mc.get("entity_id") or "")
             if eid:

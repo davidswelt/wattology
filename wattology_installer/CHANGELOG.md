@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.12
+
+- **Smarter Top Consumers card & AI group names**:
+  - Groups whose full member names are already listed (2–3 unique device names) are no longer redundantly expandable.
+  - Moved the expand triangle (`▸`/`▾`) to the end of group labels so all consumer names align cleanly on the left.
+  - When a Home Assistant `ai_task.*` LLM is configured, Wattology proposes concise, distinguishable names for large (`4+` unique-name) groups in a single cached batch query with the device count appended (e.g. `Planets, Chandeliers & More (17) ▸`), falling back to `Group of N lights/devices` when no LLM is configured.
+- **More accurate power modeling & topology detection**:
+  - Fixed variable-power loads (heat pumps, EV chargers, variable dimmers) being collapsed toward 0 W by robust IRLS weighting, prevented anti-correlated devices from being merged into one group, preserved mid-session dimmer brightness timestamps, and applied `dimmer_gamma` consistently during training and live inference.
+  - Fixed `virtual:sum_of_phases` (phase-only meters without a separate total sensor) across live tracking, hybrid totals, long-term trends, and audits; deducted metered smart plugs routed onto monitored circuits so they are never double-counted.
+  - Hardened topology discovery: same-device mirror deduplication now evaluates active samples only (preserving low-duty appliances like microwaves/kettles), hybrid/partial-panel discovery excludes peak-demand and solar/export sensors cleanly, and short-history circuit pruning restores parent phases cleanly.
+  - Improved 95% confidence intervals (centered level-mode variance and dimmer upper-tail SE scaling) and Kalman warm-start (preserves phase splits after 0 W collapses, avoids resurrecting clamped/excluded entities).
+  - Capped high-load deadband thinning at 3 W so small LED loads remain detectable even during 4–10 kW HVAC/EV draw, and vectorized dataset alignment with NumPy for lower RAM and faster fits.
+- **Dashboard, Settings & HA reliability fixes**:
+  - Hardened custom card resource registration and uninstall cleanup (preventing *"Custom element doesn't exist"* errors), removed blocking filesystem I/O from the HA event loop, and reduced frontend redraws on live ticks.
+  - Saving topology/domain changes in the Settings card now automatically triggers a refit, Reset uses history-verified topology detection, and Reconfigure allows clearing `total_sensor` back to `auto` and properly guards malformed options.
+  - Fixed cumulative room energy integration (left-Riemann step integration and removed reserved `last_reset` attribute), normalized `kW`/`Wh`/`MWh` units in long-term energy trends, rejected CO₂/gas/export sensors in electricity price discovery, and supported non-ASCII room names without `unique_id` collisions.
+- **Privacy & installer hardening**:
+  - Eliminated remaining PII leaks in anonymized debug snapshots (`_last_audit`, free-text/IP states, uncertain/metered names, error strings).
+  - Hardened the Wattology Installer add-on with atomic rollback on failed copy, semver no-downgrade guard, `curl` timeouts, and clean `SIGTERM` handling.
+
 ## 0.1.11
 
 - **Exclude `config` & `diagnostic` entities automatically**: Skips Home Assistant `config` and `diagnostic` registry entities (camera notification switches, LED indicators, child locks, etc.) during load discovery to prevent overfitting and speed up history fetching.

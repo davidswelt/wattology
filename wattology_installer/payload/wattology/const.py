@@ -2,22 +2,10 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 DOMAIN = "wattology"
 PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
-
-
-def _read_manifest_version() -> str:
-    try:
-        data = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))
-        return str(data.get("version") or "0.0.0")
-    except Exception:
-        return "0.0.0"
-
-
-INTEGRATION_VERSION = _read_manifest_version()
+# Kept in sync with manifest.json by scripts/sync_addon.sh (avoids blocking file I/O at import time)
+INTEGRATION_VERSION = "0.1.12"
 
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"

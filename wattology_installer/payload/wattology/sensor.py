@@ -282,16 +282,23 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         return max(0.0, float((live.get("rooms") or {}).get(self._area, 0.0)))
 
     def integrate_sample(self, power_w: float | None, now_monotonic: float | None = None) -> float:
-        """Integrate a live power sample (W) using the trapezoidal rule into kWh."""
+        """Integrate a live power sample (W) using left-Riemann sum into kWh.
+
+        Left-Riemann matches piecewise-constant (step-function) smart loads so turning
+        a high-power load ON after an idle period never charges phantom energy for the
+        preceding idle interval.
+        """
         now = time.monotonic() if now_monotonic is None else float(now_monotonic)
         if power_w is None:
+            self._last_power_w = None
+            self._last_ts = None
             return round(self._energy_kwh, 3)
         w = max(0.0, float(power_w))
         if self._last_ts is not None and self._last_power_w is not None:
             dt_s = now - self._last_ts
-            # Guard against huge jumps or clock glitches (cap single integration step at 1h)
+            # Guard against huge jumps or clock glitches (ignore steps > 1h)
             if 0.0 < dt_s <= 3600.0:
-                self._energy_kwh += 0.5 * (self._last_power_w + w) * dt_s / 3_600_000.0
+                self._energy_kwh += self._last_power_w * dt_s / 3_600_000.0
         self._last_power_w = w
         self._last_ts = now
         return round(self._energy_kwh, 3)
@@ -356,7 +363,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
             attrs["area"] = self._area
             attrs["area_slug"] = slugify_area(self._area)
         if self._last_reset is not None:
-            attrs["last_reset"] = self._last_reset.isoformat()
+            attrs["wattology_last_reset"] = self._last_reset.isoformat()
         return attrs
 
 
