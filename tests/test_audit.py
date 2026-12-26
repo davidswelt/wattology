@@ -194,6 +194,39 @@ class TestEnergyAudit(unittest.TestCase):
         self.assertAlmostEqual(rate_sub[0], 0.1401, places=4)
         self.assertEqual(rate_sub[1], "ha_sensor:sensor.wallbox_price")
 
+        # 3. Carbon intensity (gCO2eq/kWh, kg/kWh), gas, and export tariffs are rejected
+        bad_states = {
+            "sensor.co2_intensity": {
+                "entity_id": "sensor.co2_intensity",
+                "state": "35.0",
+                "attributes": {"unit_of_measurement": "gCO2eq/kWh"},
+            },
+            "sensor.grid_kg": {
+                "entity_id": "sensor.grid_kg",
+                "state": "0.38",
+                "attributes": {"unit_of_measurement": "kg/kWh"},
+            },
+            "sensor.gas_tariff": {
+                "entity_id": "sensor.gas_tariff",
+                "state": "0.11",
+                "attributes": {"unit_of_measurement": "EUR/kWh"},
+            },
+            "sensor.solar_export_price": {
+                "entity_id": "sensor.solar_export_price",
+                "state": "0.08",
+                "attributes": {"unit_of_measurement": "EUR/kWh"},
+            },
+            "sensor.electricity_import_price": {
+                "entity_id": "sensor.electricity_import_price",
+                "state": "0.31",
+                "attributes": {"unit_of_measurement": "EUR/kWh"},
+            },
+        }
+        rate_ok = pe.discover_ha_kwh_rate(bad_states, None)
+        self.assertIsNotNone(rate_ok)
+        self.assertAlmostEqual(rate_ok[0], 0.31, places=4)
+        self.assertEqual(rate_ok[1], "ha_sensor:sensor.electricity_import_price")
+
 
 if __name__ == "__main__":
     unittest.main()

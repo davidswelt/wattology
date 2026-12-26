@@ -69,15 +69,29 @@ _TRANSIENT_ROOM_KEYWORDS = (
 
 
 _SUBUNIT_CURRENCY_PREFIXES = frozenset({
-    "ct", "c", "¢", "cent", "cents", "p", "pence", "øre", "ore", "rp", "rappen", "gr",
+    "ct", "c", "¢", "cent", "cents", "eurocent", "eur ct", "p", "pence", "øre", "ore", "rp", "rappen", "gr",
 })
 
+_MAJOR_CURRENCY_PREFIXES = frozenset({
+    "$", "€", "£", "¥", "₹", "kr", "zł", "zl", "kč", "kc", "ft", "fr", "fr.", "rm",
+    "usd", "eur", "gbp", "cad", "aud", "nzd", "chf", "sek", "nok", "dkk", "pln",
+    "czk", "huf", "jpy", "krw", "inr", "brl", "mxn", "zar", "sgd", "hkd", "twd",
+    "ils", "try", "ron", "bgn", "isk", "us$", "ca$", "au$", "nz$", "r$",
+})
 
-def _parse_kwh_price_state(st: dict[str, Any]) -> float | None:
+_NON_ELECTRICITY_TARIFF_KEYWORDS = (
+    "co2", "carbon", "emission", "gas", "export", "feed_in", "feedin",
+    "sell", "return", "compensation", "teruglever", "einspeise",
+)
+
+
+def _parse_kwh_price_state(st: dict[str, Any], *, require_currency_unit: bool = False) -> float | None:
     """Parse a `/kWh` sensor state into major currency units/kWh (converting ct/¢/p to ÷100)."""
     try:
         val = float(st.get("state"))
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
         return None
     attrs = st.get("attributes") or {}
     uom = str(attrs.get("unit_of_measurement") or "").strip().lower()
@@ -85,6 +99,10 @@ def _parse_kwh_price_state(st: dict[str, Any]) -> float | None:
         prefix = uom[:-4].strip()
         if prefix in _SUBUNIT_CURRENCY_PREFIXES:
             val /= 100.0
+        elif require_currency_unit and prefix not in _MAJOR_CURRENCY_PREFIXES:
+            return None
+    elif require_currency_unit:
+        return None
     if 0.005 <= val <= 50.0:
         return val
     return None
@@ -99,8 +117,9 @@ def discover_ha_kwh_rate(
     Checks in order:
       1. HA Energy Dashboard grid preferences (`number_energy_price` or `entity_energy_price`,
          either directly on the grid source or inside `flow_from`).
-      2. Any available HA sensor/number whose `unit_of_measurement` ends with `/kWh`
-         (converting sub-units like `ct/kWh`, `¢/kWh`, `p/kWh` by ÷100).
+      2. Any available HA sensor/number whose `unit_of_measurement` is a currency `/kWh`
+         (converting sub-units like `ct/kWh`, `¢/kWh`, `p/kWh` by ÷100 and ignoring
+         carbon-intensity `gCO2eq/kWh`, gas, and export/feed-in sensors).
     """
     states = states_by_id or {}
 
@@ -117,7 +136,7 @@ def discover_ha_kwh_rate(
                 if num_p is not None:
                     try:
                         val = float(num_p)
-                        if 0.005 <= val <= 50.0:
+                        if math.isfinite(val) and 0.005 <= val <= 50.0:
                             return val, "ha_energy_dashboard"
                     except (TypeError, ValueError):
                         pass
@@ -134,7 +153,10 @@ def discover_ha_kwh_rate(
         uom = str(attrs.get("unit_of_measurement") or "").strip()
         if not uom.lower().endswith("/kwh"):
             continue
-        val = _parse_kwh_price_state(st)
+        blob = f"{eid} {attrs.get('friendly_name') or ''}".lower()
+        if any(kw in blob for kw in _NON_ELECTRICITY_TARIFF_KEYWORDS):
+            continue
+        val = _parse_kwh_price_state(st, require_currency_unit=True)
         if val is not None:
             return val, f"ha_sensor:{eid}"
 
