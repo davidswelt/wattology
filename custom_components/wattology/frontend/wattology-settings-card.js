@@ -750,6 +750,15 @@ class WattologySettingsCard extends HTMLElement {
       return;
     }
 
+    if (!this._data) {
+      root.innerHTML = `${styles}<div class="wrap"><div class="card"><div class="body" style="gap:12px">
+        <div class="banner banner-err"><span>${this._esc(this._error || "Unable to load Wattology settings.")}</span></div>
+        <div><button type="button" id="retry-load" class="btn-secondary">Retry</button></div>
+      </div></div></div>`;
+      root.getElementById("retry-load")?.addEventListener("click", () => this._fetchConfig());
+      return;
+    }
+
     const d = this._data || {};
     const topo = d.topology || {};
     const opts = d.options || {};
@@ -1297,6 +1306,7 @@ class WattologySettingsCard extends HTMLElement {
   _bindMainEvents() {
     const root = this.shadowRoot;
     root.getElementById("open-topo")?.addEventListener("click", () => {
+      if (!this._topoDraft) return;
       this._screen = "topology";
       this._openDropdown = null;
       this._render();
@@ -1673,11 +1683,15 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._config = {};
     this._expanded = new Set();
     this._lastSig = null;
+    this._lastStateRef = undefined;
+    this._lastAreasRef = undefined;
   }
 
   setConfig(config) {
     this._config = config || {};
     this._lastSig = null;
+    this._lastStateRef = undefined;
+    this._lastAreasRef = undefined;
     this._render();
   }
 
@@ -1685,6 +1699,12 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._hass = hass;
     const eid = this._config.entity;
     const st = eid && hass && hass.states ? hass.states[eid] : null;
+    const areas = hass ? hass.areas : null;
+    if (st === this._lastStateRef && areas === this._lastAreasRef) {
+      return;
+    }
+    this._lastStateRef = st;
+    this._lastAreasRef = areas;
     const items = (st && st.attributes && Array.isArray(st.attributes.top_consumers))
       ? st.attributes.top_consumers
       : [];
@@ -1781,11 +1801,17 @@ class WattologyRoomsCard extends HTMLElement {
     this._hass = null;
     this._config = {};
     this._lastSig = null;
+    this._trackedRefs = null;
+    this._lastAreasRef = undefined;
+    this._lastFullScanTs = 0;
   }
 
   setConfig(config) {
     this._config = config || {};
     this._lastSig = null;
+    this._trackedRefs = null;
+    this._lastAreasRef = undefined;
+    this._lastFullScanTs = 0;
     this._render();
   }
 
@@ -1887,7 +1913,45 @@ class WattologyRoomsCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    const states = hass && hass.states ? hass.states : null;
+    const areas = hass ? hass.areas : null;
+    const now = Date.now();
+    // Fast O(|tracked|) reference-identity short-circuit to avoid scanning all HA entities on every tick.
+    if (
+      states &&
+      this._trackedRefs &&
+      areas === this._lastAreasRef &&
+      now - this._lastFullScanTs < 30000
+    ) {
+      let changed = false;
+      for (const [eid, prevRef] of this._trackedRefs) {
+        if (states[eid] !== prevRef) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return;
+    }
+
     const data = this._collectData();
+    if (states) {
+      const refs = new Map();
+      for (const [eid, st] of Object.entries(states)) {
+        if (
+          eid.startsWith("light.") ||
+          (st && st.attributes && (st.attributes.wattology_role === "room_power" || st.attributes.wattology_role === "room_energy"))
+        ) {
+          refs.set(eid, st);
+        }
+      }
+      for (const cfgKey of ["baseline_power", "baseline_energy", "estimated_total", "status_entity"]) {
+        const cid = this._config[cfgKey];
+        if (cid) refs.set(cid, states[cid]);
+      }
+      this._trackedRefs = refs;
+      this._lastAreasRef = areas;
+      this._lastFullScanTs = now;
+    }
     const sig = JSON.stringify(data);
     if (sig !== this._lastSig) {
       this._lastSig = sig;
