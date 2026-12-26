@@ -768,7 +768,7 @@ class FeatureGroup:
     carried_forward: bool = False
     model_type: str = "binary"  # "dimmer" or "binary"
 
-GROUP_NAME_MAX_CHARS = 26
+GROUP_NAME_MAX_CHARS = 30
 AI_GROUP_NAMES_PROMPT_VERSION = 2
 
 
@@ -792,10 +792,10 @@ def build_group_naming_prompt(
         f"- Maximum {cap} characters per label.",
         "- Summarize the whole set using concrete words from the member names.",
         '- If the group has 3+ distinct themes, cover the main themes or end with "& more" '
-        '(e.g. "Pendants, Sconces & more", "Track, Strip & Art Lights") — NEVER make a large '
-        "mixed group look like only two single devices.",
-        '- NEVER use generic categories like "Ambient Lighting", "Task Lighting", "Feature Lighting", '
-        '"Main Lights", or "Group of N".',
+        '(e.g. "Pendants, Sconces & more", "Track, Strip & Art Lights").',
+        '- Avoid too generic categories like "Kitchen Lights" or "Main Lights" or "Group of 6 lights". '
+        'If you cannot think of a more specific description, it is okay to use generics like '
+        '"Ambient Lighting", "Task Lighting", or "Feature Lighting".',
         "- NEVER include the room/area name (shown in an adjacent column) or a device count "
         "(appended automatically).",
         "- Every label must be distinct; no quotes or numbering.",
