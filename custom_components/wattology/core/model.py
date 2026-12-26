@@ -1200,8 +1200,18 @@ def solve_nnls(
             if it >= huber_warmup and tukey_c > 0.0:
                 u = resid / (tukey_c * scale)
                 tukey_w = np.where(u < 1.0, (1.0 - u * u) ** 2, 0.0)
-                # Guard against collapsing the effective sample size on tiny datasets
-                rob_w = tukey_w if int(np.sum(tukey_w > 0.05)) > n_feat else huber_w
+                # Guard against collapsing effective sample size globally OR per feature column
+                # (e.g. a variable-power AC varying +/-200 W around its mean while small lights
+                # dominate the global MAD scale).
+                if int(np.sum(tukey_w > 0.05)) > n_feat:
+                    rob_w = tukey_w.copy()
+                    col_start = 1 if has_intercept else 0
+                    for j in range(col_start, n_feat):
+                        nz_j = np.abs(X[:, j]) > 1e-6
+                        if np.any(nz_j) and not np.any((rob_w > 0.05) & nz_j):
+                            rob_w[nz_j] = np.maximum(rob_w[nz_j], huber_w[nz_j])
+                else:
+                    rob_w = huber_w
             else:
                 rob_w = huber_w
             sw = (base_w * rob_w) if base_w is not None else rob_w

@@ -1019,6 +1019,25 @@ class TestPowerModel(unittest.TestCase):
         top_names = [c["name"] for c in live_boil["active_consumers"]]
         self.assertIn("Kitchen Circuit (other)", top_names)
 
+    def test_tukey_biweight_does_not_collapse_variable_power_load_to_zero(self) -> None:
+        """A variable-power AC (200 W low / 600 W high, mean 400 W) alongside many small
+        lights (global MAD scale ~25 W) must NOT be collapsed to 0 W by Tukey biweight."""
+        rng = np.random.default_rng(2026)
+        n_light = 300
+        n_ac = 10
+        X = np.zeros((n_light + n_ac, 2), dtype=float)
+        y = np.zeros(n_light + n_ac, dtype=float)
+        # 300 clean 20 W light transitions (sets global MAD scale = 25 W -> Tukey cutoff 117 W)
+        X[:n_light, 0] = rng.choice([-1.0, 1.0], size=n_light)
+        y[:n_light] = 20.0 * X[:n_light, 0] + rng.normal(0.0, 1.0, n_light)
+        # 10 AC transitions alternating 200 W and 600 W (residual +/-200 W > 117 W on every row!)
+        X[n_light:, 1] = 1.0
+        y[n_light:] = np.array([200.0, 600.0] * (n_ac // 2), dtype=float)
+
+        w = pnf.solve_nnls(X, y, ridge=0.01, has_intercept=False, robust=True)
+        self.assertAlmostEqual(float(w[0]), 20.0, delta=1.5)
+        self.assertAlmostEqual(float(w[1]), 400.0, delta=30.0)
+
 
 if __name__ == "__main__":
     unittest.main()
