@@ -1645,6 +1645,58 @@ class TestPowerModel(unittest.TestCase):
         self.assertAlmostEqual(attic.watts_var or 0.0, 115.0, places=2)
         self.assertEqual(rem, [])
 
+    def test_group_details_omitted_when_all_member_names_in_label(self) -> None:
+        """2-device and 3-device groups that already display every member's full name must
+        NOT populate group_details (no redundant expand button), while 'Group of N' groups must."""
+        model = {
+            "baseline_total": 50.0,
+            "features": [
+                {
+                    "name": "light.bw1+light.bw2",
+                    "members": ["light.bw1", "light.bw2"],
+                    "area": "Bathroom West",
+                    "watts_total": 77.0,
+                    "brightness_members": [],
+                },
+                {
+                    "name": "light.t1+light.t2+light.t3",
+                    "members": ["light.t1", "light.t2", "light.t3"],
+                    "area": "Hall",
+                    "watts_total": 45.0,
+                    "brightness_members": [],
+                },
+                {
+                    "name": "light.p1+light.p2+light.p3+light.p4",
+                    "members": ["light.p1", "light.p2", "light.p3", "light.p4"],
+                    "area": "Living Room",
+                    "watts_total": 120.0,
+                    "brightness_members": [],
+                },
+            ],
+        }
+        states = {
+            "light.bw1": {"state": "on", "attributes": {"friendly_name": "Bathroom West Lights"}},
+            "light.bw2": {"state": "on", "attributes": {"friendly_name": "Bathroom West Strip Light"}},
+            "light.t1": {"state": "on", "attributes": {"friendly_name": "Hall North"}},
+            "light.t2": {"state": "on", "attributes": {"friendly_name": "Hall Center"}},
+            "light.t3": {"state": "on", "attributes": {"friendly_name": "Hall South"}},
+            "light.p1": {"state": "on", "attributes": {"friendly_name": "Planet Jupiter"}},
+            "light.p2": {"state": "on", "attributes": {"friendly_name": "Planet Mars"}},
+            "light.p3": {"state": "on", "attributes": {"friendly_name": "Planet Saturn"}},
+            "light.p4": {"state": "on", "attributes": {"friendly_name": "Planet Uranus"}},
+        }
+        live = pnf.estimate_current_room_power(model, states)
+        by_area = {c["area"]: c for c in live["active_consumers"]}
+        self.assertEqual(by_area["Bathroom West"]["name"], "Bathroom West Lights & Bathroom West Strip Light")
+        self.assertEqual(by_area["Bathroom West"]["group_details"], "")
+        self.assertEqual(by_area["Hall"]["name"], "Hall North, Hall Center, & Hall South")
+        self.assertEqual(by_area["Hall"]["group_details"], "")
+        self.assertEqual(by_area["Living Room"]["name"], "Group of 4 lights")
+        self.assertEqual(
+            by_area["Living Room"]["group_details"],
+            "Planet Jupiter, Planet Mars, Planet Saturn, Planet Uranus",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

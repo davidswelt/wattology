@@ -1633,9 +1633,7 @@ const WATTOLOGY_TABLE_STYLES = `
     color: var(--secondary-text-color);
   }
   .grp-btn {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 5px;
+    display: inline;
     padding: 0;
     margin: 0;
     border: none;
@@ -1647,14 +1645,14 @@ const WATTOLOGY_TABLE_STYLES = `
   }
   .grp-btn:hover .grp-lbl { text-decoration: underline dotted; }
   .chev {
-    display: inline-block;
-    width: 11px;
+    display: inline;
+    margin-left: 4px;
     color: var(--secondary-text-color);
     font-size: 12px;
+    white-space: nowrap;
   }
   .grp-details {
     margin-top: 4px;
-    padding-left: 16px;
     font-size: 12.5px;
     line-height: 1.45;
     color: var(--secondary-text-color);
@@ -1672,6 +1670,15 @@ function _wattologyEsc(s) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function _wattologyDetailsAddInfo(name, details) {
+  const d = String(details || "").trim();
+  if (!d) return false;
+  const nLow = String(name || "").toLowerCase();
+  const parts = d.split(",").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return false;
+  return !parts.every((p) => nLow.includes(p.toLowerCase()));
 }
 
 /* Stateful Top Consumers table card — preserves expanded group details across live updates. */
@@ -1744,11 +1751,9 @@ class WattologyTopConsumersCard extends HTMLElement {
         ? `${watts}&nbsp;W&nbsp;<a class="ext" href="/history?entity_id=${encodeURIComponent(cEid)}" title="View history">↗</a>`
         : `${watts}&nbsp;W`;
 
-      const nameCell = details
-        ? `<button type="button" class="grp-btn" data-grp-key="${_wattologyEsc(key)}" title="${_wattologyEsc(details)}" aria-expanded="${isOpen ? "true" : "false"}">
-             <span class="chev">${isOpen ? "▾" : "▸"}</span>
-             <span class="grp-lbl">${_wattologyEsc(name)}</span>
-           </button>
+      const isExpandable = _wattologyDetailsAddInfo(name, details);
+      const nameCell = isExpandable
+        ? `<button type="button" class="grp-btn" data-grp-key="${_wattologyEsc(key)}" title="${_wattologyEsc(details)}" aria-expanded="${isOpen ? "true" : "false"}"><span class="grp-lbl">${_wattologyEsc(name)}</span><span class="chev">${isOpen ? "▾" : "▸"}</span></button>
            ${isOpen ? `<div class="grp-details">${_wattologyEsc(details)}</div>` : ""}`
         : `<span>${_wattologyEsc(name)}</span>`;
 

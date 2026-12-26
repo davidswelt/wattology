@@ -767,6 +767,49 @@ class FeatureGroup:
     carried_forward: bool = False
     model_type: str = "binary"  # "dimmer" or "binary"
 
+def group_members_signature(members: list[str]) -> str:
+    """Return a stable cache key for a group's member entity IDs."""
+    return "|".join(sorted(str(m).strip() for m in members if str(m).strip()))
+
+
+def format_feature_display_name(
+    members: list[str],
+    area: str,
+    friendly_name_fn: Any,
+    ai_group_names: dict[str, str] | None = None,
+) -> tuple[str, str]:
+    """Return `(display_name, group_details)` for a single device or colinear group.
+
+    - Uses a cached AI-generated short name (when available) for >=4-member groups,
+      otherwise falls back to `"Group of N lights/devices"`.
+    - Omits `group_details` whenever every unique member name is already shown
+      verbatim in `display_name` (e.g. 2- or 3-device groups listed in full).
+    """
+    uniq = list(dict.fromkeys(str(friendly_name_fn(m)) for m in members))
+    if len(members) >= 4:
+        sig = group_members_signature(members)
+        ai_label = str((ai_group_names or {}).get(sig) or "").strip()
+        if ai_label:
+            label = ai_label
+        else:
+            kind = "lights" if all(str(m).startswith("light.") for m in members) else "devices"
+            label = f"Group of {len(members)} {kind}"
+    elif len(uniq) == 1:
+        label = uniq[0]
+    elif len(uniq) == 2:
+        label = f"{uniq[0]} & {uniq[1]}"
+    elif uniq:
+        label = f"{', '.join(uniq[:-1])}, & {uniq[-1]}"
+    else:
+        label = area or "Group"
+
+    if len(uniq) > 1 and not all(u in label for u in uniq):
+        details = ", ".join(uniq)
+    else:
+        details = ""
+    return label, details
+
+
 def estimate_current_room_power(
     model: dict[str, Any],
     states_by_id: dict[str, dict[str, Any]],
@@ -819,16 +862,7 @@ def estimate_current_room_power(
         obj = eid.split(".", 1)[-1]
         return obj.replace("_", " ").strip().title()
 
-    def _group_label(members: list[str], area: str) -> str:
-        if len(members) >= 4:
-            kind = "lights" if all(m.startswith("light.") for m in members) else "devices"
-            return f"Group of {len(members)} {kind}"
-        uniq = list(dict.fromkeys(_friendly_name(m) for m in members))
-        if len(uniq) == 1:
-            return uniq[0]
-        if len(uniq) == 2:
-            return f"{uniq[0]} & {uniq[1]}"
-        return f"{', '.join(uniq[:-1])}, & {uniq[-1]}"
+    ai_group_names = model.get("_ai_group_names") if isinstance(model.get("_ai_group_names"), dict) else None
 
     # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
     monitored_circuits = list(model.get("monitored_circuits") or [])
@@ -923,13 +957,11 @@ def estimate_current_room_power(
                 if wc > 0.0:
                     circuit_smart_sum[c_eid] += wc * level
         if cur_load >= 1.0:
-            group_details = (
-                ", ".join(dict.fromkeys(_friendly_name(m) for m in members))
-                if len(members) > 1
-                else ""
+            disp_name, group_details = format_feature_display_name(
+                list(members), area, _friendly_name, ai_group_names
             )
             active_consumers.append({
-                "name": _group_label(list(members), area),
+                "name": disp_name,
                 "area": area,
                 "area_slug": slugify_area(area),
                 "watts": round(cur_load, 1),
