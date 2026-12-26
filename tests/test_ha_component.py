@@ -1697,6 +1697,73 @@ class TestHAComponent(unittest.TestCase):
         sw = ShowACPhasesSwitch(coord, entry.entry_id)
         self.assertIs(sw._attr_should_poll, False)
 
+    def test_config_numeric_option_guards_for_none_and_invalid_values(self) -> None:
+        """Invalid/None/NaN/out-of-range numeric options in coordinator.build_fit_config
+        and Reconfigure submission must fall back safely instead of raising."""
+        _install_ha_stubs()
+        import custom_components.wattology.config_flow as cf_mod
+        from custom_components.wattology.const import (
+            CONF_DIMMER_GAMMA,
+            CONF_DOMAINS,
+            CONF_HALF_LIFE_HOURS,
+            CONF_HOURS,
+            CONF_KWH_RATE,
+            CONF_PHASE_SENSORS,
+            CONF_TOTAL_SENSOR,
+            DEFAULT_DIMMER_GAMMA,
+            DEFAULT_HALF_LIFE_HOURS,
+            DEFAULT_HOURS,
+        )
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        hass = _FakeHass([])
+        # 1. Invalid strings / NaN / <=0 / extreme values in build_fit_config
+        entry_bad = types.SimpleNamespace(
+            entry_id="test_num_guards",
+            data={},
+            options={
+                CONF_HOURS: "bad",
+                CONF_HALF_LIFE_HOURS: None,
+                CONF_DIMMER_GAMMA: float("nan"),
+            },
+        )
+        cfg_bad = WattologyCoordinator(hass, entry_bad, store=_FakeStore()).build_fit_config()
+        self.assertEqual(cfg_bad.hours, float(DEFAULT_HOURS))
+        self.assertEqual(cfg_bad.half_life_hours, float(DEFAULT_HALF_LIFE_HOURS))
+        self.assertEqual(cfg_bad.dimmer_gamma, float(DEFAULT_DIMMER_GAMMA))
+
+        entry_clamp = types.SimpleNamespace(
+            entry_id="test_num_clamp",
+            data={},
+            options={
+                CONF_HOURS: 99999.0,
+                CONF_HALF_LIFE_HOURS: -10.0,
+                CONF_DIMMER_GAMMA: 0.0,
+            },
+        )
+        cfg_clamp = WattologyCoordinator(hass, entry_clamp, store=_FakeStore()).build_fit_config()
+        self.assertEqual(cfg_clamp.hours, 2160.0)
+        self.assertEqual(cfg_clamp.half_life_hours, float(DEFAULT_HALF_LIFE_HOURS))
+        self.assertEqual(cfg_clamp.dimmer_gamma, float(DEFAULT_DIMMER_GAMMA))
+
+        # 2. Reconfigure submission with CONF_KWH_RATE=None or cleared total_sensor
+        entry_reconf = types.SimpleNamespace(
+            entry_id="test_reconf_none_rate",
+            data={},
+            options={CONF_TOTAL_SENSOR: "sensor.old_tot", CONF_KWH_RATE: 0.22},
+        )
+        flow = cf_mod.WattologyConfigFlow()
+        flow.hass = hass
+        flow._get_reconfigure_entry = lambda: entry_reconf  # type: ignore[attr-defined]
+        asyncio.run(flow.async_step_reconfigure({
+            CONF_TOTAL_SENSOR: "",
+            CONF_PHASE_SENSORS: [],
+            CONF_DOMAINS: ["light"],
+            CONF_KWH_RATE: None,
+        }))
+        self.assertEqual(entry_reconf.options[CONF_TOTAL_SENSOR], "auto")
+        self.assertEqual(entry_reconf.options[CONF_KWH_RATE], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

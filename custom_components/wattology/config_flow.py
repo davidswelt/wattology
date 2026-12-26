@@ -383,7 +383,14 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             merged[CONF_TOTAL_SENSOR] = raw_tot_in if raw_tot_in else "auto"
             merged[CONF_PHASE_SENSORS] = _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
             merged[CONF_DOMAINS] = _parse_domain_list(user_input.get(CONF_DOMAINS))
-            merged[CONF_KWH_RATE] = float(user_input.get(CONF_KWH_RATE, 0.0))
+            raw_rate_in = user_input.get(CONF_KWH_RATE)
+            try:
+                rate_val = float(raw_rate_in) if raw_rate_in not in (None, "") else 0.0
+                if not math.isfinite(rate_val) or rate_val < 0.0:
+                    rate_val = 0.0
+            except (TypeError, ValueError):
+                rate_val = 0.0
+            merged[CONF_KWH_RATE] = rate_val
             merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
             self._pending_reset_opts = None
             return self.async_update_reload_and_abort(entry, options=merged)

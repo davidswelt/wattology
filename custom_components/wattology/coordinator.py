@@ -172,15 +172,28 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if math.isfinite(fv) and fv >= 0.0:
                     clean_ov[str(k)] = fv
 
-        raw_hours = self._get_opt(CONF_HOURS, DEFAULT_HOURS)
-        try:
-            hours_val = float(raw_hours)
-            if not math.isfinite(hours_val) or hours_val <= 0.0:
-                hours_val = float(DEFAULT_HOURS)
-            else:
-                hours_val = max(1.0, min(hours_val, 2160.0))
-        except (TypeError, ValueError):
-            hours_val = float(DEFAULT_HOURS)
+        def _safe_pos_float(raw: Any, default: float, lo: float, hi: float) -> float:
+            try:
+                val = float(raw)
+                if not math.isfinite(val) or val <= 0.0:
+                    return float(default)
+                return max(lo, min(val, hi))
+            except (TypeError, ValueError):
+                return float(default)
+
+        hours_val = _safe_pos_float(self._get_opt(CONF_HOURS, DEFAULT_HOURS), DEFAULT_HOURS, 1.0, 2160.0)
+        half_life_val = _safe_pos_float(
+            self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS),
+            DEFAULT_HALF_LIFE_HOURS,
+            1.0,
+            2160.0,
+        )
+        dimmer_gamma_val = _safe_pos_float(
+            self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA),
+            DEFAULT_DIMMER_GAMMA,
+            0.1,
+            5.0,
+        )
 
         raw_circuits = self._get_opt(CONF_CIRCUIT_SENSORS, None)
         clean_circuits: dict[str, list[str]] | None = None
@@ -207,8 +220,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             metered_sensors=metered_str,
             hours=hours_val,
             domains=domains_str,
-            half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
-            dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),
+            half_life_hours=half_life_val,
+            dimmer_gamma=dimmer_gamma_val,
             regression="delta",
             device_overrides=clean_ov or None,
         )
