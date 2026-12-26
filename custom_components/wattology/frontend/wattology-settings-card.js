@@ -40,6 +40,7 @@ class WattologySettingsCard extends HTMLElement {
             el.id === "dd-total-btn" ||
             el.id === "dd-phase-btn" ||
             el.id === "dd-circ-btn" ||
+            el.id === "dd-metered-btn" ||
             el.id === "dd-dom-btn")
       );
       if (!insidePicker) {
