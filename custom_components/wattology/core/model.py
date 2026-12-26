@@ -127,19 +127,63 @@ def _safe_float_watts(row: dict[str, Any], default_unit: str = "W") -> float | N
     factor = _POWER_UNIT_TO_W.get(unit, 1.0)
     return v * factor
 
-def _extract_watts_series(rows: list[dict[str, Any]] | CompactSeries) -> list[tuple[float, float]]:
-    """Extract (timestamp, watts) preserving unit_of_measurement across minimal_response rows."""
+def _extract_watts_arrays(
+    rows: list[dict[str, Any]] | CompactSeries,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract sorted `(ts, watts)` float64 NumPy arrays without expanding CompactSeries."""
     if isinstance(rows, CompactSeries):
         if len(rows.ts) == 0:
-            return []
-        return list(zip(rows.ts.tolist(), rows.vals.tolist()))
+            return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+        ts_arr = rows.ts
+        vals_arr = rows.vals
+        if len(ts_arr) > 1 and bool(np.any(ts_arr[1:] < ts_arr[:-1])):
+            order = np.argsort(ts_arr, kind="mergesort")
+            ts_arr = ts_arr[order]
+            vals_arr = vals_arr[order]
+        scale = _POWER_UNIT_TO_W.get(str(rows.unit or "W").strip(), 1.0)
+        if scale != 1.0:
+            vals_arr = vals_arr * scale
+        return ts_arr, vals_arr
+
+    if not rows:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
     default_unit = "W"
     for r in rows:
         u = (r.get("attributes") or {}).get("unit_of_measurement")
         if u:
             default_unit = str(u).strip()
             break
-    return _extract_series(rows, lambda r: _safe_float_watts(r, default_unit=default_unit))
+    ts_list: list[float] = []
+    val_list: list[float] = []
+    for r in rows:
+        ts_str = r.get("last_updated") or r.get("last_changed")
+        if not ts_str:
+            continue
+        val = _safe_float_watts(r, default_unit=default_unit)
+        if val is None:
+            continue
+        t_val = _parse_ts(ts_str)
+        if t_val is None:
+            continue
+        ts_list.append(t_val)
+        val_list.append(float(val))
+    if not ts_list:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
+    ts_arr = np.asarray(ts_list, dtype=np.float64)
+    vals_arr = np.asarray(val_list, dtype=np.float64)
+    if len(ts_arr) > 1 and bool(np.any(ts_arr[1:] < ts_arr[:-1])):
+        order = np.argsort(ts_arr, kind="mergesort")
+        ts_arr = ts_arr[order]
+        vals_arr = vals_arr[order]
+    return ts_arr, vals_arr
+
+
+def _extract_watts_series(rows: list[dict[str, Any]] | CompactSeries) -> list[tuple[float, float]]:
+    """Extract (timestamp, watts) preserving unit_of_measurement across minimal_response rows."""
+    ts_arr, vals_arr = _extract_watts_arrays(rows)
+    if len(ts_arr) == 0:
+        return []
+    return list(zip(ts_arr.tolist(), vals_arr.tolist()))
 
 def _parse_ts(ts: str) -> float | None:
     try:
@@ -231,37 +275,20 @@ def synthesize_virtual_total_series(
     real_ids = [c for c in dict.fromkeys(channel_ids) if c and not str(c).startswith("virtual:")]
     if not real_ids:
         return CompactSeries(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), unit="W")
-    ch_pts = {c: _extract_watts_series(history_by_entity.get(c, [])) for c in real_ids}
-    if any(not ch_pts[c] for c in real_ids):
+    ch_arrs = {c: _extract_watts_arrays(history_by_entity.get(c, [])) for c in real_ids}
+    if any(len(ch_arrs[c][0]) == 0 for c in real_ids):
         return CompactSeries(np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64), unit="W")
-    anchor_c = max(real_ids, key=lambda c: len(ch_pts[c]))
-    anchor_pts = ch_pts[anchor_c]
-    idxs = {c: 0 for c in real_ids}
-    curs: dict[str, float | None] = {c: None for c in real_ids}
-    out_ts: list[float] = []
-    out_vals: list[float] = []
-    for t_ev, _ in anchor_pts:
-        tot_v = 0.0
-        ok = True
-        for c in real_ids:
-            pts_c = ch_pts[c]
-            i = idxs[c]
-            while i < len(pts_c) and pts_c[i][0] <= t_ev + skew_tolerance_s:
-                curs[c] = pts_c[i][1]
-                i += 1
-            idxs[c] = i
-            if curs[c] is None:
-                ok = False
-                break
-            tot_v += float(curs[c])
-        if ok:
-            out_ts.append(t_ev)
-            out_vals.append(tot_v)
-    return CompactSeries(
-        np.asarray(out_ts, dtype=np.float64),
-        np.asarray(out_vals, dtype=np.float64),
-        unit="W",
-    )
+    anchor_c = max(real_ids, key=lambda c: len(ch_arrs[c][0]))
+    anchor_ts = ch_arrs[anchor_c][0]
+    valid = np.ones(len(anchor_ts), dtype=bool)
+    tot_vals = np.zeros(len(anchor_ts), dtype=np.float64)
+    for c in real_ids:
+        c_ts, c_vals = ch_arrs[c]
+        idx = np.searchsorted(c_ts, anchor_ts + skew_tolerance_s, side="right") - 1
+        has_v = idx >= 0
+        valid &= has_v
+        tot_vals[has_v] += c_vals[idx[has_v]]
+    return CompactSeries(anchor_ts[valid], tot_vals[valid], unit="W")
 
 
 def _extract_series(rows: list[dict[str, Any]] | CompactSeries, parser: Any) -> list[tuple[float, float]]:
@@ -307,11 +334,9 @@ def detect_momentary_power_triggers(
 
     Returns `(detected_triggers, merged_blackout_windows)`.
     """
-    total_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
-    if len(total_pts) < 5:
+    t_arr, p_arr = _extract_watts_arrays(history_by_entity.get(total_sensor, []))
+    if len(t_arr) < 5:
         return [], []
-    t_arr = np.asarray([p[0] for p in total_pts], dtype=float)
-    p_arr = np.asarray([p[1] for p in total_pts], dtype=float)
 
     detected: list[dict[str, Any]] = []
     raw_windows: list[tuple[float, float]] = []
@@ -357,14 +382,16 @@ def detect_momentary_power_triggers(
 
         jumps: list[float] = []
         for pt in pulse_times:
-            pre_mask = (t_arr >= pt - 30.0) & (t_arr < pt)
-            post_mask = (t_arr >= pt) & (t_arr <= pt + look_after_s)
-            if not np.any(pre_mask) or not np.any(post_mask):
+            pre_lo = int(np.searchsorted(t_arr, pt - 30.0, side="left"))
+            pre_hi = int(np.searchsorted(t_arr, pt, side="left"))
+            post_lo = pre_hi
+            post_hi = int(np.searchsorted(t_arr, pt + look_after_s, side="right"))
+            if pre_hi <= pre_lo or post_hi <= post_lo:
                 continue
-            pre_med = float(np.median(p_arr[pre_mask]))
+            pre_med = float(np.median(p_arr[pre_lo:pre_hi]))
             # Use 90th percentile post-pulse to catch heating elements that kick in after a brief delay
-            post_hi = float(np.percentile(p_arr[post_mask], 90))
-            jumps.append(post_hi - pre_med)
+            post_hi_val = float(np.percentile(p_arr[post_lo:post_hi], 90))
+            jumps.append(post_hi_val - pre_med)
 
         if not jumps:
             continue
@@ -502,8 +529,8 @@ def build_event_dataset(
         }
     )
     all_real_channel_ids = list(dict.fromkeys(real_phase_sensors + extra_parent_sensors))
-    phase_pts = {
-        ps: _extract_watts_series(history_by_entity.get(ps, []))
+    phase_arrs = {
+        ps: _extract_watts_arrays(history_by_entity.get(ps, []))
         for ps in all_real_channel_ids
     }
     if total_sensor.startswith("virtual:") and all_real_channel_ids:
@@ -511,157 +538,153 @@ def build_event_dataset(
             phase_sensors, virtual_phase_residuals=v_recipes
         )
         synth_cs = synthesize_virtual_total_series(history_by_entity, sum_channels)
-        total_pts = _extract_watts_series(synth_cs)
+        total_ts, total_vals = _extract_watts_arrays(synth_cs)
     else:
-        total_pts = _extract_watts_series(history_by_entity.get(total_sensor, []))
-    metered_pts = {
-        ms: _extract_watts_series(history_by_entity.get(ms, []))
+        total_ts, total_vals = _extract_watts_arrays(history_by_entity.get(total_sensor, []))
+    metered_arrs = {
+        ms: _extract_watts_arrays(history_by_entity.get(ms, []))
         for ms in metered_sensors
     }
-    dev_pts = {
-        eid: _extract_series(
+    dev_arrs: list[tuple[np.ndarray, np.ndarray]] = []
+    change_chunks: list[np.ndarray] = []
+    for eid in device_ids:
+        pts = _extract_series(
             history_by_entity.get(eid, []),
             lambda r, _e=eid: _state_to_feature(_e, r),
         )
-        for eid in device_ids
-    }
+        if pts:
+            d_ts = np.fromiter((p[0] for p in pts), dtype=np.float64, count=len(pts))
+            d_vals = np.fromiter((p[1] for p in pts), dtype=np.float64, count=len(pts))
+            if len(d_ts) > 1:
+                chg = d_ts[1:][np.abs(np.diff(d_vals)) > 1e-3]
+                if len(chg) > 0:
+                    change_chunks.append(chg)
+        else:
+            d_ts = np.zeros(0, dtype=np.float64)
+            d_vals = np.zeros(0, dtype=np.float64)
+        dev_arrs.append((d_ts, d_vals))
 
-    if not total_pts:
+    if len(total_ts) == 0:
         raise ValueError(f"No history samples found for meter sensor {total_sensor}")
 
     n_d = len(device_ids)
     # Memory safeguard: stride-downsample ultra-high-frequency meter series so
     # the aligned (N × D) matrix stays within available RAM while preserving the
     # full time span (critical for 1-2s meters on 2 GB Raspberry Pi / HA Green).
-    raw_meter_events = len(total_pts)
+    raw_meter_events = int(len(total_ts))
     eff_max_rows, budget_mb = (
         (max(1, int(max_rows)), 0.0)
         if max_rows is not None
         else compute_max_dataset_rows(n_d, len(phase_sensors) + len(metered_sensors))
     )
     downsample_stride = 1
-    if len(total_pts) > eff_max_rows:
-        downsample_stride = int(math.ceil(len(total_pts) / eff_max_rows))
-        total_pts = total_pts[::downsample_stride]
-    # Track last-seen value and last-change time for each device (zero-order hold)
-    dev_idx = [0] * n_d
-    dev_val = [0.0] * n_d
-    dev_seen = [False] * n_d
-    last_any_change = -1e18
+    if len(total_ts) > eff_max_rows:
+        downsample_stride = int(math.ceil(len(total_ts) / eff_max_rows))
+        total_ts = total_ts[::downsample_stride]
+        total_vals = total_vals[::downsample_stride]
 
-    ph_idx = {ps: 0 for ps in all_real_channel_ids}
-    ph_val: dict[str, float] = {}
-    ph_ts: dict[str, float] = {}
+    m_rows = len(total_ts)
+    # 1. Blackout mask (auto-detected momentary high-power triggers)
+    in_blackout = np.zeros(m_rows, dtype=bool)
+    for s, e in (blackout_windows or ()):
+        lo = int(np.searchsorted(total_ts, s, side="left"))
+        hi = int(np.searchsorted(total_ts, e, side="right"))
+        if hi > lo:
+            in_blackout[lo:hi] = True
+    dropped_blackout = int(np.sum(in_blackout))
 
-    m_idx = {ms: 0 for ms in metered_sensors}
-    m_val: dict[str, float] = {ms: 0.0 for ms in metered_sensors}
+    # 2. Transient guard mask right after any device state transition
+    if change_chunks and guard_seconds > 0.0:
+        all_changes = np.sort(np.concatenate(change_chunks))
+        c_idx = np.searchsorted(all_changes, total_ts, side="right") - 1
+        has_chg = c_idx >= 0
+        last_change = np.full(m_rows, -1e18, dtype=np.float64)
+        last_change[has_chg] = all_changes[c_idx[has_chg]]
+        transient_mask = (~in_blackout) & ((total_ts - last_change) < guard_seconds)
+    else:
+        transient_mask = np.zeros(m_rows, dtype=bool)
+    dropped_transient = int(np.sum(transient_mask))
 
-    kept_t: list[float] = []
-    kept_X: list[list[float]] = []
-    kept_tot: list[float] = []
-    kept_ph: dict[str, list[float]] = {ps: [] for ps in phase_sensors}
-    kept_m: dict[str, list[float]] = {ms: [] for ms in metered_sensors}
-    dropped_transient = 0
-    dropped_unaligned_phase = 0
-    dropped_blackout = 0
-    bw = blackout_windows or []
-    bw_idx = 0
+    # 3. Phase / circuit / parent channel ZOH alignment (+0.5 s skew tolerance)
+    has_phase = np.ones(m_rows, dtype=bool)
+    ph_idx_map: dict[str, np.ndarray] = {}
+    for ps in all_real_channel_ids:
+        p_ts, _ = phase_arrs[ps]
+        if len(p_ts) == 0:
+            has_phase[:] = False
+            ph_idx_map[ps] = np.full(m_rows, -1, dtype=np.int64)
+        else:
+            p_idx = np.searchsorted(p_ts, total_ts + 0.5, side="right") - 1
+            ph_idx_map[ps] = p_idx
+            has_phase &= p_idx >= 0
 
-    for t, y_tot in total_pts:
-        # Advance blackout cursor
-        while bw_idx < len(bw) and bw[bw_idx][1] < t:
-            bw_idx += 1
-        in_blackout = bw_idx < len(bw) and bw[bw_idx][0] <= t <= bw[bw_idx][1]
-        # Advance every device strictly before (or at) t
-        for j, eid in enumerate(device_ids):
-            pts = dev_pts[eid]
-            idx = dev_idx[j]
-            while idx < len(pts) and pts[idx][0] <= t:
-                new_v = pts[idx][1]
-                if dev_seen[j] and abs(new_v - dev_val[j]) > 1e-3:
-                    if pts[idx][0] > last_any_change:
-                        last_any_change = pts[idx][0]
-                elif not dev_seen[j]:
-                    dev_seen[j] = True
-                dev_val[j] = new_v
-                idx += 1
-            dev_idx[j] = idx
+    missing_phase_mask = (~in_blackout) & (~transient_mask) & (~has_phase)
+    dropped_unaligned_phase = int(np.sum(missing_phase_mask))
 
-        # Advance each real phase/circuit/parent reading up to t + tiny skew (A/B/C arrive within ~0.3s)
-        for ps in all_real_channel_ids:
-            pts = phase_pts[ps]
-            idx = ph_idx[ps]
-            while idx < len(pts) and pts[idx][0] <= t + 0.5:
-                ph_ts[ps] = pts[idx][0]
-                ph_val[ps] = pts[idx][1]
-                idx += 1
-            ph_idx[ps] = idx
+    keep_mask = (~in_blackout) & (~transient_mask) & has_phase
+    kept_t = total_ts[keep_mask]
+    kept_tot = total_vals[keep_mask]
+    kept_n = len(kept_t)
 
-        # Advance continuous metered power sensors (W) up to t
-        for ms in metered_sensors:
-            pts = metered_pts[ms]
-            idx = m_idx[ms]
-            while idx < len(pts) and pts[idx][0] <= t:
-                m_val[ms] = pts[idx][1]
-                idx += 1
-            m_idx[ms] = idx
+    # 4. Materialize aligned arrays directly into preallocated float64 matrices
+    X_mat = np.zeros((kept_n, n_d), dtype=np.float64)
+    if kept_n > 0:
+        for j, (d_ts, d_vals) in enumerate(dev_arrs):
+            if len(d_ts) > 0:
+                idx = np.searchsorted(d_ts, kept_t, side="right") - 1
+                valid = idx >= 0
+                if np.any(valid):
+                    X_mat[valid, j] = d_vals[idx[valid]]
 
-        # Exclude blackout windows from auto-detected momentary high-power triggers
-        if in_blackout:
-            dropped_blackout += 1
-            continue
+    real_ph_aligned: dict[str, np.ndarray] = {}
+    for ps in all_real_channel_ids:
+        _, p_vals = phase_arrs[ps]
+        if kept_n > 0:
+            real_ph_aligned[ps] = p_vals[ph_idx_map[ps][keep_mask]]
+        else:
+            real_ph_aligned[ps] = np.zeros(0, dtype=np.float64)
 
-        # Exclude transient windows right after any device toggled
-        if (t - last_any_change) < guard_seconds:
-            dropped_transient += 1
-            continue
+    kept_ph: dict[str, np.ndarray] = {}
+    for ps in real_phase_sensors:
+        kept_ph[ps] = real_ph_aligned[ps]
+    for v_ch in virtual_phase_sensors:
+        recipe = v_recipes.get(v_ch)
+        if recipe:
+            p_eid = str(recipe.get("parent") or "")
+            p_arr_v = kept_tot if (not p_eid or p_eid == total_sensor) else real_ph_aligned.get(p_eid, np.zeros(kept_n, dtype=np.float64))
+            sub_arr = np.zeros(kept_n, dtype=np.float64)
+            for c_eid, wt in (recipe.get("subtract") or {}).items():
+                c_arr = real_ph_aligned.get(str(c_eid))
+                if c_arr is not None:
+                    sub_arr += float(wt) * c_arr
+            kept_ph[v_ch] = np.maximum(0.0, p_arr_v - sub_arr)
+        else:
+            real_sum_arr = np.zeros(kept_n, dtype=np.float64)
+            for ps in real_phase_sensors:
+                real_sum_arr += real_ph_aligned[ps]
+            kept_ph[v_ch] = np.maximum(0.0, kept_tot - real_sum_arr)
 
-        # Ensure real phase/circuit/parent values exist and aren't wildly stale relative to total
-        if all_real_channel_ids:
-            # We still keep a phase if its value hasn't changed (HA skips identical states);
-            # only drop if we haven't seen ANY reading for that phase yet.
-            if any(ps not in ph_val for ps in all_real_channel_ids):
-                dropped_unaligned_phase += 1
-                continue
-
-        kept_t.append(t)
-        kept_X.append(list(dev_val))
-        kept_tot.append(y_tot)
-        for ps in real_phase_sensors:
-            kept_ph[ps].append(ph_val[ps])
-        for v_ch in virtual_phase_sensors:
-            recipe = v_recipes.get(v_ch)
-            if recipe:
-                p_eid = str(recipe.get("parent") or "")
-                p_val = y_tot if (not p_eid or p_eid == total_sensor) else ph_val.get(p_eid, 0.0)
-                sub_sum = sum(
-                    float(wt) * ph_val.get(str(c_eid), 0.0)
-                    for c_eid, wt in (recipe.get("subtract") or {}).items()
-                )
-                kept_ph[v_ch].append(max(0.0, p_val - sub_sum))
-            else:
-                real_sum = sum(ph_val[ps] for ps in real_phase_sensors)
-                kept_ph[v_ch].append(max(0.0, y_tot - real_sum))
-        for ms in metered_sensors:
-            kept_m[ms].append(m_val[ms])
+    kept_m: dict[str, np.ndarray] = {}
+    for ms in metered_sensors:
+        m_ts, m_vals = metered_arrs[ms]
+        out_m = np.zeros(kept_n, dtype=np.float64)
+        if kept_n > 0 and len(m_ts) > 0:
+            idx = np.searchsorted(m_ts, kept_t, side="right") - 1
+            valid = idx >= 0
+            if np.any(valid):
+                out_m[valid] = m_vals[idx[valid]]
+        kept_m[ms] = out_m
 
     stats: dict[str, Any] = {
         "raw_meter_events": raw_meter_events,
-        "kept_rows": len(kept_t),
+        "kept_rows": kept_n,
         "dropped_transient": dropped_transient,
         "dropped_blackout": dropped_blackout,
         "dropped_missing_phase": dropped_unaligned_phase,
         "downsample_stride": downsample_stride,
         "memory_budget_mb": budget_mb,
     }
-    return (
-        np.asarray(kept_t, dtype=float),
-        np.asarray(kept_X, dtype=float).reshape(-1, len(device_ids)),
-        {ps: np.asarray(vals, dtype=float) for ps, vals in kept_ph.items()},
-        np.asarray(kept_tot, dtype=float),
-        stats,
-        {ms: np.asarray(vals, dtype=float) for ms, vals in kept_m.items()},
-    )
+    return kept_t, X_mat, kept_ph, kept_tot, stats, kept_m
 
 def summarize_history_span(
     timestamps: np.ndarray,

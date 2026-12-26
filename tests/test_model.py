@@ -1265,6 +1265,83 @@ class TestPowerModel(unittest.TestCase):
         self.assertNotIn("switch.clamped_zero", by_name)
         self.assertNotIn("switch.excluded_domain", by_name)
 
+    def test_compact_series_unit_scaling_and_vectorized_alignment(self) -> None:
+        """1. CompactSeries with unit='kW' must be scaled by 1000x to watts in
+        _extract_watts_arrays, build_event_dataset, synthesize_virtual_total_series,
+        and detect_momentary_power_triggers.
+        2. Vectorized build_event_dataset preserves exact guard_seconds, blackout,
+        missing-phase, virtual residual, and metered ZOH semantics."""
+        from custom_components.wattology.core.model import (
+            CompactSeries,
+            build_event_dataset,
+            detect_momentary_power_triggers,
+            synthesize_virtual_total_series,
+        )
+
+        # Build 20 samples every 10s (t = 1000 .. 1190) in kW (0.5 kW base + 0.2 kW light + 1.5 kW kettle pulse)
+        base_t = 1_700_000_000.0
+        ts = base_t + np.arange(20, dtype=np.float64) * 10.0
+        # Total in kW: 0.50 kW normally; +0.20 kW when light on (t>=1050); +1.50 kW spike after button pulse at t=1120
+        tot_kw = np.full(20, 0.50, dtype=np.float64)
+        tot_kw[5:] += 0.20
+        tot_kw[12:15] += 1.50
+        ph_a_kw = tot_kw * 0.6
+        ph_b_kw = tot_kw * 0.4
+        plug_kw = np.full(20, 0.10, dtype=np.float64)
+
+        def _iso(t_sec: float) -> str:
+            return dt.datetime.fromtimestamp(t_sec, tz=dt.timezone.utc).isoformat()
+
+        history: dict[str, Any] = {
+            "sensor.tot": CompactSeries(ts, tot_kw, unit="kW"),
+            "sensor.pa": CompactSeries(ts, ph_a_kw, unit="kW"),
+            "sensor.pb": CompactSeries(ts, ph_b_kw, unit="kW"),
+            "sensor.plug": CompactSeries(ts, plug_kw, unit="kW"),
+            "light.lamp": [
+                {"state": "off", "last_updated": _iso(base_t)},
+                {"state": "on", "last_updated": _iso(base_t + 50.0)},
+            ],
+            "button.kettle": [
+                {"state": _iso(base_t + 120.0), "last_updated": _iso(base_t + 120.0)},
+            ],
+        }
+
+        # 1. detect_momentary_power_triggers on CompactSeries(unit="kW") detects the 1500 W jump
+        triggers, blackouts = detect_momentary_power_triggers(
+            history, ["button.kettle"], "sensor.tot", min_power_jump_w=500.0, blackout_seconds=25.0
+        )
+        self.assertEqual(len(triggers), 1)
+        self.assertGreater(triggers[0]["median_power_jump_w"], 1000.0)
+        self.assertEqual(len(blackouts), 1)
+
+        # 2. synthesize_virtual_total_series scales kW phases to W
+        synth = synthesize_virtual_total_series(history, ["sensor.pa", "sensor.pb"])
+        self.assertAlmostEqual(float(synth.vals[0]), 500.0, places=2)
+        self.assertAlmostEqual(float(synth.vals[6]), 700.0, places=2)
+
+        # 3. build_event_dataset scales kW to W, drops transient [1050, 1060) and blackout [1120, 1145]
+        kept_t, X, y_ph, y_tot, stats, y_met = build_event_dataset(
+            history,
+            ["light.lamp"],
+            "sensor.tot",
+            ["sensor.pa", "virtual:unmonitored"],
+            guard_seconds=10.0,
+            metered_sensors=["sensor.plug"],
+            blackout_windows=blackouts,
+        )
+        # t=base_t+50 dropped by guard_seconds (1 row); t=base_t+120,130,140 dropped by blackout (3 rows)
+        self.assertEqual(stats["dropped_transient"], 1)
+        self.assertEqual(stats["dropped_blackout"], 3)
+        self.assertEqual(stats["kept_rows"], 16)
+        self.assertAlmostEqual(float(y_tot[0]), 500.0, places=2)
+        self.assertAlmostEqual(float(y_ph["sensor.pa"][0]), 300.0, places=2)
+        self.assertAlmostEqual(float(y_ph["virtual:unmonitored"][0]), 200.0, places=2)
+        self.assertAlmostEqual(float(y_met["sensor.plug"][0]), 100.0, places=2)
+        # Light is off before t+50 (rows 0..4) and on from t+60 onward (rows 5..)
+        self.assertEqual(float(X[4, 0]), 0.0)
+        self.assertEqual(float(X[5, 0]), 1.0)
+        self.assertAlmostEqual(float(y_tot[5]), 700.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
