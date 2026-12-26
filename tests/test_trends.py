@@ -77,6 +77,39 @@ class TestLongTermTrends(unittest.TestCase):
         empty_svg = pe.render_long_term_energy_svg({"months": []}).decode("utf-8")
         self.assertIn("Waiting for Home Assistant long-term energy statistics", empty_svg)
 
+    def test_unit_scaling_kw_power_and_wh_mwh_energy(self) -> None:
+        tz = ZoneInfo("UTC")
+        jan_ts = dt.datetime(2026, 1, 1, tzinfo=tz).timestamp()
+        # 1.0 kW average across 31-day January = 744.0 kWh (not 0.7 kWh!)
+        t_kw = pe.build_long_term_trend(
+            [{"start": jan_ts, "mean": 1.0}],
+            ha_config={"time_zone": "UTC"},
+            fetch_temps=False,
+            power_unit="kW",
+        )
+        self.assertAlmostEqual(t_kw["months"][0]["mean_w"], 1000.0, places=1)
+        self.assertAlmostEqual(t_kw["months"][0]["kwh"], 744.0, places=1)
+
+        # 500,000 Wh energy change = 500.0 kWh (not 500,000 kWh!)
+        t_wh = pe.build_long_term_trend(
+            None,
+            [{"start": jan_ts, "change": 500_000.0}],
+            ha_config={"time_zone": "UTC"},
+            fetch_temps=False,
+            energy_unit="Wh",
+        )
+        self.assertAlmostEqual(t_wh["months"][0]["kwh"], 500.0, places=1)
+
+        # 0.75 MWh energy change = 750.0 kWh (not 0.8 kWh!)
+        t_mwh = pe.build_long_term_trend(
+            None,
+            [{"start": jan_ts, "change": 0.75}],
+            ha_config={"time_zone": "UTC"},
+            fetch_temps=False,
+            energy_unit="MWh",
+        )
+        self.assertAlmostEqual(t_mwh["months"][0]["kwh"], 750.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

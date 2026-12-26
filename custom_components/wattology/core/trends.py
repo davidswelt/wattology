@@ -101,6 +101,28 @@ def _preferred_temp_unit(ha_config: dict[str, Any] | None) -> tuple[str, str]:
     return "celsius", "°C"
 
 
+_POWER_UNIT_TO_W: dict[str, float] = {
+    "W": 1.0,
+    "w": 1.0,
+    "kW": 1000.0,
+    "kw": 1000.0,
+    "KW": 1000.0,
+    "mW": 0.001,
+    "mw": 0.001,
+    "MW": 1_000_000.0,
+}
+
+_ENERGY_UNIT_TO_KWH: dict[str, float] = {
+    "kWh": 1.0,
+    "kwh": 1.0,
+    "KWH": 1.0,
+    "Wh": 0.001,
+    "wh": 0.001,
+    "MWh": 1000.0,
+    "mwh": 1000.0,
+}
+
+
 def build_long_term_trend(
     monthly_power_stats: list[dict[str, Any]] | None = None,
     monthly_energy_stats: list[dict[str, Any]] | None = None,
@@ -108,6 +130,8 @@ def build_long_term_trend(
     ha_config: dict[str, Any] | None = None,
     monthly_temps: dict[str, float] | None = None,
     fetch_temps: bool = True,
+    power_unit: str = "W",
+    energy_unit: str = "kWh",
 ) -> dict[str, Any]:
     """Combine HA monthly Long-Term Statistics with monthly average outside temperatures.
 
@@ -123,6 +147,8 @@ def build_long_term_trend(
         tz = ZoneInfo("UTC")
 
     temp_unit_name, temp_symbol = _preferred_temp_unit(cfg)
+    p_scale = _POWER_UNIT_TO_W.get(str(power_unit or "W").strip(), 1.0)
+    e_scale = _ENERGY_UNIT_TO_KWH.get(str(energy_unit or "kWh").strip(), 1.0)
 
     by_month: dict[str, dict[str, Any]] = {}
     for row in monthly_power_stats or []:
@@ -139,7 +165,7 @@ def build_long_term_trend(
         entry = by_month.setdefault(key, {"month": key, "label": label, "days_in_month": days_in_m})
         if row.get("mean") is not None:
             try:
-                mean_f = float(row["mean"])
+                mean_f = float(row["mean"]) * p_scale
             except (TypeError, ValueError):
                 mean_f = float("nan")
             if math.isfinite(mean_f):
@@ -147,14 +173,14 @@ def build_long_term_trend(
                 entry.setdefault("kwh", round(max(0.0, mean_f * 24.0 * days_in_m / 1000.0), 1))
         if row.get("min") is not None:
             try:
-                min_f = float(row["min"])
+                min_f = float(row["min"]) * p_scale
                 if math.isfinite(min_f):
                     entry["min_w"] = round(min_f, 1)
             except (TypeError, ValueError):
                 pass
         if row.get("max") is not None:
             try:
-                max_f = float(row["max"])
+                max_f = float(row["max"]) * p_scale
                 if math.isfinite(max_f):
                     entry["max_w"] = round(max_f, 1)
             except (TypeError, ValueError):
@@ -167,7 +193,7 @@ def build_long_term_trend(
             continue
         try:
             start_f = float(start)
-            chg_f = float(chg)
+            chg_f = float(chg) * e_scale
         except (TypeError, ValueError):
             continue
         if not (math.isfinite(start_f) and math.isfinite(chg_f)):

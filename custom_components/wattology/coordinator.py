@@ -277,21 +277,34 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             stat_ids = [total_sensor] + ([energy_sensor] if energy_sensor else [])
 
-        # 1. Recorder DB query runs strictly on the recorder executor
+        # 1. Recorder DB query runs strictly on the recorder executor.
+        #    `fetch_monthly_long_term_stats` requests HA unit conversion to W / kWh;
+        #    custom `_stats_fn` callers may return native units, so normalize via snapshot.
+        unit_by_eid = {
+            str(s.get("entity_id") or ""): str((s.get("attributes") or {}).get("unit_of_measurement") or "").strip()
+            for s in (snapshot.get("states") or [])
+            if s.get("entity_id")
+        }
         if self._stats_fn is not None:
             stats_map = await self._async_run_recorder_job(self._stats_fn, self.hass, stat_ids)
+            power_unit = unit_by_eid.get(total_sensor, "W") if not is_virtual_total else "W"
+            energy_unit = unit_by_eid.get(energy_sensor, "kWh") if energy_sensor else "kWh"
         else:
             stats_map = await self._async_run_recorder_job(fetch_monthly_long_term_stats, self.hass, stat_ids)
+            power_unit = "W"
+            energy_unit = "kWh"
 
         if is_virtual_total:
             # Sum monthly mean power across phases for no-total-sensor setups
             by_start: dict[float, float] = {}
+            _p_factors = {"W": 1.0, "w": 1.0, "kW": 1000.0, "kw": 1000.0, "KW": 1000.0, "mW": 0.001, "MW": 1e6}
             for ps in real_phases:
+                p_mult = _p_factors.get(unit_by_eid.get(ps, "W"), 1.0) if self._stats_fn is not None else 1.0
                 for row in stats_map.get(ps) or []:
                     st_val = row.get("start")
                     m_val = row.get("mean")
                     if st_val is not None and m_val is not None:
-                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val)
+                        by_start[float(st_val)] = by_start.get(float(st_val), 0.0) + float(m_val) * p_mult
             power_rows = [{"start": k, "mean": v} for k, v in sorted(by_start.items())]
             energy_rows = None
         else:
@@ -308,6 +321,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 energy_rows,
                 ha_config=snapshot.get("ha_config"),
                 fetch_temps=self._fetch_temps,
+                power_unit=power_unit,
+                energy_unit=energy_unit,
             )
             return trend, render_long_term_energy_svg(trend)
 

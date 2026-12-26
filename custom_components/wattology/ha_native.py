@@ -395,7 +395,7 @@ def fetch_monthly_long_term_stats(
         None,
         statistic_ids=set(ids),
         period="month",
-        units=None,
+        units={"power": "W", "energy": "kWh"},
         types={"mean", "min", "max", "change"},
     )
     return {str(k): list(v) for k, v in (res or {}).items()}
