@@ -264,6 +264,8 @@ class TestHAComponent(unittest.TestCase):
         self.assertTrue(manifest["config_flow"])
         self.assertIn("recorder", manifest["dependencies"])
         self.assertTrue(any(r.startswith("numpy") for r in manifest["requirements"]))
+        from custom_components.wattology.const import INTEGRATION_VERSION
+        self.assertEqual(INTEGRATION_VERSION, manifest["version"])
 
         strings = json.loads((COMP_DIR / "strings.json").read_text(encoding="utf-8"))
         en = json.loads((COMP_DIR / "translations" / "en.json").read_text(encoding="utf-8"))

@@ -506,15 +506,24 @@ async def _async_register_storage_resource(hass: Any, versioned_url: str) -> boo
     return True
 
 
+def _stat_frontend_js(js_path: Path) -> tuple[bool, int]:
+    """Check existence and mtime of the frontend JS file (run on executor thread)."""
+    try:
+        st = js_path.stat()
+        return True, int(st.st_mtime)
+    except OSError:
+        return False, 0
+
+
 async def async_register_settings_card_frontend(hass: Any) -> bool:
     """Serve `wattology-settings-card.js` statically and register it as a Lovelace module resource."""
-    js_path = Path(__file__).resolve().parent / "frontend" / "wattology-settings-card.js"
-    if not js_path.exists():
+    js_path = Path(__file__).parent / "frontend" / "wattology-settings-card.js"
+    if hasattr(hass, "async_add_executor_job"):
+        exists, js_mtime = await hass.async_add_executor_job(_stat_frontend_js, js_path)
+    else:
+        exists, js_mtime = _stat_frontend_js(js_path)
+    if not exists:
         return False
-    try:
-        js_mtime = int(js_path.stat().st_mtime)
-    except OSError:
-        js_mtime = 0
     versioned_url = f"{SETTINGS_CARD_URL}?v={DASHBOARD_SCHEMA_VERSION}-{INTEGRATION_VERSION}-{js_mtime}"
     try:
         if not hass.data.get(f"{DOMAIN}_static_registered"):

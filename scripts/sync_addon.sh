@@ -26,7 +26,18 @@ fi
 
 VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "${MANIFEST}")"
 
-# Sync version into wattology_installer/config.yaml
+# Sync version into custom_components/wattology/const.py and wattology_installer/config.yaml
+python3 -c '
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+ver = sys.argv[2]
+text = p.read_text(encoding="utf-8")
+updated, n = re.subn(r"^INTEGRATION_VERSION\s*=\s*.*$", f"INTEGRATION_VERSION = \"{ver}\"", text, count=1, flags=re.M)
+if n != 1:
+    raise SystemExit(f"Expected 1 INTEGRATION_VERSION line in {p}, found {n}")
+p.write_text(updated, encoding="utf-8")
+' "${SRC}/const.py" "${VERSION}"
+
 python3 -c '
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
