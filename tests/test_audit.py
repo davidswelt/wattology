@@ -169,6 +169,31 @@ class TestEnergyAudit(unittest.TestCase):
         big_audit = pe.build_energy_audit(big_model, big_hist, ha_config=ha_cfg, now=t0 + dt.timedelta(hours=48))
         self.assertEqual(big_audit["top_devices"][0]["name"], "a group of 5 lights in Living Room")
 
+    def test_discover_ha_kwh_rate_direct_grid_source_and_subunit_conversion(self) -> None:
+        # 1. Fixed price directly on the grid source (no flow_from wrapper)
+        prefs = {
+            "energy_sources": [
+                {"type": "grid", "number_energy_price": 0.32},
+            ]
+        }
+        wallbox_states = {
+            "sensor.wallbox_price": {
+                "entity_id": "sensor.wallbox_price",
+                "state": "14.01",
+                "attributes": {"unit_of_measurement": "ct/kWh"},
+            }
+        }
+        rate = pe.discover_ha_kwh_rate(wallbox_states, prefs)
+        self.assertIsNotNone(rate)
+        self.assertAlmostEqual(rate[0], 0.32, places=4)
+        self.assertEqual(rate[1], "ha_energy_dashboard")
+
+        # 2. Sub-unit sensor fallback (ct/kWh) converts 14.01 ct/kWh -> 0.1401 EUR/kWh
+        rate_sub = pe.discover_ha_kwh_rate(wallbox_states, None)
+        self.assertIsNotNone(rate_sub)
+        self.assertAlmostEqual(rate_sub[0], 0.1401, places=4)
+        self.assertEqual(rate_sub[1], "ha_sensor:sensor.wallbox_price")
+
 
 if __name__ == "__main__":
     unittest.main()

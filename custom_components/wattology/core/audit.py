@@ -68,6 +68,28 @@ _TRANSIENT_ROOM_KEYWORDS = (
 )
 
 
+_SUBUNIT_CURRENCY_PREFIXES = frozenset({
+    "ct", "c", "¢", "cent", "cents", "p", "pence", "øre", "ore", "rp", "rappen", "gr",
+})
+
+
+def _parse_kwh_price_state(st: dict[str, Any]) -> float | None:
+    """Parse a `/kWh` sensor state into major currency units/kWh (converting ct/¢/p to ÷100)."""
+    try:
+        val = float(st.get("state"))
+    except (TypeError, ValueError):
+        return None
+    attrs = st.get("attributes") or {}
+    uom = str(attrs.get("unit_of_measurement") or "").strip().lower()
+    if uom.endswith("/kwh"):
+        prefix = uom[:-4].strip()
+        if prefix in _SUBUNIT_CURRENCY_PREFIXES:
+            val /= 100.0
+    if 0.005 <= val <= 50.0:
+        return val
+    return None
+
+
 def discover_ha_kwh_rate(
     states_by_id: dict[str, dict[str, Any]] | None = None,
     energy_prefs: dict[str, Any] | None = None,
@@ -75,9 +97,10 @@ def discover_ha_kwh_rate(
     """Discover the user's real electricity price (/kWh) already configured in Home Assistant.
 
     Checks in order:
-      1. HA Energy Dashboard grid preferences (`number_energy_price` or `entity_energy_price`)
+      1. HA Energy Dashboard grid preferences (`number_energy_price` or `entity_energy_price`,
+         either directly on the grid source or inside `flow_from`).
       2. Any available HA sensor/number whose `unit_of_measurement` ends with `/kWh`
-         (e.g., Tibber, Octopus Energy, Nordpool, Amber, Opower, or custom tariff helpers).
+         (converting sub-units like `ct/kWh`, `¢/kWh`, `p/kWh` by ÷100).
     """
     states = states_by_id or {}
 
@@ -85,10 +108,12 @@ def discover_ha_kwh_rate(
         for src in energy_prefs.get("energy_sources") or []:
             if not isinstance(src, dict) or src.get("type") != "grid":
                 continue
+            entries: list[dict[str, Any]] = [src]
             for flow in src.get("flow_from") or []:
-                if not isinstance(flow, dict):
-                    continue
-                num_p = flow.get("number_energy_price")
+                if isinstance(flow, dict):
+                    entries.append(flow)
+            for item in entries:
+                num_p = item.get("number_energy_price")
                 if num_p is not None:
                     try:
                         val = float(num_p)
@@ -96,14 +121,11 @@ def discover_ha_kwh_rate(
                             return val, "ha_energy_dashboard"
                     except (TypeError, ValueError):
                         pass
-                ent_p = str(flow.get("entity_energy_price") or "").strip()
+                ent_p = str(item.get("entity_energy_price") or "").strip()
                 if ent_p and ent_p in states:
-                    try:
-                        val = float(states[ent_p].get("state"))
-                        if 0.005 <= val <= 50.0:
-                            return val, f"ha_energy_dashboard:{ent_p}"
-                    except (TypeError, ValueError):
-                        pass
+                    val = _parse_kwh_price_state(states[ent_p])
+                    if val is not None:
+                        return val, f"ha_energy_dashboard:{ent_p}"
 
     for eid, st in states.items():
         if not (eid.startswith("sensor.") or eid.startswith("input_number.") or eid.startswith("number.")):
@@ -112,11 +134,8 @@ def discover_ha_kwh_rate(
         uom = str(attrs.get("unit_of_measurement") or "").strip()
         if not uom.lower().endswith("/kwh"):
             continue
-        try:
-            val = float(st.get("state"))
-        except (TypeError, ValueError):
-            continue
-        if 0.005 <= val <= 50.0:
+        val = _parse_kwh_price_state(st)
+        if val is not None:
             return val, f"ha_sensor:{eid}"
 
     return None

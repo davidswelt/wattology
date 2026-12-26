@@ -91,13 +91,25 @@ def _current_assumed_rate(hass: Any, coordinator: Any, opts: dict[str, Any]) -> 
 
     if hass is not None and getattr(hass, "states", None) is not None:
         try:
+            energy_prefs: dict[str, Any] | None = None
+            hdata = getattr(hass, "data", None)
+            if isinstance(hdata, dict):
+                for key in ("energy", "energy_manager"):
+                    mgr = hdata.get(key)
+                    if isinstance(mgr, dict) and "energy_sources" in mgr:
+                        energy_prefs = mgr
+                        break
+                    mgr_data = getattr(mgr, "data", None)
+                    if isinstance(mgr_data, dict):
+                        energy_prefs = mgr_data
+                        break
             states_by_id = {
                 str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else "")): (
                     s if isinstance(s, dict) else {"entity_id": s.entity_id, "state": s.state, "attributes": dict(s.attributes)}
                 )
                 for s in hass.states.async_all()
             }
-            found = discover_ha_kwh_rate(states_by_id)
+            found = discover_ha_kwh_rate(states_by_id, energy_prefs)
             if found is not None:
                 return round(float(found[0]), 4)
         except Exception:
