@@ -1234,6 +1234,59 @@ class TestHAComponent(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_fetch_monthly_long_term_stats_requests_w_kwh_units(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.ha_native import fetch_monthly_long_term_stats
+
+        captured: dict[str, Any] = {}
+        stats_mod = types.ModuleType("homeassistant.components.recorder.statistics")
+
+        def _fake_stats(_hass: Any, _start: Any, _end: Any, **kwargs: Any) -> dict[str, list[Any]]:
+            captured.update(kwargs)
+            return {"sensor.total_kw": []}
+
+        stats_mod.statistics_during_period = _fake_stats
+        rec_mod = sys.modules.get("homeassistant.components.recorder") or types.ModuleType("homeassistant.components.recorder")
+        rec_mod.statistics = stats_mod
+        prev_rec = sys.modules.get("homeassistant.components.recorder")
+        prev_stats = sys.modules.get("homeassistant.components.recorder.statistics")
+        sys.modules["homeassistant.components.recorder"] = rec_mod
+        sys.modules["homeassistant.components.recorder.statistics"] = stats_mod
+        try:
+            fetch_monthly_long_term_stats(_FakeHass([]), ["sensor.total_kw", "sensor.total_wh"])
+            self.assertEqual(captured.get("units"), {"power": "W", "energy": "kWh"})
+        finally:
+            if prev_rec is None:
+                sys.modules.pop("homeassistant.components.recorder", None)
+            else:
+                sys.modules["homeassistant.components.recorder"] = prev_rec
+            if prev_stats is None:
+                sys.modules.pop("homeassistant.components.recorder.statistics", None)
+            else:
+                sys.modules["homeassistant.components.recorder.statistics"] = prev_stats
+
+    def test_coordinator_tracks_parent_phases_for_virtual_total(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="test_vtot_track", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "virtual:sum_of_phases",
+            "phase_sensors": ["sensor.circuit_1", "virtual:unmonitored_phase_a", "sensor.phase_b"],
+            "parent_phase_sensors": ["sensor.phase_a", "sensor.phase_b"],
+            "monitored_circuits": ["sensor.circuit_1"],
+            "features": [],
+            "metered_consumers": [],
+        }
+        tracked = coord.get_tracked_entity_ids()
+        self.assertIn("sensor.phase_a", tracked)
+        self.assertIn("sensor.phase_b", tracked)
+        self.assertIn("sensor.circuit_1", tracked)
+        self.assertNotIn("virtual:sum_of_phases", tracked)
+        self.assertNotIn("virtual:unmonitored_phase_a", tracked)
+
 
 if __name__ == "__main__":
     unittest.main()
