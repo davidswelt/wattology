@@ -1664,6 +1664,39 @@ class TestHAComponent(unittest.TestCase):
             self.assertNotIn(CONF_METERED_SENSORS, entry.options)
             self.assertEqual(entry.options.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
 
+    def test_non_ascii_area_slugs_unique_and_switch_no_poll(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.core.model import slugify_area
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.sensor import RoomEstimatedPowerSensor
+        from custom_components.wattology.switch import ShowACPhasesSwitch
+
+        # 1. Pure-ASCII & empty behavior preserved
+        self.assertEqual(slugify_area("Living Room"), "living_room")
+        self.assertEqual(slugify_area(""), "unassigned")
+        self.assertEqual(slugify_area("Unassigned"), "unassigned")
+
+        # 2. Non-ASCII area names must produce distinct, non-'unassigned' unique_ids
+        s_cn1 = slugify_area("客厅")
+        s_cn2 = slugify_area("卧室")
+        s_ru = slugify_area("Кухня")
+        s_cn_num1 = slugify_area("客厅 1")
+        s_cn_num2 = slugify_area("卧室 1")
+        self.assertNotEqual(s_cn1, "unassigned")
+        self.assertNotEqual(s_cn2, "unassigned")
+        self.assertEqual(len({s_cn1, s_cn2, s_ru, s_cn_num1, s_cn_num2}), 5)
+
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="test_unicode_entry", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        ent1 = RoomEstimatedPowerSensor(coord, entry.entry_id, "客厅")
+        ent2 = RoomEstimatedPowerSensor(coord, entry.entry_id, "卧室")
+        self.assertNotEqual(ent1._attr_unique_id, ent2._attr_unique_id)
+
+        # 3. ShowACPhasesSwitch disables HA polling
+        sw = ShowACPhasesSwitch(coord, entry.entry_id)
+        self.assertIs(sw._attr_should_poll, False)
+
 
 if __name__ == "__main__":
     unittest.main()

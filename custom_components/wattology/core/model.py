@@ -7,6 +7,7 @@ designed to drop cleanly into a Home Assistant DataUpdateCoordinator.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import math
 import os
 import re
@@ -109,7 +110,16 @@ def _channel_short_label(entity_id: str) -> str:
     return raw
 
 def slugify_area(area: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", area.lower()).strip("_") or "unassigned"
+    raw = str(area or "").strip()
+    if not raw:
+        return "unassigned"
+    slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    if slug and (raw.isascii() or not slug.isdigit()):
+        return slug
+    # Preserve uniqueness for non-ASCII room names (e.g. "客厅", "卧室", "Кухня",
+    # "客厅 1") so distinct areas never collide as "unassigned" or "1" in HA unique_ids.
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    return f"area_{slug}_{digest}" if slug else f"area_{digest}"
 
 def _safe_float(val: Any) -> float | None:
     try:
