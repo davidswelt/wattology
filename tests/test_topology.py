@@ -819,6 +819,150 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(topo["total_sensor"], "virtual:sum_of_phases")
         self.assertEqual(topo["phase_sensors"], ["sensor.p1_l1_w", "sensor.p1_l2_w", "sensor.p1_l3_w"])
 
+    def test_mirror_dedup_drops_true_instantaneous_demand_mirror_keeps_uncorrelated(self) -> None:
+        """Green-refactor-green: true same-device mirrors still deduplicate (preferring
+        *_power over *_instantaneous_demand), while similar-scale uncorrelated circuits stay."""
+        rng = np.random.default_rng(202)
+        n = 120
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        c1 = 200.0 + 300.0 * (rng.random(n) < 0.5)
+        c2 = 200.0 + 300.0 * (rng.random(n) < 0.5)  # same scale, uncorrelated
+        c1_mirror = c1 + rng.normal(0.0, 0.2, size=n)  # within 2% & corr > 0.999
+        tot = c1 + c2
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.2f}", "last_changed": (t0 + dt.timedelta(minutes=5 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        eids = [
+            "sensor.panel_total",
+            "sensor.panel_ch1_instantaneous_demand",
+            "sensor.panel_ch1_power",
+            "sensor.panel_ch2_power",
+        ]
+        states = [
+            {"entity_id": e, "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for e in eids
+        ]
+        dev_map = {e: "dev_panel" for e in eids}
+        hist = {
+            "sensor.panel_total": _rows(tot),
+            "sensor.panel_ch1_instantaneous_demand": _rows(c1_mirror),
+            "sensor.panel_ch1_power": _rows(c1),
+            "sensor.panel_ch2_power": _rows(c2),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "2-phase")
+        self.assertEqual(set(topo["phase_sensors"]), {"sensor.panel_ch1_power", "sensor.panel_ch2_power"})
+        self.assertNotIn("sensor.panel_ch1_instantaneous_demand", topo["phase_sensors"])
+
+    def test_hybrid_colliding_phase_short_labels_and_raw_unmonitored_phase(self) -> None:
+        """Hybrid topology must use full slugs when phase short labels collide (e.g.
+        main_a & sub_a both ending in '_a') and emit phases with no sub-circuits raw."""
+        rng = np.random.default_rng(303)
+        n = 150
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        c_main = 150.0 * (rng.random(n) < 0.45)
+        c_sub = 220.0 * (rng.random(n) < 0.40)
+        rem_main_a = 200.0 + 180.0 * (rng.random(n) < 0.35)
+        rem_sub_a = 180.0 + 140.0 * (rng.random(n) < 0.35)
+        ph_main_a = rem_main_a + c_main
+        ph_sub_a = rem_sub_a + c_sub
+        ph_b = 300.0 + 250.0 * (rng.random(n) < 0.40)  # no sub-circuits on B
+        tot = ph_main_a + ph_sub_a + ph_b
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(minutes=5 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        eids = [
+            "sensor.panel_total",
+            "sensor.main_a",
+            "sensor.sub_a",
+            "sensor.main_b",
+            "sensor.circuit_oven",
+            "sensor.circuit_dryer",
+        ]
+        states = [
+            {"entity_id": e, "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for e in eids
+        ]
+        dev_map = {e: "dev_panel" for e in eids}
+        hist = {
+            "sensor.panel_total": _rows(tot),
+            "sensor.main_a": _rows(ph_main_a),
+            "sensor.sub_a": _rows(ph_sub_a),
+            "sensor.main_b": _rows(ph_b),
+            "sensor.circuit_oven": _rows(c_main),
+            "sensor.circuit_dryer": _rows(c_sub),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "hybrid")
+        vpr = topo["virtual_phase_residuals"]
+        # Both colliding 'A' phases get distinct full-slug keys (no overwrite)
+        self.assertIn("virtual:unmonitored_main_a", vpr)
+        self.assertIn("virtual:unmonitored_sub_a", vpr)
+        # Phase B has no sub-circuits -> emitted raw (not as a no-op virtual residual)
+        self.assertIn("sensor.main_b", topo["phase_sensors"])
+        self.assertNotIn("virtual:unmonitored_main_b", vpr)
+
+    def test_partial_panel_excludes_peak_and_negative_export_sensors(self) -> None:
+        """Partial-panel circuit selection (>=4 circuits covering >=50% of total) must
+        exclude static peak demand and negative-export solar/battery sensors."""
+        rng = np.random.default_rng(404)
+        n = 150
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        c1 = 180.0 + 250.0 * (rng.random(n) < 0.4)
+        c2 = 140.0 + 300.0 * (rng.random(n) < 0.35)
+        c3 = 120.0 + 200.0 * (rng.random(n) < 0.45)
+        c4 = 160.0 + 350.0 * (rng.random(n) < 0.3)
+        unmon = 250.0 + 100.0 * (rng.random(n) < 0.5)
+        tot = c1 + c2 + c3 + c4 + unmon
+        peak = np.full(n, 5000.0)
+        batt_export = np.where((np.arange(n) % 6) < 3, -400.0, 200.0)
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(minutes=5 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        eids = [
+            "sensor.vue_total",
+            "sensor.vue_c1",
+            "sensor.vue_c2",
+            "sensor.vue_c3",
+            "sensor.vue_c4",
+            "sensor.vue_peak_month",
+            "sensor.battery_net_power",
+        ]
+        states = [
+            {"entity_id": e, "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for e in eids
+        ]
+        dev_map = {e: "dev_vue" for e in eids}
+        hist = {
+            "sensor.vue_total": _rows(tot),
+            "sensor.vue_c1": _rows(c1),
+            "sensor.vue_c2": _rows(c2),
+            "sensor.vue_c3": _rows(c3),
+            "sensor.vue_c4": _rows(c4),
+            "sensor.vue_peak_month": _rows(peak),
+            "sensor.battery_net_power": _rows(batt_export),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "per-circuit")
+        self.assertEqual(
+            set(topo["monitored_circuits"]),
+            {"sensor.vue_c1", "sensor.vue_c2", "sensor.vue_c3", "sensor.vue_c4"},
+        )
+        self.assertNotIn("sensor.vue_peak_month", topo["phase_sensors"])
+        self.assertNotIn("sensor.battery_net_power", topo["phase_sensors"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -351,6 +351,167 @@ class TestBackends(unittest.TestCase):
         self.assertIn("sensor.ph_b", m["phase_sensors"])
         self.assertEqual(m["meter_topology"]["phase_sensors"], m["phase_sensors"])
 
+    def test_short_history_parent_phase_and_all_channels_pruning_fallback(self) -> None:
+        """1. Pruning a short-history parent phase removes its dependent virtual residual
+        while keeping healthy phases/circuits intact.
+        2. Pruning all real phase channels falls back cleanly to single-meter topology."""
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        n = 120
+        ts_iso = [(t0 + dt.timedelta(minutes=10 * i)).isoformat() for i in range(n)]
+        x_k = np.array([1.0 if (i % 10) < 4 else 0.0 for i in range(n)], dtype=float)
+        ph_a = 200.0 + 100.0 * x_k
+        ph_b = np.full(n, 150.0)
+        tot = ph_a + ph_b
+        circ_a = 50.0 + 20.0 * x_k
+
+        def _rows(vals: np.ndarray, start_idx: int = 0, is_dev: bool = False) -> list[dict[str, Any]]:
+            return [
+                {
+                    "state": ("on" if vals[i] > 0.5 else "off") if is_dev else f"{float(vals[i]):.1f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {} if is_dev else {"unit_of_measurement": "W"},
+                }
+                for i in range(start_idx, len(vals))
+            ]
+
+        states = [
+            {"entity_id": "sensor.tot", "state": "350", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_a", "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_b", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.circ_a", "state": "50", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.k", "state": "off", "attributes": {}},
+        ]
+
+        # Case 1: parent phase sensor.ph_a is short-history -> drops virtual residual on ph_a, keeps healthy circ_a & ph_b
+        hist_short_parent = {
+            "sensor.tot": _rows(tot, 0),
+            "sensor.ph_a": _rows(ph_a, 108),  # >90% loss -> pruned
+            "sensor.ph_b": _rows(ph_b, 0),
+            "sensor.circ_a": _rows(circ_a, 0),
+            "light.k": _rows(x_k, 0, is_dev=True),
+        }
+        m1 = pe.PowerEstimator(
+            ha=FakeHAInterface(states, {"light.k": "Kitchen"}, {}, hist_short_parent),
+            store=pe.MemoryModelStore(),
+        ).fit(
+            pe.FitConfig(
+                total_sensor="sensor.tot",
+                phase_sensors="sensor.ph_a,sensor.ph_b",
+                circuit_sensors={"sensor.circ_a": ["sensor.ph_a"]},
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=10 * n),
+        )
+        self.assertNotIn("sensor.ph_a", m1["parent_phase_sensors"])
+        self.assertEqual(m1["virtual_phase_residuals"], {})
+        self.assertIn("sensor.ph_b", m1["phase_sensors"])
+        self.assertIn("sensor.circ_a", m1["phase_sensors"])
+
+        # Case 2: all phase channels are short-history -> falls back cleanly to single topology
+        hist_all_short = {
+            "sensor.tot": _rows(tot, 0),
+            "sensor.ph_a": _rows(ph_a, 108),
+            "sensor.ph_b": _rows(ph_b, 108),
+            "light.k": _rows(x_k, 0, is_dev=True),
+        }
+        m2 = pe.PowerEstimator(
+            ha=FakeHAInterface(states[:3] + [states[-1]], {"light.k": "Kitchen"}, {}, hist_all_short),
+            store=pe.MemoryModelStore(),
+        ).fit(
+            pe.FitConfig(
+                total_sensor="sensor.tot",
+                phase_sensors="sensor.ph_a,sensor.ph_b",
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=10 * n),
+        )
+        self.assertEqual(m2["phase_sensors"], [])
+        self.assertEqual(m2["meter_topology"]["topology"], "single")
+        self.assertEqual(m2["meter_topology"]["phase_sensors"], [])
+        self.assertNotIn("virtual_phase_residuals", m2["meter_topology"])
+
+    def test_manual_total_with_auto_phases_rewrites_virtual_residual_parent_and_dimmer_gamma(self) -> None:
+        """1. Manual total_sensor with phase_sensors='auto' rewrites virtual_phase_residuals
+        parent references from auto-detected total to the manual total_sensor.
+        2. FitConfig.dimmer_gamma is plumbed end-to-end into build_features during fit()."""
+        rng = np.random.default_rng(505)
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        n = 150
+        ts_iso = [(t0 + dt.timedelta(minutes=10 * i)).isoformat() for i in range(n)]
+        b_seq = np.tile([0.0, 0.5, 1.0, 0.5, 0.0], n // 5).astype(float)
+        c1 = 100.0 + 100.0 * (b_seq ** 2)  # gamma=2.0 dimmer on circuit 1
+        c2 = 120.0 + 200.0 * (rng.random(n) < 0.4)
+        c3 = 110.0 + 180.0 * (rng.random(n) < 0.35)
+        c4 = 130.0 + 210.0 * (rng.random(n) < 0.45)
+        unmon = 200.0 + 80.0 * (rng.random(n) < 0.5)
+        tot = c1 + c2 + c3 + c4 + unmon
+        # Mirror total sensor on the same panel device: auto-detect keeps sensor.a_auto_tot
+        # (with partial-panel virtual:unmonitored), while the user manually picks sensor.z_manual_tot.
+        tot_manual = tot + 0.5
+
+        def _p_rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": ts_iso[i], "attributes": {"unit_of_measurement": "W"}}
+                for i, v in enumerate(arr)
+            ]
+
+        light_rows = [
+            {
+                "state": "on" if b_seq[i] > 0 else "off",
+                "last_changed": ts_iso[i],
+                "attributes": {"brightness": int(round(b_seq[i] * 255))} if b_seq[i] > 0 else {},
+            }
+            for i in range(n)
+        ]
+
+        p_eids = ["sensor.a_auto_tot", "sensor.z_manual_tot", "sensor.c1", "sensor.c2", "sensor.c3", "sensor.c4"]
+        states = [
+            {"entity_id": e, "state": "200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for e in p_eids
+        ] + [
+            {"entity_id": "light.dim_lamp", "state": "off", "attributes": {"supported_color_modes": ["brightness"]}},
+        ]
+        dev_map = {e: "dev_panel" for e in p_eids}
+        hist = {
+            "sensor.a_auto_tot": _p_rows(tot),
+            "sensor.z_manual_tot": _p_rows(tot_manual),
+            "sensor.c1": _p_rows(c1),
+            "sensor.c2": _p_rows(c2),
+            "sensor.c3": _p_rows(c3),
+            "sensor.c4": _p_rows(c4),
+            "light.dim_lamp": light_rows,
+        }
+        ha = FakeHAInterface(states, {"light.dim_lamp": "Living"}, dev_map, hist)
+        m = pe.PowerEstimator(ha=ha, store=pe.MemoryModelStore()).fit(
+            pe.FitConfig(
+                total_sensor="sensor.z_manual_tot",
+                phase_sensors="auto",
+                metered_sensors="none",
+                hours=25.0,
+                guard_seconds=0.0,
+                dimmer_gamma=2.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=10 * n),
+        )
+        self.assertEqual(m["total_sensor"], "sensor.z_manual_tot")
+        vpr = m.get("virtual_phase_residuals") or {}
+        self.assertIn("virtual:unmonitored", vpr)
+        # Virtual residual parent was rewritten to manual total_sensor (never orphaned on sensor.a_auto_tot)
+        self.assertEqual(vpr["virtual:unmonitored"]["parent"], "sensor.z_manual_tot")
+        # Dimmer with true P = 100 * b^2 on clean circuit c1 recovers ~100 W with dimmer_gamma=2.0
+        dim_feat = [f for f in m["features"] if "light.dim_lamp" in f["members"]][0]
+        self.assertAlmostEqual(dim_feat["watts_total"], 100.0, delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
