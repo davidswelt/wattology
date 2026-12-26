@@ -1560,6 +1560,110 @@ class TestHAComponent(unittest.TestCase):
         self.assertNotIn("last_reset", attrs)
         self.assertIn("wattology_last_reset", attrs)
 
+    def test_reconfigure_suggested_value_reset_and_malformed_overrides_guard(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        _install_ha_stubs()
+        import custom_components.wattology.config_flow as cf_mod
+        from custom_components.wattology.const import (
+            CONF_CIRCUIT_SENSORS,
+            CONF_DEVICE_OVERRIDES,
+            CONF_DOMAINS,
+            CONF_HOURS,
+            CONF_KWH_RATE,
+            CONF_METERED_SENSORS,
+            CONF_PHASE_SENSORS,
+            CONF_TOTAL_SENSOR,
+        )
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        hass = _FakeHass([
+            {"entity_id": "sensor.grid_total", "state": "500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phase_a", "state": "250", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phase_b", "state": "250", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.circuit_hvac", "state": "120", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ])
+        entry = types.SimpleNamespace(
+            entry_id="test_reconf_entry",
+            data={},
+            options={
+                CONF_TOTAL_SENSOR: "sensor.grid_total",
+                CONF_PHASE_SENSORS: ["sensor.phase_a"],
+                CONF_CIRCUIT_SENSORS: {"sensor.stale_circuit": ["sensor.phase_a"]},
+                CONF_METERED_SENSORS: ["sensor.stale_plug"],
+                CONF_HOURS: 72.0,
+                CONF_DEVICE_OVERRIDES: {
+                    "light.ok": 25.0,
+                    "light.bad_str": "not-a-number",
+                    "light.bad_nan": float("nan"),
+                    "light.neg": -5.0,
+                },
+            },
+        )
+        # 1. Coordinator.build_fit_config honors CONF_HOURS and ignores malformed/non-finite overrides
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        cfg = coord.build_fit_config()
+        self.assertAlmostEqual(cfg.hours, 72.0, places=2)
+        self.assertEqual(cfg.device_overrides, {"light.ok": 25.0})
+
+        # 2. OptionsFlow.async_step_init does not crash on malformed overrides
+        opt_flow = cf_mod.WattologyOptionsFlow()
+        opt_flow.hass = hass
+        opt_flow.config_entry = entry
+        opt_res = asyncio.run(opt_flow.async_step_init(None))
+        self.assertEqual(opt_res["type"], "form")
+
+        # 3. Reconfigure uses suggested_value (not default) for total_sensor and 0.0001 tariff step
+        flow = cf_mod.WattologyConfigFlow()
+        flow.hass = hass
+        flow._get_reconfigure_entry = lambda: entry  # type: ignore[attr-defined]
+        opt_calls: list[tuple[str, Any, Any]] = []
+        orig_optional = cf_mod.vol.Optional
+
+        def _spy_optional(k: Any, default: Any = None, description: Any = None) -> Any:
+            opt_calls.append((k, default, description))
+            return orig_optional(k, default=default, description=description)
+
+        with patch.object(cf_mod.vol, "Optional", side_effect=_spy_optional):
+            form = asyncio.run(flow.async_step_reconfigure(None))
+        total_calls = [c for c in opt_calls if c[0] == CONF_TOTAL_SENSOR]
+        self.assertEqual(len(total_calls), 1)
+        self.assertIsNone(total_calls[0][1])  # no `default=` locking user out of clearing
+        self.assertEqual(total_calls[0][2], {"suggested_value": "sensor.grid_total"})
+        kwh_selector = form["data_schema"][CONF_KWH_RATE]
+        self.assertAlmostEqual(kwh_selector["step"], 0.0001, places=6)
+
+        # 4. Reset to detected uses extract_circuit_phase_map, strips virtual total, and clears stale circuits/metered
+        mock_topo = AsyncMock(return_value={
+            "topology": "hybrid",
+            "total_sensor": "virtual:sum_of_phases",
+            "phase_sensors": ["sensor.circuit_hvac", "virtual:unmonitored_A", "sensor.phase_b"],
+            "parent_phase_sensors": ["sensor.phase_a", "sensor.phase_b"],
+            "monitored_circuits": ["sensor.circuit_hvac"],
+            "virtual_phase_residuals": {
+                "virtual:unmonitored_A": {
+                    "parent": "sensor.phase_a",
+                    "subtract": {"sensor.circuit_hvac": 1.0},
+                }
+            },
+        })
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_topo):
+            asyncio.run(flow.async_step_reconfigure({"reset_to_detected": True}))
+            self.assertEqual(flow._pending_reset_opts[CONF_TOTAL_SENSOR], "auto")
+            self.assertEqual(flow._pending_reset_opts[CONF_PHASE_SENSORS], ["sensor.phase_a", "sensor.phase_b"])
+            self.assertEqual(flow._pending_reset_opts.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
+            self.assertNotIn(CONF_METERED_SENSORS, flow._pending_reset_opts)
+
+            # Submitting after reset persists the reset (clears stale metered_sensors & updates circuits)
+            asyncio.run(flow.async_step_reconfigure({
+                CONF_PHASE_SENSORS: ["sensor.phase_a", "sensor.phase_b"],
+                CONF_DOMAINS: ["light"],
+                CONF_KWH_RATE: 0.25,
+            }))
+            self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
+            self.assertNotIn(CONF_METERED_SENSORS, entry.options)
+            self.assertEqual(entry.options.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
+
 
 if __name__ == "__main__":
     unittest.main()

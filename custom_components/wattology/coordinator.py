@@ -6,6 +6,7 @@ import asyncio
 import copy
 import datetime as dt
 import logging
+import math
 import time
 from typing import Any, Callable
 
@@ -159,11 +160,27 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             domains_str = str(raw_domains or DEFAULT_DOMAINS)
 
         raw_ov = self._get_opt(CONF_DEVICE_OVERRIDES, {}) or {}
-        clean_ov = (
-            {str(k): float(v) for k, v in raw_ov.items() if v is not None and float(v) >= 0.0}
-            if isinstance(raw_ov, dict)
-            else {}
-        )
+        clean_ov: dict[str, float] = {}
+        if isinstance(raw_ov, dict):
+            for k, v in raw_ov.items():
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv >= 0.0:
+                    clean_ov[str(k)] = fv
+
+        raw_hours = self._get_opt(CONF_HOURS, DEFAULT_HOURS)
+        try:
+            hours_val = float(raw_hours)
+            if not math.isfinite(hours_val) or hours_val <= 0.0:
+                hours_val = float(DEFAULT_HOURS)
+            else:
+                hours_val = max(1.0, min(hours_val, 2160.0))
+        except (TypeError, ValueError):
+            hours_val = float(DEFAULT_HOURS)
 
         raw_circuits = self._get_opt(CONF_CIRCUIT_SENSORS, None)
         clean_circuits: dict[str, list[str]] | None = None
@@ -188,7 +205,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             phase_sensors=phase_str,
             circuit_sensors=clean_circuits,
             metered_sensors=metered_str,
-            hours=DEFAULT_HOURS,
+            hours=hours_val,
             domains=domains_str,
             half_life_hours=float(self._get_opt(CONF_HALF_LIFE_HOURS, DEFAULT_HALF_LIFE_HOURS)),
             dimmer_gamma=float(self._get_opt(CONF_DIMMER_GAMMA, DEFAULT_DIMMER_GAMMA)),

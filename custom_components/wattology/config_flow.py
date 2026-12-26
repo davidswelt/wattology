@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -16,10 +17,12 @@ except ImportError:  # pragma: no cover - fallback for older HA / minimal stubs
     flow_section = None
 
 from .const import (
+    CONF_CIRCUIT_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
     CONF_HOURS,
     CONF_KWH_RATE,
+    CONF_METERED_SENSORS,
     CONF_PHASE_SENSORS,
     CONF_TOTAL_SENSOR,
     DEFAULT_DOMAINS,
@@ -31,6 +34,7 @@ from .core.backends import TOPOLOGY_PREFETCH_HOURS
 from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
+    extract_circuit_phase_map,
 )
 from .ha_native import NativeHAInterface, snapshot_ha_context
 
@@ -347,24 +351,36 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if user_input.get("reset_to_detected"):
                 detected_total = ""
                 detected_phases: list[str] = []
+                detected_circuits: dict[str, list[str]] = {}
                 try:
                     topo = await _async_detect_topology_with_history(self.hass)
-                    detected_total = str(topo.get("total_sensor") or "")
-                    detected_phases = _parse_sensor_list(topo.get("phase_sensors"))
+                    raw_tot = str(topo.get("total_sensor") or "").strip()
+                    detected_total = "" if raw_tot.startswith("virtual:") else raw_tot
+                    detected_phases, detected_circuits = extract_circuit_phase_map(topo)
                 except Exception:
                     pass
                 # Reset ONLY topology / meter & model settings; preserve device power overrides
-                self._pending_reset_opts = {
+                # and drop stale manual circuit/metered overrides.
+                reset_opts: dict[str, Any] = {
                     CONF_TOTAL_SENSOR: detected_total or "auto",
                     CONF_PHASE_SENSORS: detected_phases,
                     CONF_HOURS: DEFAULT_HOURS,
                     CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
                     CONF_DEVICE_OVERRIDES: preserved_overrides,
                 }
+                if detected_circuits:
+                    reset_opts[CONF_CIRCUIT_SENSORS] = detected_circuits
+                self._pending_reset_opts = reset_opts
                 return await self.async_step_reconfigure(None)
 
-            merged = dict(existing_opts)
-            merged[CONF_TOTAL_SENSOR] = str(user_input.get(CONF_TOTAL_SENSOR) or "auto")
+            base_opts = (
+                dict(self._pending_reset_opts)
+                if self._pending_reset_opts is not None
+                else dict(existing_opts)
+            )
+            merged = dict(base_opts)
+            raw_tot_in = str(user_input.get(CONF_TOTAL_SENSOR) or "").strip()
+            merged[CONF_TOTAL_SENSOR] = raw_tot_in if raw_tot_in else "auto"
             merged[CONF_PHASE_SENSORS] = _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
             merged[CONF_DOMAINS] = _parse_domain_list(user_input.get(CONF_DOMAINS))
             merged[CONF_KWH_RATE] = float(user_input.get(CONF_KWH_RATE, 0.0))
@@ -408,7 +424,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         cur_rate = _current_assumed_rate(self.hass, coord, opts)
 
         total_key = (
-            vol.Optional(CONF_TOTAL_SENSOR, default=cur_total)
+            vol.Optional(CONF_TOTAL_SENSOR, description={"suggested_value": cur_total})
             if cur_total
             else vol.Optional(CONF_TOTAL_SENSOR)
         )
@@ -438,7 +454,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ),
                 vol.Optional(CONF_KWH_RATE, default=cur_rate): selector.NumberSelector(
                     selector.NumberSelectorConfig(
-                        min=0.0, max=10000.0, step=0.001, mode=selector.NumberSelectorMode.BOX
+                        min=0.0, max=10000.0, step=0.0001, mode=selector.NumberSelectorMode.BOX
                     )
                 ),
                 vol.Optional("reset_to_detected", default=False): selector.BooleanSelector(),
@@ -475,9 +491,16 @@ class WattologyOptionsFlow(config_entries.OptionsFlow):
     ) -> config_entries.ConfigFlowResult:
         """Edit or clear power overrides for any number of devices in one form."""
         opts = dict(self.config_entry.options or {})
-        existing_overrides: dict[str, float] = {
-            str(k): float(v) for k, v in (opts.get(CONF_DEVICE_OVERRIDES) or {}).items()
-        }
+        existing_overrides: dict[str, float] = {}
+        raw_ov = opts.get(CONF_DEVICE_OVERRIDES)
+        if isinstance(raw_ov, dict):
+            for k, v in raw_ov.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv >= 0.0:
+                    existing_overrides[str(k)] = fv
 
         if user_input is not None:
             new_overrides: dict[str, float] = {}
