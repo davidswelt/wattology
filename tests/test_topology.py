@@ -735,6 +735,46 @@ class TestPowerTopology(unittest.TestCase):
         discovered = pnf.discover_entity_ids(states, entity_category_map=cat_map)
         self.assertEqual(discovered, ["light.kitchen_ceiling", "switch.coffee_maker"])
 
+    def test_mirror_dedup_keeps_unrelated_low_duty_panel_circuits(self) -> None:
+        """Two low-duty circuits (<2.5% active each) on the same panel device_id must NOT
+        be falsely dropped as identical mirrors during topology discovery."""
+        n = 400
+        t0 = dt.datetime(2026, 12, 24, 0, 0, tzinfo=dt.timezone.utc)
+        c_base = np.full(n, 250.0)
+        c_hvac = np.where((np.arange(n) % 40) < 15, 1200.0, 20.0)
+        # Microwave active only 6/400 samples (1.5%), kettle active 6/400 different samples (1.5%)
+        c_micro = np.zeros(n)
+        c_micro[50:56] = 1100.0
+        c_kettle = np.zeros(n)
+        c_kettle[200:206] = 1500.0
+        tot = c_base + c_hvac + c_micro + c_kettle
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": (t0 + dt.timedelta(minutes=5 * i)).isoformat()}
+                for i, v in enumerate(arr)
+            ]
+
+        eids = ["sensor.panel_total", "sensor.panel_base", "sensor.panel_hvac", "sensor.panel_micro", "sensor.panel_kettle"]
+        states = [
+            {"entity_id": e, "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
+            for e in eids
+        ]
+        dev_map = {e: "dev_panel" for e in eids}
+        hist = {
+            "sensor.panel_total": _rows(tot),
+            "sensor.panel_base": _rows(c_base),
+            "sensor.panel_hvac": _rows(c_hvac),
+            "sensor.panel_micro": _rows(c_micro),
+            "sensor.panel_kettle": _rows(c_kettle),
+        }
+        topo = pnf.discover_power_meter_topology(states, history_by_entity=hist, device_map=dev_map)
+        self.assertEqual(topo["topology"], "per-circuit")
+        self.assertEqual(
+            set(topo["phase_sensors"]),
+            {"sensor.panel_base", "sensor.panel_hvac", "sensor.panel_micro", "sensor.panel_kettle"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

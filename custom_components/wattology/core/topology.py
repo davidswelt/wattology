@@ -360,16 +360,27 @@ def _discover_topology_from_history(
                 j = idxs[b_pos]
                 if j in dropped:
                     continue
-                # Use 95th percentile (not median) so two intermittent appliances on
-                # the same panel device (both off >50% of the time) are never confused
-                # for identical mirror entities.
+                # Compare strictly on active samples (|y| > 5 W) so two unrelated
+                # low-duty circuits on the same breaker panel (e.g., microwave and
+                # kettle each active <2.5% of the window) are never confused for mirrors.
+                yi = Y[:, i]
+                yj = Y[:, j]
+                active_pair = (np.abs(yi) > 5.0) | (np.abs(yj) > 5.0)
+                if int(np.sum(active_pair)) < 5:
+                    continue
+                yi_a = yi[active_pair]
+                yj_a = yj[active_pair]
                 p95_scale = max(
-                    float(np.percentile(np.abs(Y[:, i]), 95)),
-                    float(np.percentile(np.abs(Y[:, j]), 95)),
+                    float(np.percentile(np.abs(yi_a), 95)),
+                    float(np.percentile(np.abs(yj_a), 95)),
                     1.0,
                 )
-                p95_diff = float(np.percentile(np.abs(Y[:, i] - Y[:, j]), 95))
+                p95_diff = float(np.percentile(np.abs(yi_a - yj_a), 95))
                 if p95_diff <= max(2.0, 0.02 * p95_scale):
+                    if float(np.std(yi_a)) > 2.0 and float(np.std(yj_a)) > 2.0:
+                        corr = float(np.corrcoef(yi_a, yj_a)[0, 1])
+                        if not np.isfinite(corr) or corr < 0.98:
+                            continue
                     ei, ej = active_ids[i], active_ids[j]
                     # Prefer *_power over *_instantaneous_demand; otherwise keep earlier name.
                     if "instantaneous_demand" in ei and "instantaneous_demand" not in ej:
