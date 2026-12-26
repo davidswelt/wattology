@@ -260,26 +260,49 @@ class WattologySettingsCard extends HTMLElement {
     }, 3000);
   }
 
-  async _resetTopology() {
+  async _resetTopology(apply = true) {
     if (!this._hass || this._saving) return;
+    const prevUpdated = this._data?.topology?.updated_at || null;
+    this._error = null;
     this._saving = true;
     this._render();
     try {
       const res = await this._hass.callWS({
         type: "wattology/reset_topology",
-        apply: true,
+        apply: Boolean(apply),
       });
-      this._data = res;
-      this._topoDraft = this._makeTopoDraft(res.options);
       this._saving = false;
+      const detObj = res.detected || {};
+      if (apply) {
+        this._data = res;
+        this._topoDraft = this._makeTopoDraft(res.options);
+      } else {
+        this._topoDraft = this._makeTopoDraft({
+          ...(this._topoDraft || res.options || {}),
+          total_sensor: detObj.total_sensor || "",
+          phase_sensors: detObj.phase_sensors || [],
+          circuit_sensors: detObj.circuit_sensors || {},
+          metered_sensors: detObj.metered_sensors || [],
+        });
+      }
       const nPh = this._topoDraft.phase_sensors.length;
       const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
-      const det = res.detected?.total_sensor || res.options.total_sensor || "auto";
-      this._showToast(
-        `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
-          nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
-        }).`
-      );
+      const det = detObj.total_sensor || res.options?.total_sensor || "auto";
+      if (apply && res.refit_started) {
+        this._relearning = true;
+        this._showToast(
+          `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
+            nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
+          }) — re-learning loads in background…`
+        );
+        this._startRelearnPoll(prevUpdated);
+      } else {
+        this._showToast(
+          `Re-detected topology (${det}, ${nPh} phase${nPh === 1 ? "" : "s"}${
+            nCirc ? ` + ${nCirc} circuit${nCirc === 1 ? "" : "s"}` : ""
+          })${apply ? "." : " — click Save to apply."}`
+        );
+      }
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -289,6 +312,8 @@ class WattologySettingsCard extends HTMLElement {
 
   async _saveTopology() {
     if (!this._hass || this._saving || !this._topoDraft) return;
+    const prevUpdated = this._data?.topology?.updated_at || null;
+    this._error = null;
     this._saving = true;
     this._render();
     try {
@@ -306,7 +331,13 @@ class WattologySettingsCard extends HTMLElement {
       this._saving = false;
       this._screen = "main";
       this._openDropdown = null;
-      this._showToast("Saved Energy Sensors & Settings (device overrides preserved).");
+      if (res.refit_started) {
+        this._relearning = true;
+        this._showToast("Saved Energy Sensors & Settings — re-learning loads in background…");
+        this._startRelearnPoll(prevUpdated);
+      } else {
+        this._showToast("Saved Energy Sensors & Settings (device overrides preserved).");
+      }
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -1361,7 +1392,7 @@ class WattologySettingsCard extends HTMLElement {
     };
     root.getElementById("back-main")?.addEventListener("click", goBack);
     root.getElementById("cancel-topo")?.addEventListener("click", goBack);
-    root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology());
+    root.getElementById("reset-topo-sub")?.addEventListener("click", () => this._resetTopology(false));
     root.getElementById("save-topo")?.addEventListener("click", () => {
       const r = Number(root.getElementById("inp-rate")?.value);
       if (!isNaN(r)) this._topoDraft.kwh_rate = r;

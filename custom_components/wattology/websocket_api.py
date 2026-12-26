@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import logging
+import math
 from typing import Any
 
 import voluptuous as vol
 
 from .config_flow import (
     _CONTROLLABLE_DOMAIN_OPTIONS,
+    _async_detect_topology_with_history,
     _build_override_groups,
     _current_assumed_rate,
     _parse_domain_list,
@@ -290,17 +292,23 @@ def async_register_websocket_commands(hass: Any) -> None:
         if entry is None:
             connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
             return
-        clean_ov = {
-            str(k): round(float(v), 1)
-            for k, v in (msg.get("overrides") or {}).items()
-            if float(v) >= 0.0
-        }
+        clean_ov = {}
+        for k, v in (msg.get("overrides") or {}).items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv >= 0.0:
+                clean_ov[str(k)] = round(fv, 1)
         merged = dict(getattr(entry, "options", None) or {})
         merged[CONF_DEVICE_OVERRIDES] = clean_ov
         _apply_options_update(hass, entry, coord, merged)
 
         if msg.get("relearn") and coord is not None:
-            hass.async_create_task(coord.async_request_refresh())
+            if hasattr(coord, "create_background_task"):
+                coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_override_refit")
+            else:
+                hass.async_create_task(coord.async_request_refresh())
 
         connection.send_result(msg["id"], build_settings_payload(hass))
 
@@ -343,10 +351,31 @@ def async_register_websocket_commands(hass: Any) -> None:
                 m for m in _parse_sensor_list(msg.get("metered_sensors")) if m not in used_topo
             ]
         merged[CONF_DOMAINS] = _parse_domain_list(msg.get("domains"))
-        merged[CONF_KWH_RATE] = max(0.0, float(msg.get("kwh_rate", 0.0)))
+        raw_rate = float(msg.get("kwh_rate", 0.0))
+        merged[CONF_KWH_RATE] = raw_rate if (math.isfinite(raw_rate) and 0.0 <= raw_rate <= 100.0) else 0.0
         merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
+
+        model_keys = (
+            CONF_TOTAL_SENSOR,
+            CONF_PHASE_SENSORS,
+            CONF_CIRCUIT_SENSORS,
+            CONF_METERED_SENSORS,
+            CONF_DOMAINS,
+        )
+        topology_changed = any(existing.get(k) != merged.get(k) for k in model_keys)
         _apply_options_update(hass, entry, coord, merged)
-        connection.send_result(msg["id"], build_settings_payload(hass))
+
+        refit_started = False
+        if topology_changed and coord is not None:
+            if hasattr(coord, "create_background_task"):
+                coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_topology_refit")
+            else:
+                hass.async_create_task(coord.async_request_refresh())
+            refit_started = True
+
+        payload = build_settings_payload(hass)
+        payload["refit_started"] = refit_started
+        connection.send_result(msg["id"], payload)
 
     @websocket_api.websocket_command(
         {
@@ -370,10 +399,7 @@ def async_register_websocket_commands(hass: Any) -> None:
         detected_metered: list[str] = []
         try:
             snap = snapshot_ha_context(hass)
-            topo = discover_power_meter_topology(
-                snap["states"],
-                device_map=snap["device_map"],
-            )
+            topo = await _async_detect_topology_with_history(hass)
             detected_total = str(topo.get("total_sensor") or "")
             if detected_total.startswith("virtual:"):
                 detected_total = ""
@@ -385,19 +411,27 @@ def async_register_websocket_commands(hass: Any) -> None:
                 device_map=snap["device_map"],
             )
         except Exception as exc:
-            _LOGGER.debug("Live topology detection during reset fell back to auto: %s", exc)
+            _LOGGER.debug("History-verified topology detection during reset fell back to auto: %s", exc)
 
-        merged: dict[str, Any] = {
-            CONF_TOTAL_SENSOR: detected_total or "auto",
-            CONF_PHASE_SENSORS: detected_phases,
-            CONF_CIRCUIT_SENSORS: detected_circuits,
-            CONF_HOURS: DEFAULT_HOURS,
-            CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
-            CONF_DEVICE_OVERRIDES: preserved_overrides,
-        }
+        refit_started = False
         if msg.get("apply", True):
+            merged: dict[str, Any] = {
+                CONF_TOTAL_SENSOR: "auto",
+                CONF_PHASE_SENSORS: "auto",
+                CONF_HOURS: DEFAULT_HOURS,
+                CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
+                CONF_DEVICE_OVERRIDES: preserved_overrides,
+            }
             _apply_options_update(hass, entry, coord, merged)
+            if coord is not None:
+                if hasattr(coord, "create_background_task"):
+                    coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_reset_refit")
+                else:
+                    hass.async_create_task(coord.async_request_refresh())
+                refit_started = True
+
         payload = build_settings_payload(hass)
+        payload["refit_started"] = refit_started
         payload["detected"] = {
             "total_sensor": detected_total,
             "phase_sensors": detected_phases,

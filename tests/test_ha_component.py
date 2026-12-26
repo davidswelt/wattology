@@ -1401,6 +1401,122 @@ class TestHAComponent(unittest.TestCase):
         asyncio.run(_run_cancel())
         self.assertEqual(coord2.status, "ready")
 
+    def test_ws_save_and_reset_topology_trigger_refit_and_use_history_detection(self) -> None:
+        _install_ha_stubs()
+        from unittest.mock import AsyncMock, patch
+        from custom_components.wattology.const import CONF_DEVICE_OVERRIDES, CONF_TOTAL_SENSOR, DOMAIN
+        from custom_components.wattology import websocket_api as ws_mod
+
+        handlers: dict[str, Any] = {}
+        ws_stub = types.ModuleType("homeassistant.components.websocket_api")
+        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+        ws_stub.require_admin = lambda fn: fn
+        ws_stub.async_response = lambda fn: fn
+        ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
+        prev_ws = sys.modules.get("homeassistant.components.websocket_api")
+        sys.modules["homeassistant.components.websocket_api"] = ws_stub
+
+        refit_tasks: list[Any] = []
+
+        class _StubCoord:
+            model = None
+            status = "ready"
+
+            def create_background_task(self, coro: Any, name: str) -> Any:
+                refit_tasks.append((name, coro))
+                return coro
+
+            async def async_request_refresh(self) -> None:
+                pass
+
+            def _refresh_live_subscription(self) -> None:
+                pass
+
+            def compute_live_rooms(self, *, force: bool = False) -> None:
+                return None
+
+            def _build_payload(self) -> dict[str, Any]:
+                return {}
+
+            def async_set_updated_data(self, _d: Any) -> None:
+                pass
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.results: list[dict[str, Any]] = []
+
+            def send_result(self, _id: int, payload: dict[str, Any]) -> None:
+                self.results.append(payload)
+
+            def send_error(self, _id: int, code: str, msg: str) -> None:
+                raise AssertionError(f"Unexpected WS error {code}: {msg}")
+
+        try:
+            hass = _FakeHass([])
+            entry = types.SimpleNamespace(
+                entry_id="ws_entry_1",
+                data={},
+                options={CONF_DEVICE_OVERRIDES: {"light.a": 42.0}},
+            )
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+            hass.data[DOMAIN] = {entry.entry_id: _StubCoord()}
+            ws_mod.async_register_websocket_commands(hass)
+
+            conn = _FakeConn()
+            # 1. Saving a new total_sensor triggers a background refit
+            asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                "id": 1,
+                "total_sensor": "sensor.new_meter",
+                "phase_sensors": [],
+                "circuit_sensors": {},
+                "metered_sensors": [],
+                "domains": ["light"],
+                "kwh_rate": 0.25,
+            }))
+            self.assertTrue(conn.results[-1]["refit_started"])
+            self.assertEqual(len(refit_tasks), 1)
+            refit_tasks[-1][1].close()
+            refit_tasks.clear()
+
+            # 2. Saving tariff-only change does NOT trigger a refit
+            asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                "id": 2,
+                "total_sensor": "sensor.new_meter",
+                "phase_sensors": [],
+                "circuit_sensors": {},
+                "metered_sensors": [],
+                "domains": ["light"],
+                "kwh_rate": 0.30,
+            }))
+            self.assertFalse(conn.results[-1]["refit_started"])
+            self.assertEqual(len(refit_tasks), 0)
+
+            # 3. Reset with apply=False uses history-verified detection without mutating entry.options
+            mock_hist_topo = AsyncMock(return_value={
+                "topology": "single",
+                "total_sensor": "sensor.detected_meter",
+                "phase_sensors": [],
+            })
+            with patch.object(ws_mod, "_async_detect_topology_with_history", mock_hist_topo):
+                asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 3, "apply": False}))
+                self.assertEqual(mock_hist_topo.await_count, 1)
+                self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "sensor.new_meter")
+                self.assertEqual(conn.results[-1]["detected"]["total_sensor"], "sensor.detected_meter")
+                self.assertFalse(conn.results[-1]["refit_started"])
+
+                # 4. Reset with apply=True resets options to "auto" (preserving overrides) and triggers refit
+                asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 4, "apply": True}))
+                self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
+                self.assertEqual(entry.options[CONF_DEVICE_OVERRIDES], {"light.a": 42.0})
+                self.assertTrue(conn.results[-1]["refit_started"])
+                self.assertEqual(len(refit_tasks), 1)
+                refit_tasks[-1][1].close()
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("homeassistant.components.websocket_api", None)
+            else:
+                sys.modules["homeassistant.components.websocket_api"] = prev_ws
+
 
 if __name__ == "__main__":
     unittest.main()
