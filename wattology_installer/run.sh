@@ -5,6 +5,7 @@ SRC="/opt/wattology"
 DEST_ROOT="/homeassistant/custom_components"
 DEST="${DEST_ROOT}/wattology"
 STAGING="${DEST_ROOT}/.wattology.staging"
+BACKUP="${DEST_ROOT}/.wattology.backup"
 
 if [ ! -f "${SRC}/manifest.json" ]; then
     bashio::log.error "Bundled Wattology payload missing at ${SRC}."
@@ -17,20 +18,38 @@ if [ -f "${DEST}/manifest.json" ]; then
     OLD_VERSION="$(jq -r '.version // "unknown"' "${DEST}/manifest.json")"
 fi
 
-if [ "${OLD_VERSION}" = "${NEW_VERSION}" ]; then
-    bashio::log.info "Wattology ${NEW_VERSION} is already installed; standing by for future updates."
+IS_UP_TO_DATE="$(jq -rn --arg old "${OLD_VERSION}" --arg new "${NEW_VERSION}" '
+    def ver: split(".") | map(tonumber? // 0);
+    if ($old == "none" or $old == "unknown" or $new == "unknown") then "false"
+    elif ($old | ver) >= ($new | ver) then "true"
+    else "false"
+    end
+')"
+
+if [ "${IS_UP_TO_DATE}" = "true" ]; then
+    bashio::log.info "Wattology ${OLD_VERSION} (>= ${NEW_VERSION}) is already installed; standing by for future updates."
 else
     bashio::log.info "Installing Wattology ${NEW_VERSION} (previous: ${OLD_VERSION}) into ${DEST}..."
 
     mkdir -p "${DEST_ROOT}"
-    rm -rf "${STAGING}"
+    rm -rf "${STAGING}" "${BACKUP}"
     cp -a "${SRC}" "${STAGING}"
 
     # Clean any stray caches if present
     find "${STAGING}" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 
-    rm -rf "${DEST}"
-    mv "${STAGING}" "${DEST}"
+    if [ -e "${DEST}" ]; then
+        mv "${DEST}" "${BACKUP}"
+    fi
+    if mv "${STAGING}" "${DEST}"; then
+        rm -rf "${BACKUP}"
+    else
+        bashio::log.error "Failed to swap staged Wattology payload into ${DEST}; rolling back."
+        if [ -e "${BACKUP}" ]; then
+            mv "${BACKUP}" "${DEST}" || true
+        fi
+        exit 1
+    fi
 
     bashio::log.info "Wattology ${NEW_VERSION} installed successfully."
 
@@ -44,7 +63,7 @@ else
         PAYLOAD="$(jq -nc --arg title "Wattology ${NEW_VERSION} Ready" --arg msg "${MSG}" \
             '{notification_id: "wattology_installer", title: $title, message: $msg}')"
 
-        curl -fsS -X POST \
+        curl -fsS --connect-timeout 5 --max-time 15 -X POST \
             -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "${PAYLOAD}" \
@@ -56,8 +75,10 @@ fi
 
 # Stay alive idly (~1 MB RAM) so future 1-click Updates in Home Assistant
 # automatically start the new container and install the updated payload.
-trap 'exit 0' TERM INT
+SLEEP_PID=""
+trap 'if [ -n "${SLEEP_PID}" ]; then kill "${SLEEP_PID}" 2>/dev/null || true; fi; exit 0' TERM INT
 while true; do
     sleep 3600 &
-    wait $! || true
+    SLEEP_PID=$!
+    wait "${SLEEP_PID}" || true
 done
