@@ -244,12 +244,37 @@ class TestReplayBundle(unittest.TestCase):
         replay = ReplayHAInterface({"history": {"sensor.tot": rows}})
         # Request [36h, 80h]: must include 24h (start-time state), 48h, 72h; must exclude 0h and 96h
         out = replay.get_history(
-            ["sensor.tot"],
+            ["sensor.tot", "sensor.missing"],
             start=base + dt.timedelta(hours=36),
             end=base + dt.timedelta(hours=80),
         )
         states = [r["state"] for r in out["sensor.tot"]]
         self.assertEqual(states, ["200.0", "300.0", "400.0"])
+        self.assertEqual(out["sensor.missing"], [])
+
+        # Exact match at t == start must NOT duplicate pre-start row; naive datetimes treated as UTC
+        out_exact = replay.get_history(
+            ["sensor.tot"],
+            start=dt.datetime(2026, 6, 2, 0, 0),  # naive == +24h exact
+            end=dt.datetime(2026, 6, 3, 0, 0),    # naive == +48h exact
+        )
+        self.assertEqual([r["state"] for r in out_exact["sensor.tot"]], ["200.0", "300.0"])
+
+        # Unsorted history still picks the LATEST pre-start state, and returned rows are deep-copied
+        replay_unsorted = ReplayHAInterface({"history": {"sensor.tot": [rows[1], rows[0], rows[2]]}})
+        out_u = replay_unsorted.get_history(
+            ["sensor.tot"],
+            start=base + dt.timedelta(hours=36),
+            end=base + dt.timedelta(hours=60),
+        )
+        self.assertEqual([r["state"] for r in out_u["sensor.tot"]], ["200.0", "300.0"])
+        out_u["sensor.tot"][0]["state"] = "MUTATED"
+        out_u2 = replay_unsorted.get_history(
+            ["sensor.tot"],
+            start=base + dt.timedelta(hours=36),
+            end=base + dt.timedelta(hours=60),
+        )
+        self.assertEqual(out_u2["sensor.tot"][0]["state"], "200.0")
 
 
 if __name__ == "__main__":

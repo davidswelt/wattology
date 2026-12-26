@@ -856,6 +856,30 @@ class TestHAComponent(unittest.TestCase):
         self.assertIn(8010.0, cs_hi.vals.tolist())
         self.assertAlmostEqual(float(cs_hi.vals[-1]), 8011.0, places=1)
 
+        # Green-refactor-green edge cases: all-unavailable -> empty; single valid row -> not duplicated;
+        # sub-deadband chatter still thinned while heartbeat (>=300s) emits.
+        cs_unavail = _compact_sensor_rows([
+            {"state": "unavailable", "last_changed": t0.isoformat()},
+            {"state": "unknown", "last_changed": (t0 + dt.timedelta(seconds=10)).isoformat()},
+        ])
+        self.assertEqual(len(cs_unavail), 0)
+
+        cs_single = _compact_sensor_rows([
+            {"state": "42.0", "last_changed": t0.isoformat()},
+            {"state": "unavailable", "last_changed": (t0 + dt.timedelta(seconds=10)).isoformat()},
+        ])
+        self.assertEqual(len(cs_single), 1)
+        self.assertAlmostEqual(float(cs_single.vals[0]), 42.0, places=1)
+
+        chatter_rows = [
+            {"state": "1.0" if i % 2 == 0 else "2.0", "last_changed": (t0 + dt.timedelta(seconds=10 * i)).isoformat()}
+            for i in range(40)
+        ]
+        cs_chat = _compact_sensor_rows(chatter_rows, default_unit="W")
+        # 40 rows over 390s -> first + 1 heartbeat at 300s + final valid = 3 rows (heavy thinning preserved)
+        self.assertLessEqual(len(cs_chat), 4)
+        self.assertAlmostEqual(float(cs_chat.vals[-1]), 2.0, places=1)
+
     def test_native_history_trim_and_recording_replay_compat(self) -> None:
         _install_ha_stubs()
         from custom_components.wattology.core.model import CompactSeries
@@ -1671,17 +1695,22 @@ class TestHAComponent(unittest.TestCase):
         from custom_components.wattology.sensor import RoomEstimatedPowerSensor
         from custom_components.wattology.switch import ShowACPhasesSwitch
 
-        # 1. Pure-ASCII & empty behavior preserved
+        # 1. Pure-ASCII, numbered ASCII, accented Latin & empty behavior preserved (backwards-compatible)
         self.assertEqual(slugify_area("Living Room"), "living_room")
+        self.assertEqual(slugify_area("Room 1"), "room_1")
+        self.assertEqual(slugify_area("101"), "101")
+        self.assertEqual(slugify_area("Küche"), "k_che")
+        self.assertEqual(slugify_area("Café"), "caf")
         self.assertEqual(slugify_area(""), "unassigned")
         self.assertEqual(slugify_area("Unassigned"), "unassigned")
 
-        # 2. Non-ASCII area names must produce distinct, non-'unassigned' unique_ids
+        # 2. Non-ASCII area names must produce distinct, deterministic, non-'unassigned' unique_ids
         s_cn1 = slugify_area("客厅")
         s_cn2 = slugify_area("卧室")
         s_ru = slugify_area("Кухня")
         s_cn_num1 = slugify_area("客厅 1")
         s_cn_num2 = slugify_area("卧室 1")
+        self.assertEqual(s_cn1, slugify_area("客厅"))
         self.assertNotEqual(s_cn1, "unassigned")
         self.assertNotEqual(s_cn2, "unassigned")
         self.assertEqual(len({s_cn1, s_cn2, s_ru, s_cn_num1, s_cn_num2}), 5)
@@ -1692,6 +1721,12 @@ class TestHAComponent(unittest.TestCase):
         ent1 = RoomEstimatedPowerSensor(coord, entry.entry_id, "客厅")
         ent2 = RoomEstimatedPowerSensor(coord, entry.entry_id, "卧室")
         self.assertNotEqual(ent1._attr_unique_id, ent2._attr_unique_id)
+
+        from custom_components.wattology.sensor import CumulativeEnergySensor
+
+        en1 = CumulativeEnergySensor(coord, entry.entry_id, area="客厅")
+        en2 = CumulativeEnergySensor(coord, entry.entry_id, area="卧室")
+        self.assertNotEqual(en1._attr_unique_id, en2._attr_unique_id)
 
         # 3. ShowACPhasesSwitch disables HA polling
         sw = ShowACPhasesSwitch(coord, entry.entry_id)
@@ -1747,10 +1782,18 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(cfg_clamp.dimmer_gamma, float(DEFAULT_DIMMER_GAMMA))
 
         # 2. Reconfigure submission with CONF_KWH_RATE=None or cleared total_sensor
+        #    also preserves existing circuit/metered options when NOT resetting!
+        from custom_components.wattology.const import CONF_CIRCUIT_SENSORS, CONF_METERED_SENSORS
+
         entry_reconf = types.SimpleNamespace(
             entry_id="test_reconf_none_rate",
             data={},
-            options={CONF_TOTAL_SENSOR: "sensor.old_tot", CONF_KWH_RATE: 0.22},
+            options={
+                CONF_TOTAL_SENSOR: "sensor.old_tot",
+                CONF_CIRCUIT_SENSORS: {"sensor.c1": ["sensor.p1"]},
+                CONF_METERED_SENSORS: ["sensor.plug1"],
+                CONF_KWH_RATE: 0.22,
+            },
         )
         flow = cf_mod.WattologyConfigFlow()
         flow.hass = hass
@@ -1763,6 +1806,8 @@ class TestHAComponent(unittest.TestCase):
         }))
         self.assertEqual(entry_reconf.options[CONF_TOTAL_SENSOR], "auto")
         self.assertEqual(entry_reconf.options[CONF_KWH_RATE], 0.0)
+        self.assertEqual(entry_reconf.options[CONF_CIRCUIT_SENSORS], {"sensor.c1": ["sensor.p1"]})
+        self.assertEqual(entry_reconf.options[CONF_METERED_SENSORS], ["sensor.plug1"])
 
 
 if __name__ == "__main__":
