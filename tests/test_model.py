@@ -1342,6 +1342,20 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(float(X[5, 0]), 1.0)
         self.assertAlmostEqual(float(y_tot[5]), 700.0, places=2)
 
+    def test_extract_watts_arrays_filters_non_finite_and_sorts_compact_series(self) -> None:
+        """CompactSeries with NaN/inf values or unsorted timestamps must be sanitized
+        identically to state-dict rows so downstream NNLS cannot be poisoned."""
+        from custom_components.wattology.core.model import CompactSeries, _extract_watts_arrays
+
+        cs = CompactSeries(
+            np.array([300.0, 100.0, 200.0, np.nan, 400.0], dtype=np.float64),
+            np.array([0.3, 0.1, np.nan, 0.5, np.inf], dtype=np.float64),
+            unit="kW",
+        )
+        t_arr, v_arr = _extract_watts_arrays(cs)
+        self.assertEqual(t_arr.tolist(), [100.0, 300.0])
+        self.assertEqual(v_arr.tolist(), [100.0, 300.0])
+
 
 if __name__ == "__main__":
     unittest.main()

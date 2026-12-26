@@ -146,6 +146,12 @@ def _extract_watts_arrays(
             return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
         ts_arr = rows.ts
         vals_arr = rows.vals
+        finite = np.isfinite(ts_arr) & np.isfinite(vals_arr)
+        if not bool(np.all(finite)):
+            ts_arr = ts_arr[finite]
+            vals_arr = vals_arr[finite]
+            if len(ts_arr) == 0:
+                return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
         if len(ts_arr) > 1 and bool(np.any(ts_arr[1:] < ts_arr[:-1])):
             order = np.argsort(ts_arr, kind="mergesort")
             ts_arr = ts_arr[order]
