@@ -151,6 +151,83 @@ class TestBackends(unittest.TestCase):
         self.assertEqual(sync_res["created"], ["sensor.kitchen_estimated_power"])
         self.assertEqual(len(ha.synced_models), 1)
 
+    def test_short_history_channel_auto_skip_and_phase_mismatch_warning(self) -> None:
+        rng = np.random.default_rng(19)
+        n = 200
+        t0 = dt.datetime(2026, 2, 1, tzinfo=dt.timezone.utc)
+        ts_iso = [(t0 + dt.timedelta(minutes=5 * i)).isoformat() for i in range(n)]
+        x_k = np.zeros(n)
+        for s in range(10, n - 10, 20):
+            x_k[s : s + 8] = 1.0
+
+        y_tot = 300.0 + 100.0 * x_k + rng.normal(0, 1.0, n)
+        # Case A (#5): phase_b only starts at index 170 (drops 85% > 70% -> auto-skipped!)
+        # phase_a starts at index 80 (drops 40% -> kept with warning!)
+        def _rows(vals: np.ndarray, start_idx: int = 0, is_dev: bool = False) -> list[dict[str, Any]]:
+            return [
+                {
+                    "state": ("on" if vals[i] > 0.5 else "off") if is_dev else f"{float(vals[i]):.1f}",
+                    "last_changed": ts_iso[i],
+                    "attributes": {} if is_dev else {"unit_of_measurement": "W"},
+                }
+                for i in range(start_idx, len(vals))
+            ]
+
+        states = [
+            {"entity_id": "sensor.tot", "state": "300", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_a", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.ph_b", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.k", "state": "off", "attributes": {}},
+        ]
+        hist_short = {
+            "sensor.tot": _rows(y_tot, 0),
+            "sensor.ph_a": _rows(y_tot * 0.5, 80),   # 40% loss -> kept with warning
+            "sensor.ph_b": _rows(y_tot * 0.5, 170),  # 85% loss -> auto-skipped
+            "light.k": _rows(x_k, 0, is_dev=True),
+        }
+        ha1 = FakeHAInterface(states, {"light.k": "Kitchen"}, {}, hist_short)
+        m1 = pe.PowerEstimator(ha=ha1, store=pe.MemoryModelStore()).fit(
+            pe.FitConfig(
+                total_sensor="sensor.tot",
+                phase_sensors="sensor.ph_a,sensor.ph_b",
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=5 * n),
+        )
+        self.assertNotIn("sensor.ph_b", m1["phase_sensors"])
+        self.assertIn("sensor.ph_a", m1["phase_sensors"])
+        self.assertTrue(any("Skipped sensor.ph_b" in w for w in m1["warnings"]))
+        self.assertTrue(any("sensor.ph_a has shorter history" in w for w in m1["warnings"]))
+
+        # Case B (#6): configured grid phases go negative with PV and don't add up to total_sensor
+        pv = np.where(np.arange(n) % 20 < 10, 1500.0, 0.0)
+        grid_a = (y_tot - pv) * 0.5
+        grid_b = (y_tot - pv) * 0.5
+        hist_mismatch = {
+            "sensor.tot": _rows(y_tot, 0),
+            "sensor.ph_a": _rows(grid_a, 0),
+            "sensor.ph_b": _rows(grid_b, 0),
+            "light.k": _rows(x_k, 0, is_dev=True),
+        }
+        ha2 = FakeHAInterface(states, {"light.k": "Kitchen"}, {}, hist_mismatch)
+        m2 = pe.PowerEstimator(ha=ha2, store=pe.MemoryModelStore()).fit(
+            pe.FitConfig(
+                total_sensor="sensor.tot",
+                phase_sensors="sensor.ph_a,sensor.ph_b",
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=5 * n),
+        )
+        self.assertTrue(any("do not add up to sensor.tot" in w and "negative" in w for w in m2["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
