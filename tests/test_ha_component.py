@@ -869,7 +869,9 @@ class TestHAComponent(unittest.TestCase):
                     {"state": "350", "last_changed": t1.isoformat(), "attributes": {"unit_of_measurement": "W"}},
                 ],
                 "light.kitchen": [
-                    {"state": "on", "last_changed": t0.isoformat(), "attributes": {"brightness": 200, "rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]}},
+                    {"state": "on", "last_changed": t0.isoformat(), "last_updated": t0.isoformat(), "attributes": {"brightness": 100, "rgb_color": [255, 0, 0], "supported_color_modes": ["rgb"]}},
+                    # Mid-session brightness change: last_changed stays frozen at t0, last_updated advances to t1
+                    {"state": "on", "last_changed": t0.isoformat(), "last_updated": t1.isoformat(), "attributes": {"brightness": 255}},
                 ],
                 "switch.fan": [
                     {"state": "on", "last_changed": t0.isoformat(), "attributes": {"friendly_name": "Fan", "icon": "mdi:fan"}},
@@ -883,7 +885,10 @@ class TestHAComponent(unittest.TestCase):
 
         # Native returns CompactSeries for sensors, brightness-only for lights, no attrs for switches
         self.assertIsInstance(res["sensor.total_power"], CompactSeries)
-        self.assertEqual(res["light.kitchen"][0].get("attributes"), {"brightness": 200})
+        self.assertEqual(res["light.kitchen"][0].get("attributes"), {"brightness": 100})
+        self.assertEqual(res["light.kitchen"][1].get("attributes"), {"brightness": 255})
+        # Mid-session dimming preserves last_updated (t1), not frozen last_changed (t0)
+        self.assertEqual(res["light.kitchen"][1]["last_changed"], t1.isoformat())
         self.assertNotIn("attributes", res["switch.fan"][0])
 
         # RecordingHAInterface expands CompactSeries into JSON-serializable dicts

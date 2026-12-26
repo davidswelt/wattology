@@ -187,23 +187,27 @@ def _compact_sensor_rows(
 
 
 def _trim_control_row(row: Any, keep_brightness: bool) -> dict[str, Any]:
-    """Convert a controllable-entity State/dict into a minimal dict (only brightness if light)."""
+    """Convert a controllable-entity State/dict into a minimal dict (only brightness if light).
+
+    Prioritizes `last_updated` over `last_changed` so mid-session attribute changes
+    (such as dimming a light while it stays `on`) retain their actual event timestamp.
+    """
     if isinstance(row, dict):
-        lc = row.get("last_changed") or row.get("last_updated") or ""
+        ts_val = row.get("last_updated") or row.get("last_changed") or ""
         out: dict[str, Any] = {
             "state": str(row.get("state") or ""),
-            "last_changed": str(lc),
+            "last_changed": str(ts_val),
         }
         if keep_brightness:
             attrs = row.get("attributes")
             if isinstance(attrs, dict) and attrs.get("brightness") is not None:
                 out["attributes"] = {"brightness": attrs["brightness"]}
         return out
-    lc_obj = getattr(row, "last_changed", None) or getattr(row, "last_updated", None)
-    lc_str = lc_obj.isoformat() if isinstance(lc_obj, dt.datetime) else str(lc_obj or "")
+    ts_obj = getattr(row, "last_updated", None) or getattr(row, "last_changed", None)
+    ts_str = ts_obj.isoformat() if isinstance(ts_obj, dt.datetime) else str(ts_obj or "")
     out = {
         "state": str(getattr(row, "state", "")),
-        "last_changed": lc_str,
+        "last_changed": ts_str,
     }
     if keep_brightness:
         attrs = getattr(row, "attributes", None)
