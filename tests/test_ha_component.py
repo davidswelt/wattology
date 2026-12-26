@@ -1178,6 +1178,57 @@ class TestHAComponent(unittest.TestCase):
             for c in scheduled_coros:
                 c.close()
 
+    def test_snapshot_captures_entity_categories_from_registry(self) -> None:
+        _install_ha_stubs()
+        from custom_components.wattology.ha_native import NativeHAInterface, snapshot_ha_context
+
+        class _FakeCatEnum:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+        ent_entries = {
+            "switch.cam_notify": types.SimpleNamespace(
+                entity_id="switch.cam_notify", device_id="dev1", area_id=None, entity_category=_FakeCatEnum("config")
+            ),
+            "switch.plug_led": types.SimpleNamespace(
+                entity_id="switch.plug_led", device_id="dev1", area_id=None, entity_category="diagnostic"
+            ),
+            "switch.kettle": types.SimpleNamespace(
+                entity_id="switch.kettle", device_id="dev2", area_id=None, entity_category=None
+            ),
+        }
+
+        er_mod = types.ModuleType("homeassistant.helpers.entity_registry")
+        er_mod.async_get = lambda _h: types.SimpleNamespace(entities=ent_entries)
+        dr_mod = types.ModuleType("homeassistant.helpers.device_registry")
+        dr_mod.async_get = lambda _h: types.SimpleNamespace(async_get=lambda _d: None)
+        ar_mod = types.ModuleType("homeassistant.helpers.area_registry")
+        ar_mod.async_get = lambda _h: types.SimpleNamespace(async_get_area=lambda _a: None)
+
+        prev = {k: sys.modules.get(k) for k in (
+            "homeassistant.helpers.entity_registry",
+            "homeassistant.helpers.device_registry",
+            "homeassistant.helpers.area_registry",
+        )}
+        sys.modules["homeassistant.helpers.entity_registry"] = er_mod
+        sys.modules["homeassistant.helpers.device_registry"] = dr_mod
+        sys.modules["homeassistant.helpers.area_registry"] = ar_mod
+        try:
+            hass = _FakeHass([])
+            snap = snapshot_ha_context(hass)
+            self.assertEqual(
+                snap["entity_category_map"],
+                {"switch.cam_notify": "config", "switch.plug_led": "diagnostic"},
+            )
+            ha = NativeHAInterface(hass, snap)
+            self.assertEqual(ha.get_entity_category_map(), snap["entity_category_map"])
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

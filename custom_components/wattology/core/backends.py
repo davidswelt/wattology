@@ -102,6 +102,10 @@ class HAInterface(ABC):
     def get_device_map(self) -> dict[str, str]:
         """Return `{entity_id: device_id}` from the device registry."""
 
+    def get_entity_category_map(self) -> dict[str, str]:
+        """Return `{entity_id: entity_category}` (`'config'` / `'diagnostic'`) from the entity registry."""
+        return {}
+
     @abstractmethod
     def get_history(
         self,
@@ -318,6 +322,7 @@ class PowerEstimator:
             )
         states_by_id = {s.get("entity_id", ""): s for s in states}
         device_map = self.ha.get_device_map()
+        entity_category_map = self.ha.get_entity_category_map()
 
         prev_model: dict[str, Any] | None = None
         if not cfg.fresh_start:
@@ -439,7 +444,13 @@ class PowerEstimator:
             metered_sensors = []
         else:
             metered_sensors = [x.strip() for x in ms_arg.split(",") if x.strip() and x.strip() in states_by_id]
-        device_ids = discover_entity_ids(states, domains=domains, areas_filter=areas_filter, area_map=area_map)
+        device_ids = discover_entity_ids(
+            states,
+            domains=domains,
+            areas_filter=areas_filter,
+            area_map=area_map,
+            entity_category_map=entity_category_map,
+        )
         self._log(
             f"Tracking {len(device_ids)} controllable devices and {len(metered_sensors)} discovered metered "
             f"power sensors across {effective_hours:.1f}h of history."

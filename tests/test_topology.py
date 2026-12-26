@@ -721,6 +721,20 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(len(dropped), 2)
         self.assertTrue(all("duplicate of" in reason for _, reason in dropped))
 
+    def test_discover_entity_ids_skips_config_and_diagnostic_categories(self) -> None:
+        states = [
+            {"entity_id": "switch.coffee_maker", "state": "off", "attributes": {"friendly_name": "Coffee Maker"}},
+            {"entity_id": "switch.camera_front_notifications", "state": "on", "attributes": {"friendly_name": "Camera Notifications"}},
+            {"entity_id": "switch.plug_led_indicator", "state": "on", "attributes": {"friendly_name": "LED Indicator"}},
+            {"entity_id": "light.kitchen_ceiling", "state": "off", "attributes": {"friendly_name": "Kitchen Ceiling"}},
+        ]
+        cat_map = {
+            "switch.camera_front_notifications": "config",
+            "switch.plug_led_indicator": "diagnostic",
+        }
+        discovered = pnf.discover_entity_ids(states, entity_category_map=cat_map)
+        self.assertEqual(discovered, ["light.kitchen_ceiling", "switch.coffee_maker"])
+
 
 if __name__ == "__main__":
     unittest.main()
