@@ -1287,6 +1287,74 @@ class TestHAComponent(unittest.TestCase):
         self.assertNotIn("virtual:sum_of_phases", tracked)
         self.assertNotIn("virtual:unmonitored_phase_a", tracked)
 
+    def test_lovelace_resource_dedup_extra_js_cleanup_and_uninstall_panel_removal(self) -> None:
+        _install_ha_stubs()
+        import custom_components.wattology as init_mod
+        from custom_components.wattology.const import DASHBOARD_URL_PATH, SETTINGS_CARD_URL
+        from custom_components.wattology.dashboard import async_register_settings_card_frontend
+
+        added_extra: list[str] = []
+        removed_extra: list[str] = []
+        removed_panels: list[str] = []
+
+        fe_mod = types.ModuleType("homeassistant.components.frontend")
+        fe_mod.add_extra_js_url = lambda _h, u: added_extra.append(u)
+        fe_mod.remove_extra_js_url = lambda _h, u: removed_extra.append(u)
+        fe_mod.async_remove_panel = lambda _h, p: removed_panels.append(p)
+        prev_fe = sys.modules.get("homeassistant.components.frontend")
+        sys.modules["homeassistant.components.frontend"] = fe_mod
+
+        class _FakeResources:
+            def __init__(self) -> None:
+                self.loaded = False
+                self._items = [
+                    {"id": "r1", "res_type": "module", "url": f"{SETTINGS_CARD_URL}?v=14"},
+                    {"id": "r2", "res_type": "module", "url": f"{SETTINGS_CARD_URL}?v=15"},
+                ]
+
+            async def async_load(self) -> None:
+                self.loaded = True
+
+            def async_items(self) -> list[dict[str, Any]]:
+                return list(self._items) if self.loaded else []
+
+            async def async_create_item(self, item: dict[str, Any]) -> dict[str, Any]:
+                self._items.append({"id": "new", **item})
+                return item
+
+            async def async_update_item(self, rid: str, item: dict[str, Any]) -> None:
+                for it in self._items:
+                    if it["id"] == rid:
+                        it.update(item)
+
+            async def async_delete_item(self, rid: str) -> None:
+                self._items = [it for it in self._items if it["id"] != rid]
+
+        try:
+            hass = _FakeHass([])
+            res_col = _FakeResources()
+            hass.data["lovelace"] = {"resources": res_col, "dashboards": {}}
+            hass.data["wattology_extra_js_urls"] = [f"{SETTINGS_CARD_URL}?v=old"]
+
+            ok = asyncio.run(async_register_settings_card_frontend(hass))
+            self.assertTrue(ok)
+            # Duplicate storage resource pruned, primary updated, stale extra_js removed, no duplicate extra_js added
+            self.assertEqual(len(res_col._items), 1)
+            self.assertEqual(added_extra, [])
+            self.assertEqual(removed_extra, [f"{SETTINGS_CARD_URL}?v=old"])
+
+            # Simulate uninstall with unloaded resources -> must load, delete resource, and remove sidebar panel
+            res_col.loaded = False
+            entry = types.SimpleNamespace(entry_id="test_rm_id", data={}, options={})
+            asyncio.run(init_mod.async_remove_entry(hass, entry))
+            self.assertEqual(res_col._items, [])
+            self.assertEqual(removed_panels, [DASHBOARD_URL_PATH])
+        finally:
+            if prev_fe is None:
+                sys.modules.pop("homeassistant.components.frontend", None)
+            else:
+                sys.modules["homeassistant.components.frontend"] = prev_fe
+
 
 if __name__ == "__main__":
     unittest.main()
