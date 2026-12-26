@@ -2278,7 +2278,11 @@ def fit_nnls_model(
         res = y_vec - pred
         mad = float(np.median(np.abs(res))) if len(res) > 0 else 0.0
         sigma2 = max(float(bg_noise) ** 2, (1.4826 * mad) ** 2, 16.0)
-        xtx = (X_mat.T @ X_mat) + max(float(ridge), 1e-3) * np.eye(n_feat, dtype=float)
+        # When an unpenalized intercept is present (level mode), center X so the
+        # Schur-complement covariance reflects actual switching variance p(1-p)
+        # instead of underestimating uncertainty for high-duty devices.
+        X_design = X_mat - np.mean(X_mat, axis=0, keepdims=True) if has_intercept else X_mat
+        xtx = (X_design.T @ X_design) + max(float(ridge), 1e-3) * np.eye(n_feat, dtype=float)
         try:
             cov_diag = np.diag(np.linalg.pinv(xtx))
         except Exception:
@@ -2357,6 +2361,7 @@ def fit_nnls_model(
         # Upper-tail 100%-brightness recovery for dimmable groups whose brightness was
         # not recorded in HA history (keeps historical train/test metrics untouched).
         grp.watts_avg_observed = None
+        upper_tail_scale = 1.0
         if grp.unrecorded_brightness and dimmer_upper_sigma > 0.0 and w_sum > 1.0:
             old_sum = w_sum
             if w_by_p:
@@ -2383,6 +2388,7 @@ def fit_nnls_model(
                 w_sum = round(w_100_tot, 2)
             if w_sum > old_sum + 0.5:
                 grp.watts_avg_observed = round(old_sum, 2)
+                upper_tail_scale = w_sum / old_sum
 
         grp.watts_by_phase = w_by_p
         grp.watts_total = w_sum
@@ -2396,6 +2402,8 @@ def fit_nnls_model(
             v_j = float(var_total_vec[j])
         else:
             v_j = 2500.0
+        if upper_tail_scale > 1.0:
+            v_j = min(1e6, v_j * (upper_tail_scale ** 2))
         grp.watts_var = round(v_j, 2)
         grp.watts_se = round(math.sqrt(max(0.0, v_j)), 1)
         if w_sum > 1.0 and w_by_p:
@@ -2696,10 +2704,12 @@ def apply_incremental_warm_start(
         if pname:
             by_name[pname] = pf
 
+    new_phase_set = set(phase_sensors)
+
     # 1. Precision-weighted Kalman update for newly observed, non-clamped loads
     for grp in groups:
         members = tuple(sorted(str(m) for m in (grp.members or []) if m))
-        if grp.name in clamped or (len(members) == 1 and members[0] in clamped):
+        if grp.name in clamped or any(m in clamped for m in members):
             continue
         pf = by_members.get(members) or by_name.get(grp.name)
         if pf is None and len(members) == 1:
@@ -2728,14 +2738,39 @@ def apply_incremental_warm_start(
         if grp.watts_by_phase and grp.watts_total > 1e-6:
             scale = w_merged / float(grp.watts_total)
             grp.watts_by_phase = {ps: round(float(v) * scale, 2) for ps, v in grp.watts_by_phase.items()}
+        elif w_merged > 0.0 and phase_sensors:
+            # New fit collapsed to 0 W while prior was > 0 W: inherit compatible phase
+            # proportions from prior instead of leaving watts_by_phase all-zero.
+            prev_bp = {
+                str(ps): float(v)
+                for ps, v in (pf.get("watts_by_phase") or {}).items()
+                if float(v or 0.0) > 0.0
+            }
+            prev_bp_sum = sum(prev_bp.values())
+            if prev_bp and prev_bp_sum > 1e-6 and set(prev_bp.keys()).issubset(new_phase_set):
+                grp.watts_by_phase = {
+                    ps: round(w_merged * (prev_bp.get(ps, 0.0) / prev_bp_sum), 2)
+                    for ps in phase_sensors
+                }
         grp.watts_total = round(w_merged, 2)
+        if grp.watts_total > 1.0 and grp.watts_by_phase:
+            thresh = max(2.0, 0.15 * grp.watts_total)
+            grp.dominant_phases = [
+                _channel_short_label(ps)
+                for ps, val in sorted(grp.watts_by_phase.items())
+                if val >= thresh
+            ]
+        elif grp.watts_by_phase:
+            grp.dominant_phases = []
         grp.watts_var = round(var_merged, 2)
         grp.watts_se = round(math.sqrt(max(0.0, var_merged)), 1)
-        grp.transition_count = int(grp.transition_count) + int(pf.get("transition_count") or 0)
+        # Rolling windows overlap across consecutive refits; take max instead of summing
+        # to avoid unboundedly inflating transition_count.
+        grp.transition_count = max(int(grp.transition_count), int(pf.get("transition_count") or 0))
 
     # 2. Carry forward previously learned loads with 0 transitions in the new window
     active_members = {str(m) for g in groups for m in (g.members or [])}
-    new_phase_set = set(phase_sensors)
+    unobs_set = set(unobserved)
     carried_members: set[str] = set()
     carried_groups: list[FeatureGroup] = []
 
@@ -2743,13 +2778,17 @@ def apply_incremental_warm_start(
         if not isinstance(pf, dict):
             continue
         pm = [str(m) for m in (pf.get("members") or []) if m]
+        pname = str(pf.get("name") or "")
         prev_w = float(pf.get("watts_total") or 0.0)
         if not pm or prev_w < 1.0:
             continue
+        if pname in clamped or any(m in clamped for m in pm):
+            continue
         if any(m in active_members or m in carried_members for m in pm):
             continue
-        # Only carry forward if all member entities still exist in Home Assistant
-        if any(m not in states_by_id for m in pm):
+        # Only carry forward entities still tracked as unobserved in the current config
+        # and still present in Home Assistant (never resurrect domain/area-excluded loads).
+        if any(m not in unobs_set or m not in states_by_id for m in pm):
             continue
 
         prev_by_phase = {

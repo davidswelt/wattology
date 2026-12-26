@@ -1146,6 +1146,125 @@ class TestPowerModel(unittest.TestCase):
         self.assertFalse(f_groups[0].unrecorded_brightness)
         self.assertEqual(f_groups[0].brightness_members, [])
 
+    def test_level_mode_centered_variance_and_dimmer_upper_tail_se_scaling(self) -> None:
+        """1. In level mode with an intercept, an almost-always-on device (few off samples)
+        must have much larger variance than a 50%-duty device with the same N.
+        2. When unrecorded-brightness upper-tail recovery scales watts_total up,
+        watts_se must scale proportionally rather than staying at the unscaled SE."""
+        rng = np.random.default_rng(7)
+        n = 200
+        # Device A: 50% duty cycle; Device B: 98% duty cycle (only 4 off samples)
+        x_half = np.zeros(n, dtype=float)
+        x_half[::2] = 1.0
+        x_high = np.ones(n, dtype=float)
+        x_high[:4] = 0.0
+        X = np.column_stack([x_half, x_high])
+        y = 100.0 + 50.0 * x_half + 50.0 * x_high + rng.normal(0.0, 25.0, size=n)
+        groups = [
+            pnf.FeatureGroup(name="light.half", members=["light.half"], area="A"),
+            pnf.FeatureGroup(name="light.high_duty", members=["light.high_duty"], area="A"),
+        ]
+        pnf.fit_nnls_model(X, groups, {}, y, [], ridge=1e-3, regression="level")
+        # With centered design matrix, Var(high_duty) / Var(half) ≈ (0.25)/(0.02*0.98) ≈ 12.7x
+        # Uncentered gave Var(high_duty) < Var(half)!
+        self.assertGreater(groups[1].watts_var or 0.0, 5.0 * (groups[0].watts_var or 0.0))
+
+        # 2. Unrecorded-brightness dimmer upper-tail SE scaling:
+        # Compare identical data with unrecorded_brightness=False vs True
+        x_dim = np.tile([0.0, 1.0], 40).astype(float)
+        # True draws vary between 30 W (dimmed) and 100 W (full), mean ~50 W
+        draws = np.tile([30.0, 30.0, 30.0, 100.0], 10)
+        y_dim = np.full(80, 100.0, dtype=float)
+        y_dim[1::2] += draws
+        g_plain = [pnf.FeatureGroup(name="light.d", members=["light.d"], area="A", unrecorded_brightness=False)]
+        g_dim = [pnf.FeatureGroup(name="light.d", members=["light.d"], area="A", unrecorded_brightness=True)]
+        pnf.fit_nnls_model(x_dim.reshape(-1, 1), g_plain, {}, y_dim, [], ridge=1e-3, regression="delta", dimmer_upper_sigma=1.5)
+        pnf.fit_nnls_model(x_dim.reshape(-1, 1), g_dim, {}, y_dim, [], ridge=1e-3, regression="delta", dimmer_upper_sigma=1.5)
+        self.assertGreater(g_dim[0].watts_total, g_plain[0].watts_total * 1.2)
+        self.assertGreater(g_dim[0].watts_se or 0.0, (g_plain[0].watts_se or 0.0) * 1.15)
+
+    def test_kalman_warm_start_phase_inheritance_bounds_and_exclusion(self) -> None:
+        """1. When a newly fitted device collapses to 0 W while its prior was > 0 W on
+        compatible phases, Kalman merge inherits prior phase proportions & dominant_phases.
+        2. Overlapping window refits must not grow transition_count unboundedly.
+        3. Carry-forward must NOT resurrect clamped or excluded (non-unobserved) entities."""
+        prev_model = {
+            "features": [
+                {
+                    "name": "light.hall",
+                    "members": ["light.hall"],
+                    "area": "Hall",
+                    "watts_total": 100.0,
+                    "watts_by_phase": {"sensor.p_a": 100.0, "sensor.p_b": 0.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 16.0,
+                    "watts_se": 4.0,
+                    "transition_count": 20,
+                },
+                {
+                    "name": "switch.clamped_zero",
+                    "members": ["switch.clamped_zero"],
+                    "area": "Office",
+                    "watts_total": 45.0,
+                    "watts_by_phase": {"sensor.p_a": 45.0, "sensor.p_b": 0.0},
+                    "dominant_phases": ["A"],
+                    "watts_var": 25.0,
+                    "watts_se": 5.0,
+                    "transition_count": 10,
+                },
+                {
+                    "name": "switch.excluded_domain",
+                    "members": ["switch.excluded_domain"],
+                    "area": "Office",
+                    "watts_total": 35.0,
+                    "watts_by_phase": {"sensor.p_b": 35.0},
+                    "dominant_phases": ["B"],
+                    "watts_var": 25.0,
+                    "watts_se": 5.0,
+                    "transition_count": 6,
+                },
+            ]
+        }
+        # New window: light.hall collapsed to 0 W (noisy fit), transition_count=15
+        new_groups = [
+            pnf.FeatureGroup(
+                name="light.hall",
+                members=["light.hall"],
+                area="Hall",
+                watts_total=0.0,
+                watts_by_phase={"sensor.p_a": 0.0, "sensor.p_b": 0.0},
+                dominant_phases=[],
+                watts_var=900.0,
+                watts_se=30.0,
+                transition_count=15,
+            )
+        ]
+        states_by_id = {
+            "light.hall": {"entity_id": "light.hall", "state": "off", "attributes": {}},
+            "switch.clamped_zero": {"entity_id": "switch.clamped_zero", "state": "off", "attributes": {}},
+            "switch.excluded_domain": {"entity_id": "switch.excluded_domain", "state": "off", "attributes": {}},
+        }
+        # Note: switch.excluded_domain is NOT in `unobserved` (user excluded switch domain);
+        # switch.clamped_zero IS in `clamped_keys` (user clamped it to 0 W).
+        from custom_components.wattology.core.model import apply_incremental_warm_start
+
+        merged, _ = apply_incremental_warm_start(
+            new_groups,
+            ["switch.clamped_zero"],
+            prev_model,
+            states_by_id,
+            ["sensor.p_a", "sensor.p_b"],
+            clamped_keys={"switch.clamped_zero"},
+        )
+        by_name = {g.name: g for g in merged}
+        hall = by_name["light.hall"]
+        self.assertGreater(hall.watts_total, 70.0)
+        self.assertAlmostEqual(hall.watts_by_phase["sensor.p_a"], hall.watts_total, delta=0.1)
+        self.assertEqual(hall.dominant_phases, ["A"])
+        self.assertEqual(hall.transition_count, 20)  # max(15, 20), not 35
+        self.assertNotIn("switch.clamped_zero", by_name)
+        self.assertNotIn("switch.excluded_domain", by_name)
+
 
 if __name__ == "__main__":
     unittest.main()
