@@ -39,7 +39,16 @@ class _FakeHomeHA(HAInterface):
         return self._device_map
 
     def get_config(self) -> dict[str, Any]:
-        return {"time_zone": "America/New_York", "latitude": 40.7128, "longitude": -74.006, "currency": "USD"}
+        return {
+            "time_zone": "America/New_York",
+            "latitude": 40.7128,
+            "longitude": -74.006,
+            "currency": "USD",
+            "location_name": "123 Maple St Smith Family",
+            "external_url": "https://smith-home.duckdns.org",
+            "internal_url": "http://192.168.1.50:8123",
+            "config_dir": "/home/jsmith/.homeassistant",
+        }
 
     def get_history(self, entity_ids: list[str], start: dt.datetime, end: dt.datetime, progress_cb: Any = None) -> dict[str, list[dict[str, Any]]]:
         return {eid: self._history.get(eid, []) for eid in entity_ids}
@@ -113,19 +122,45 @@ class TestReplayBundle(unittest.TestCase):
         rec_ha = RecordingHAInterface(_FakeHomeHA(states, area_map, device_map, hist))
         orig_model = PowerEstimator(ha=rec_ha, store=MemoryModelStore()).fit(cfg, now=now)
 
+        # Inject sensitive fields into fitted_model to verify anonymization strips all of them
+        model_with_extras = dict(orig_model)
+        model_with_extras["_last_audit"] = {"ai_advice": "Turn off John's secret Sauna in Basement"}
+        model_with_extras["warnings"] = [
+            "Skipped sensor.davids_clamp_a because its history starts late in Alice Master Bedroom."
+        ]
+        model_with_extras["virtual_phase_residuals"] = {
+            "virtual:unmonitored_davids_clamp_a": {"parent": "sensor.davids_clamp_a", "subtract": {}}
+        }
+        model_with_extras["metered_consumers"] = [
+            {
+                "entity_id": "sensor.davids_clamp_b",
+                "name": "David's Secret Tesla Wallbox",
+                "area": "Alice Master Bedroom",
+                "dominant_phases": ["davids_clamp_a"],
+            }
+        ]
+        model_with_extras["uncertain_devices"] = [
+            {"key": "light.alice_bedroom_lamp", "name": "Alice Secret Vanity Mirror", "area": "Alice Master Bedroom"}
+        ]
+
         raw_bundle = rec_ha.to_bundle(
             fit_config=cfg,
             now=now,
-            fitted_model=orig_model,
+            fitted_model=model_with_extras,
             fit_error="test error on light.alice_bedroom_lamp in Alice Master Bedroom at 198.51.100.7",
         )
-        # Unrelated attributes, GPS coordinates, and non-fit entities are never recorded
+        # Unrelated attributes, GPS/URL/path config, _last_audit, and non-fit entities are never recorded
         raw_str = json.dumps(raw_bundle)
         for leaked in (
             "secret_attr",
             "secret_token",
             "192.168.1.99",
             "40.7128",
+            "123 Maple St",
+            "smith-home.duckdns.org",
+            "192.168.1.50",
+            "/home/jsmith",
+            "John's secret Sauna",
             "203.0.113.42",
             "At Dr. Smith Office",
             "Buy secret birthday gift",
@@ -138,8 +173,9 @@ class TestReplayBundle(unittest.TestCase):
         ):
             self.assertNotIn(leaked, raw_str)
 
-        # Defense-in-depth: even if a free-text/IP state slips into raw_bundle, anonymize_recording redacts it
+        # Defense-in-depth: even if a free-text/IP state or _last_audit slips into raw_bundle, anonymize_recording redacts it
         raw_bundle["states"][0]["state"] = "10.0.0.55"
+        raw_bundle["fitted_model"]["_last_audit"] = {"ai_advice": "Leaked AI Sauna text"}
         anon_bundle = anonymize_recording(raw_bundle)
         # Restore numeric state for replay test below
         raw_bundle["states"][0]["state"] = "170.0"
@@ -154,6 +190,9 @@ class TestReplayBundle(unittest.TestCase):
             "David Total",
             "10.0.0.55",
             "198.51.100.7",
+            "Secret Tesla Wallbox",
+            "Alice Secret Vanity Mirror",
+            "Leaked AI Sauna",
         ):
             self.assertNotIn(pii, anon_str)
         # Re-anonymize clean bundle for exact replay check

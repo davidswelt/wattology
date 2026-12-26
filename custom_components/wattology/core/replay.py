@@ -90,6 +90,14 @@ _KEEP_HISTORY_ATTRS = frozenset({
     "brightness",
 })
 
+# Strict allowlist of non-identifying HA core config fields
+_KEEP_HA_CONFIG_KEYS = frozenset({
+    "time_zone",
+    "country",
+    "currency",
+    "unit_system",
+})
+
 
 def _trim_state(st: dict[str, Any]) -> dict[str, Any]:
     attrs = st.get("attributes") or {}
@@ -150,9 +158,9 @@ class RecordingHAInterface(HAInterface):
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._inner.get_config()
-        # Omit GPS coordinates from recorded config
+        # Allowlist strictly non-identifying core config fields (never URLs, location_name, paths, GPS)
         self.recorded_config = {
-            k: v for k, v in (cfg or {}).items() if k not in ("latitude", "longitude")
+            k: copy.deepcopy(v) for k, v in (cfg or {}).items() if k in _KEEP_HA_CONFIG_KEYS
         }
         return cfg
 
@@ -294,7 +302,11 @@ class RecordingHAInterface(HAInterface):
             "history": copy.deepcopy(self.recorded_history),
         }
         if fitted_model is not None:
-            bundle["fitted_model"] = copy.deepcopy(fitted_model)
+            bundle["fitted_model"] = {
+                k: copy.deepcopy(v)
+                for k, v in fitted_model.items()
+                if not str(k).startswith("_")
+            }
         if fit_error:
             bundle["fit_error"] = str(fit_error)
         return bundle
@@ -313,20 +325,39 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
     domain_counters: dict[str, int] = {}
     dev_map: dict[str, str] = {}
     area_alias: dict[str, str] = {}
+    virtual_alias: dict[str, str] = {}
+    phase_label_alias: dict[str, str] = {}
 
     def _map_eid(raw: str) -> str:
         s = str(raw or "").strip()
         if not s or s.lower() in ("auto", "none"):
             return s
         if s.startswith("virtual:"):
-            parts = s.split(":")
-            mapped = [_map_eid(p) if "." in p else p for p in parts]
-            return ":".join(mapped)
+            if s in ("virtual:sum_of_phases", "virtual:unmonitored"):
+                return s
+            if s not in virtual_alias:
+                prefix = "virtual:unmonitored_" if s.startswith("virtual:unmonitored_") else "virtual:chan_"
+                virtual_alias[s] = f"{prefix}{len(virtual_alias) + 1:02d}"
+            return virtual_alias[s]
         if s not in eid_map:
             dom = s.split(".", 1)[0] if "." in s else "entity"
             domain_counters[dom] = domain_counters.get(dom, 0) + 1
             eid_map[s] = f"{dom}.ent_{domain_counters[dom]:03d}"
         return eid_map[s]
+
+    def _map_phase_label(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return s
+        if s not in phase_label_alias:
+            phase_label_alias[s] = f"CH{len(phase_label_alias) + 1}"
+        return phase_label_alias[s]
+
+    def _friendly_alias(ref: str) -> str:
+        mapped_ref = _map_eid(ref)
+        dom = mapped_ref.split(".", 1)[0].replace("_", " ").title()
+        num = mapped_ref.split("_")[-1]
+        return f"{dom} {num}"
 
     def _map_dev(raw: str) -> str:
         s = str(raw or "").strip()
@@ -421,17 +452,22 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                 for c, ps in anon_cfg["circuit_sensors"].items()
             }
         if isinstance(anon_cfg.get("device_overrides"), dict):
-            anon_cfg["device_overrides"] = {
-                _map_eid(k): v for k, v in anon_cfg["device_overrides"].items() if "." in str(k)
-            }
+            anon_ov: dict[str, Any] = {}
+            for k, v in anon_cfg["device_overrides"].items():
+                sk = str(k)
+                if " + " in sk:
+                    anon_ov[" + ".join(_map_eid(p.strip()) for p in sk.split(" + "))] = v
+                elif "." in sk:
+                    anon_ov[_map_eid(sk)] = v
+            anon_cfg["device_overrides"] = anon_ov
         if anon_cfg.get("areas"):
             anon_cfg["areas"] = ",".join(_map_area(a.strip()) for a in str(anon_cfg["areas"]).split(",") if a.strip())
         anon_cfg["ai_task_entity"] = ""
 
     anon_ha_cfg = {
-        k: v
+        k: copy.deepcopy(v)
         for k, v in (bundle.get("ha_config") or {}).items()
-        if k not in ("latitude", "longitude")
+        if k in _KEEP_HA_CONFIG_KEYS
     }
 
     def _redact_text(text: str) -> str:
@@ -449,22 +485,24 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
             res: dict[str, Any] = {}
             for k, v in obj.items():
                 sk = str(k)
+                # Never export private/cached keys (e.g. _last_audit AI advice text)
+                if sk.startswith("_"):
+                    continue
                 new_k = _map_eid(sk) if (sk in eid_map or sk.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(sk)) else sk
                 if sk == "area" and isinstance(v, str):
                     res[new_k] = _map_area(v)
                 elif sk == "friendly_name" and isinstance(v, str):
-                    eid_ref = obj.get("entity_id") or obj.get("name") or ""
-                    if isinstance(eid_ref, str) and eid_ref:
-                        mapped_ref = _map_eid(eid_ref)
-                        dom = mapped_ref.split(".", 1)[0].replace("_", " ").title()
-                        num = mapped_ref.split("_")[-1]
-                        res[new_k] = f"{dom} {num}"
-                    else:
-                        res[new_k] = "Entity"
+                    eid_ref = obj.get("entity_id") or obj.get("key") or obj.get("name") or ""
+                    res[new_k] = _friendly_alias(eid_ref) if (isinstance(eid_ref, str) and eid_ref) else "Entity"
                 elif sk in ("description", "reason", "note", "error") and isinstance(v, str):
                     res[new_k] = _redact_text(v)
                 elif sk == "name" and isinstance(v, str):
-                    if v in eid_map or _ENTITY_ID_RE.fullmatch(v):
+                    eid_ref = obj.get("entity_id") or obj.get("key") or ""
+                    if isinstance(eid_ref, str) and eid_ref and ("." in eid_ref or eid_ref in eid_map):
+                        res[new_k] = _friendly_alias(eid_ref)
+                    elif " + " in v:
+                        res[new_k] = " + ".join(_map_eid(p.strip()) for p in v.split(" + "))
+                    elif v in eid_map or _ENTITY_ID_RE.fullmatch(v):
                         res[new_k] = _map_eid(v)
                     else:
                         res[new_k] = _redact_text(v)
@@ -474,6 +512,10 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
         if isinstance(obj, list):
             return [_anonymize_model_obj(item, parent_key=parent_key) for item in obj]
         if isinstance(obj, str):
+            if parent_key == "warnings":
+                return _redact_text(obj)
+            if parent_key == "dominant_phases":
+                return _map_phase_label(obj)
             if obj in eid_map or obj.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(obj):
                 return _map_eid(obj)
             if obj in area_alias:
