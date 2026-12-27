@@ -1400,12 +1400,14 @@ def filter_metered_consumers_from_history(
             if int(np.sum(both)) >= 10:
                 mb = my[both]
                 tb = tot_y[both]
-                # 3. Exceeds whole-house total consumption on >25% of positive-total samples
-                pos_tot = tb > 20.0
-                if int(np.sum(pos_tot)) >= 10:
-                    tol = np.maximum(25.0, 0.08 * tb[pos_tot])
-                    if float(np.mean(mb[pos_tot] > tb[pos_tot] + tol)) > 0.25:
-                        dropped.append((eid, "exceeds whole-house total"))
+                # 3. Exceeds whole-house total consumption on >25% of its active samples
+                #    (evaluates only when mb > 20 W so daytime-only solar/forecast sensors
+                #    that sit at 0 W all night aren't diluted below the 25% threshold).
+                active_both = (mb > 20.0) & (tb > 20.0)
+                if int(np.sum(active_both)) >= 15:
+                    tol = np.maximum(25.0, 0.08 * tb[active_both])
+                    if float(np.mean(mb[active_both] > tb[active_both] + tol)) > 0.25:
+                        dropped.append((eid, "exceeds whole-house total on active samples"))
                         continue
                 # 4. Negative delta correlation with net grid total -> power supplier (solar/PV)
                 dm = np.diff(mb)

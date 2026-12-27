@@ -1080,6 +1080,46 @@ class TestPowerTopology(unittest.TestCase):
             ["sensor.house_l1", "sensor.house_l2", "sensor.house_l3"],
         )
 
+    def test_filter_metered_consumers_evaluates_oversized_sensors_on_active_samples(self) -> None:
+        """A daytime-only 3 kW solar/external sensor that sits at 0 W for >55% of the window
+        (nighttime) and exceeds total_sensor on >25% of its active samples must be dropped,
+        while real metered appliances that stay <= total_sensor are kept."""
+        t0 = dt.datetime(2026, 6, 15, 0, 0, tzinfo=dt.timezone.utc)
+        # 240 one-minute samples (4 hours): sensor.ext_day is 0 W for 60% of the window,
+        # active for 40% (96 min), and exceeds total_sensor on 35% of its active samples
+        # (only 14% of total samples, which slipped past the old all-samples check!).
+        n = 240
+        ts = [t0 + dt.timedelta(minutes=i) for i in range(n)]
+        house_tot = np.full(n, 500.0, dtype=float)
+        fridge = np.where((np.arange(n) % 40) < 15, 140.0, 2.0)
+        house_tot += fridge
+
+        ext_day = np.zeros(n, dtype=float)
+        ext_day[144:200] = 350.0   # 56 active samples below total
+        ext_day[200:240] = 2800.0  # 40 active samples exceeding total -> 40/96 = 41.7% active (>25%), 40/240 = 16.7% all!
+
+        def _rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": ts[i].isoformat(), "attributes": {"unit_of_measurement": "W"}}
+                for i, v in enumerate(arr)
+            ]
+
+        states_by_id = {
+            "sensor.house_tot": {"entity_id": "sensor.house_tot", "attributes": {"unit_of_measurement": "W"}},
+            "sensor.fridge": {"entity_id": "sensor.fridge", "attributes": {"unit_of_measurement": "W"}},
+            "sensor.ext_day": {"entity_id": "sensor.ext_day", "attributes": {"unit_of_measurement": "W"}},
+        }
+        hist = {
+            "sensor.house_tot": _rows(house_tot),
+            "sensor.fridge": _rows(fridge),
+            "sensor.ext_day": _rows(ext_day),
+        }
+        kept, dropped = pnf.filter_metered_consumers_from_history(
+            ["sensor.fridge", "sensor.ext_day"], hist, states_by_id, "sensor.house_tot"
+        )
+        self.assertEqual(kept, ["sensor.fridge"])
+        self.assertEqual([eid for eid, _ in dropped], ["sensor.ext_day"])
+
 
 if __name__ == "__main__":
     unittest.main()
