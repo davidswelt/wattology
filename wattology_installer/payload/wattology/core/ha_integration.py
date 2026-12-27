@@ -199,17 +199,121 @@ def fetch_linked_automation_groups(
                     groups.append(sorted(set(val)))
     return groups
 
-def discover_ai_task_entity(states: list[dict[str, Any]]) -> str | None:
-    """Find an available HA `ai_task.*` entity if the user has one configured.
+AI_TASK_FEATURE_GENERATE_DATA = 1
+MAX_AI_TASK_ATTEMPTS = 3
 
-    Note: Home Assistant keeps `ai_task.*` entities in state `unknown` before
-    their first run, so only `unavailable` is excluded.
+_GEMINI_PLATFORMS = frozenset({
+    "google_generative_ai_conversation",
+    "google_ai_task",
+    "gemini",
+    "vertex_ai",
+})
+_CLAUDE_PLATFORMS = frozenset({
+    "anthropic",
+    "claude",
+})
+_OPENAI_PLATFORMS = frozenset({
+    "openai_conversation",
+    "openai",
+    "azure_openai",
+    "extended_openai_conversation",
+})
+_GEMINI_TEXT_RE = re.compile(r"\bgemini\b|google[_\s-]*ai|google[_\s-]*generative", re.IGNORECASE)
+_CLAUDE_TEXT_RE = re.compile(r"\bclaude\b|\banthropic\b", re.IGNORECASE)
+_OPENAI_TEXT_RE = re.compile(r"\bopenai\b|\bchatgpt\b|\bgpt[-_\s]?\d|\bo[134](?:[-_\s]|$)", re.IGNORECASE)
+
+
+def ai_task_provider_tier(
+    entity_id: str,
+    *,
+    platform: str = "",
+    model: str = "",
+    friendly_name: str = "",
+) -> int:
+    """Return quality priority tier for an `ai_task.*` entity (lower = higher priority).
+
+    1 = Gemini, 2 = Claude, 3 = OpenAI, 4 = any other configured LLM.
     """
-    for st in sorted(states, key=lambda x: x.get("entity_id", "")):
-        eid = st.get("entity_id", "")
-        if eid.startswith("ai_task.") and str(st.get("state", "")).lower() != "unavailable":
-            return eid
-    return None
+    plat = str(platform or "").strip().lower()
+    if plat in _GEMINI_PLATFORMS:
+        return 1
+    if plat in _CLAUDE_PLATFORMS:
+        return 2
+    if plat in _OPENAI_PLATFORMS:
+        return 3
+
+    # For routers/proxies (e.g. open_router, litellm) or unknown platforms, inspect model/name/id
+    for text in (str(model or ""), str(friendly_name or ""), str(entity_id or "")):
+        if not text:
+            continue
+        if _GEMINI_TEXT_RE.search(text):
+            return 1
+        if _CLAUDE_TEXT_RE.search(text):
+            return 2
+        if _OPENAI_TEXT_RE.search(text):
+            return 3
+    return 4
+
+
+def rank_ai_task_entities(
+    states: list[Any],
+    *,
+    preferred_entity_id: str | None = None,
+    metadata_by_id: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return usable `ai_task.*` entity IDs ranked by HA default -> Gemini -> Claude -> OpenAI -> other.
+
+    Filters out `unavailable`, disabled, unloaded-entry, and non-`GENERATE_DATA` entities.
+    Note: HA keeps `ai_task.*` entities in state `unknown` before their first run, so
+    only `unavailable` is excluded.
+    """
+    pref = str(preferred_entity_id or "").strip()
+    meta_map = metadata_by_id or {}
+    candidates: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+
+    for st in states:
+        eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else "")).strip()
+        if not eid.startswith("ai_task.") or eid in seen:
+            continue
+        seen.add(eid)
+        state_val = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else "")).lower()
+        if state_val == "unavailable":
+            continue
+
+        meta = meta_map.get(eid) or {}
+        if meta.get("disabled"):
+            continue
+        if meta.get("entry_loaded") is False:
+            continue
+
+        attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+        attrs = attrs or {}
+        sup = attrs.get("supported_features")
+        if sup is not None:
+            try:
+                if (int(sup) & AI_TASK_FEATURE_GENERATE_DATA) == 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        tier = ai_task_provider_tier(
+            eid,
+            platform=str(meta.get("platform") or ""),
+            model=str(meta.get("model") or ""),
+            friendly_name=str(attrs.get("friendly_name") or ""),
+        )
+        pref_rank = 0 if (pref and eid == pref) else 1
+        candidates.append((pref_rank, tier, eid))
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [eid for _, _, eid in candidates]
+
+
+def discover_ai_task_entity(states: list[dict[str, Any]]) -> str | None:
+    """Find the highest-priority available HA `ai_task.*` entity, or None."""
+    ranked = rank_ai_task_entities(states)
+    return ranked[0] if ranked else None
 
 def _unwrap_ai_task_items(resp: Any) -> list[dict[str, Any]]:
     """Extract a list of dicts from HA's `ai_task.generate_data` response."""

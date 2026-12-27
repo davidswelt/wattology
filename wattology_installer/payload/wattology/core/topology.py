@@ -7,6 +7,7 @@ Assistant device_id groupings, with a static fallback when history is absent.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -19,10 +20,131 @@ from .model import (
     _POWER_UNIT_TO_W,
     _channel_short_label,
     _extract_series,
+    _extract_watts_arrays,
     _safe_float_watts,
+    _state_to_feature,
     slugify_area,
     solve_nnls,
 )
+
+_PROBE_DEVICE_DOMAINS: tuple[str, ...] = (
+    "light",
+    "switch",
+    "fan",
+    "climate",
+    "water_heater",
+    "humidifier",
+    "media_player",
+)
+
+
+def select_topology_probe_devices(
+    states: list[dict[str, Any]],
+    entity_category_map: dict[str, str] | None = None,
+    *,
+    max_devices: int = 30,
+) -> list[str]:
+    """Select a lightweight sample of controllable entities for topology disambiguation."""
+    all_devs = discover_entity_ids(
+        states,
+        domains=list(_PROBE_DEVICE_DOMAINS),
+        entity_category_map=entity_category_map,
+    )
+    if len(all_devs) <= max_devices:
+        return all_devs
+    # Prefer lights and switches first (most frequent, clean step transitions)
+    priority = [e for e in all_devs if e.startswith(("light.", "switch."))]
+    rest = [e for e in all_devs if not e.startswith(("light.", "switch."))]
+    return (priority + rest)[:max_devices]
+
+
+def _extract_device_toggle_events(
+    history_by_entity: dict[str, Any],
+    *,
+    cluster_window_s: float = 5.0,
+) -> list[tuple[float, float]]:
+    """Extract clustered `(timestamp, sign)` indoor ON (+1) / OFF (-1) toggle events."""
+    raw_events: list[tuple[float, float]] = []
+    for eid, rows in history_by_entity.items():
+        if not rows or "." not in str(eid):
+            continue
+        dom = str(eid).split(".", 1)[0]
+        if dom not in _PROBE_DEVICE_DOMAINS:
+            continue
+        pts = _extract_series(rows, lambda r, _e=str(eid): _state_to_feature(_e, r))
+        if len(pts) < 2:
+            continue
+        prev_v = pts[0][1]
+        for t_ev, v in pts[1:]:
+            if abs(v - prev_v) >= 0.5:
+                raw_events.append((t_ev, 1.0 if v > prev_v else -1.0))
+            prev_v = v
+
+    if not raw_events:
+        return []
+    raw_events.sort(key=lambda x: x[0])
+
+    # Cluster near-simultaneous toggles (e.g. an automation turning on 10 lights at once)
+    clustered: list[tuple[float, float]] = []
+    grp_t: list[float] = [raw_events[0][0]]
+    grp_s: list[float] = [raw_events[0][1]]
+    for t_ev, sgn in raw_events[1:]:
+        if (t_ev - grp_t[-1]) <= cluster_window_s:
+            grp_t.append(t_ev)
+            grp_s.append(sgn)
+        else:
+            if all(s == grp_s[0] for s in grp_s):
+                clustered.append((grp_t[0], grp_s[0]))
+            grp_t = [t_ev]
+            grp_s = [sgn]
+    if all(s == grp_s[0] for s in grp_s):
+        clustered.append((grp_t[0], grp_s[0]))
+    return clustered
+
+
+def _score_sensor_device_responsiveness(
+    ts_arr: np.ndarray,
+    val_arr: np.ndarray,
+    toggle_events: list[tuple[float, float]],
+) -> tuple[int, int, int, float, float]:
+    """Measure how consistently a power sensor moves positively with indoor device toggles.
+
+    Returns `(n_eval, n_pos, n_neg, z_score, median_signed_delta_w)`.
+    """
+    if len(ts_arr) < 2 or not toggle_events:
+        return 0, 0, 0, 0.0, 0.0
+
+    signed_deltas: list[float] = []
+    n_pos = 0
+    n_neg = 0
+    n_ev = len(toggle_events)
+    for k, (t_ev, sign) in enumerate(toggle_events):
+        next_t = toggle_events[k + 1][0] if (k + 1) < n_ev else float("inf")
+        idx_pre = int(np.searchsorted(ts_arr, t_ev - 0.1, side="right")) - 1
+        if idx_pre < 0 or (t_ev - float(ts_arr[idx_pre])) > 300.0:
+            continue
+
+        post_cap = min(t_ev + 30.0, next_t - 0.5)
+        idx_post = int(np.searchsorted(ts_arr, post_cap, side="right")) - 1
+        if idx_post < 0 or float(ts_arr[idx_post]) < t_ev:
+            ext_cap = min(t_ev + 60.0, next_t - 0.5)
+            idx_post = int(np.searchsorted(ts_arr, ext_cap, side="right")) - 1
+
+        if idx_post < 0 or float(ts_arr[idx_post]) < t_ev:
+            delta = 0.0
+        else:
+            delta = sign * (float(val_arr[idx_post]) - float(val_arr[idx_pre]))
+        signed_deltas.append(delta)
+        if delta >= 3.0:
+            n_pos += 1
+        elif delta <= -3.0:
+            n_neg += 1
+
+    n_eval = len(signed_deltas)
+    n_sig = n_pos + n_neg
+    z_score = ((n_pos - n_neg) / math.sqrt(n_sig)) if n_sig > 0 else 0.0
+    med_delta = float(np.median(signed_deltas)) if signed_deltas else 0.0
+    return n_eval, n_pos, n_neg, z_score, med_delta
 
 _WHOLE_HOUSE_KEYWORDS = (
     "clamp_meter",
@@ -582,6 +704,34 @@ def _discover_topology_from_history(
     ]
     if not dom_candidates:
         dom_candidates = [i for i in range(n_sensors) if i not in static_peak_idxs]
+
+    # 3a. Device-transition responsiveness: when multiple sensors compete for whole-house
+    #     total (e.g. an unlabeled solar/PV/forecast sensor vs real house consumption) and
+    #     controllable device history is available, exclude clearly non-responsive sensors
+    #     from dominance competition whenever at least one candidate clearly responds to
+    #     indoor device toggles. (Kept in `other_idxs` so quiet AC phases stay in partitions.)
+    non_responsive_idxs: set[int] = set()
+    if len(dom_candidates) >= 2:
+        toggle_events = _extract_device_toggle_events(history_by_entity)
+        if len(toggle_events) >= 6:
+            resp_stats: dict[int, tuple[int, int, int, float, float]] = {}
+            responsive_found: set[int] = set()
+            for i in dom_candidates:
+                t_i, v_i = _extract_watts_arrays(history_by_entity.get(active_ids[i], []))
+                st_i = _score_sensor_device_responsiveness(t_i, v_i, toggle_events)
+                resp_stats[i] = st_i
+                n_ev_i, n_pos_i, n_neg_i, z_i, med_i = st_i
+                if n_ev_i >= 6 and n_pos_i >= n_neg_i + 4 and z_i >= 2.0 and med_i >= 3.0:
+                    responsive_found.add(i)
+            if responsive_found:
+                for i in dom_candidates:
+                    _, _, _, z_i, med_i = resp_stats[i]
+                    if z_i < 0.75 or med_i < 1.0:
+                        non_responsive_idxs.add(i)
+                filtered_dom = [i for i in dom_candidates if i not in non_responsive_idxs]
+                if filtered_dom:
+                    dom_candidates = filtered_dom
+
     dom_scores: list[tuple[float, float, int]] = []
     for i in dom_candidates:
         yi = Y[:, i]
@@ -870,6 +1020,7 @@ def _discover_topology_from_history(
     #    (e.g. 2-phase/3-phase/per-circuit meter with no separate total entity).
     #    Exclude static peak demand and solar/generation sensors consistently with Step 3.
     excl_group_idxs = static_peak_idxs | generation_idxs
+    ext_excl_idxs = excl_group_idxs | non_responsive_idxs
     best_group: tuple[float, float, list[int]] | None = None
     for did, idxs in by_dev.items():
         grp = [
@@ -879,7 +1030,7 @@ def _discover_topology_from_history(
         if len(grp) < 2:
             continue
         grp_sum = Y[:, grp].sum(axis=1)
-        ext = [i for i in range(n_sensors) if i not in set(grp) and i not in excl_group_idxs]
+        ext = [i for i in range(n_sensors) if i not in set(grp) and i not in ext_excl_idxs]
         if ext:
             ext_max = np.max(Y[:, ext], axis=1)
             tol = np.maximum(20.0, 0.05 * np.maximum(np.abs(grp_sum), np.abs(ext_max)))
@@ -1104,6 +1255,10 @@ _NON_INSTANTANEOUS_POWER_SUBSTRINGS: tuple[str, ...] = (
     "power_limit",
     "apparent_power",
     "reactive_power",
+    # Solar / load forecasts & predictions (not live physical consumption)
+    "solcast",
+    "forecast",
+    "predicted",
 )
 
 _SUPPLIER_POWER_SUBSTRINGS: tuple[str, ...] = (
@@ -1245,12 +1400,14 @@ def filter_metered_consumers_from_history(
             if int(np.sum(both)) >= 10:
                 mb = my[both]
                 tb = tot_y[both]
-                # 3. Exceeds whole-house total consumption on >25% of positive-total samples
-                pos_tot = tb > 20.0
-                if int(np.sum(pos_tot)) >= 10:
-                    tol = np.maximum(25.0, 0.08 * tb[pos_tot])
-                    if float(np.mean(mb[pos_tot] > tb[pos_tot] + tol)) > 0.25:
-                        dropped.append((eid, "exceeds whole-house total"))
+                # 3. Exceeds whole-house total consumption on >25% of its active samples
+                #    (evaluates only when mb > 20 W so daytime-only solar/forecast sensors
+                #    that sit at 0 W all night aren't diluted below the 25% threshold).
+                active_both = (mb > 20.0) & (tb > 20.0)
+                if int(np.sum(active_both)) >= 15:
+                    tol = np.maximum(25.0, 0.08 * tb[active_both])
+                    if float(np.mean(mb[active_both] > tb[active_both] + tol)) > 0.25:
+                        dropped.append((eid, "exceeds whole-house total on active samples"))
                         continue
                 # 4. Negative delta correlation with net grid total -> power supplier (solar/PV)
                 dm = np.diff(mb)

@@ -64,8 +64,9 @@ from .topology import (
     discover_entity_ids,
     discover_metered_power_sensors,
     discover_power_meter_topology,
-    filter_metered_consumers_from_history,
     extract_leaf_light_groups,
+    filter_metered_consumers_from_history,
+    select_topology_probe_devices,
 )
 
 TOPOLOGY_PREFETCH_HOURS = 48.0
@@ -374,12 +375,18 @@ class PowerEstimator:
             topo_start = max(start, end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS))
             prefetched_full_window = topo_start <= start
             if candidate_power_ids:
+                probe_dev_ids = (
+                    select_topology_probe_devices(states, entity_category_map)
+                    if len(candidate_power_ids) >= 2
+                    else []
+                )
+                fetch_topo_ids = list(dict.fromkeys(candidate_power_ids + probe_dev_ids))
                 topo_hours = (end - topo_start).total_seconds() / 3600.0
                 self._log(
                     f"Fetching {topo_hours:.0f}h of history for {len(candidate_power_ids)} candidate "
                     "power sensor(s) to verify meter topology..."
                 )
-                prefetched_history = self.ha.get_history(candidate_power_ids, topo_start, end)
+                prefetched_history = self.ha.get_history(fetch_topo_ids, topo_start, end)
             topo = discover_power_meter_topology(
                 states,
                 history_by_entity=prefetched_history,

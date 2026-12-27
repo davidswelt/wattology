@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.13
+
+- **Editable meter topology confirmation on initial setup**: When adding Wattology, the setup dialog now runs 48 h history-verified topology & metered-consumer detection first and lets you review or adjust the whole-house total meter, phase sensors, and directly metered devices before initial power learning starts.
+- **Better solar, Solcast & forecast sensor filtering**:
+  - Excluded Solcast and forecast/predicted power sensors (`solcast`, `forecast`, `predicted`) from topology and metered-consumer discovery.
+  - Added language-independent **indoor device-transition responsiveness** disambiguation so high-power non-load sensors (such as renamed `"Power Now"` solar forecasts or unlabeled PV production) cannot beat or mask the real whole-house consumption meter during auto-detection.
+  - Fixed `filter_metered_consumers_from_history()` to evaluate the `> 25%` exceeds-total check on **active samples** of each metered sensor (matching the intended physics rule), preventing daytime-only solar/external sensors that sit at 0 W overnight from diluting the check and degrading fit R².
+- **Multi-LLM priority & automatic failover**: When multiple Home Assistant `ai_task.*` entities are configured, Wattology now tries Home Assistant's configured Default AI Task first, followed by **Gemini → Claude → OpenAI → other configured LLMs** (inspecting integration platform and OpenRouter/LiteLLM model metadata, skipping disabled/unloaded/image-only entities), failing over across up to 3 LLMs on errors, timeouts, or unparseable output.
+- **Native Home Assistant Repairs restart prompt**: After installing an update, Wattology now surfaces a native **Settings → System → Repairs** issue (*"Restart Home Assistant to finish updating Wattology"*) with an explicit confirmation button to restart when ready (falling back to a persistent notification on fresh installs or upgrades from `<= 0.1.12`).
+
 ## 0.1.12
 
 - **Smarter Top Consumers card & AI group names**:

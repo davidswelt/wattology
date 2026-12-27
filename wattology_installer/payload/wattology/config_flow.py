@@ -36,6 +36,8 @@ from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
+    filter_metered_consumers_from_history,
+    select_topology_probe_devices,
 )
 from .ha_native import NativeHAInterface, snapshot_ha_context
 
@@ -258,22 +260,50 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
     states = snap["states"]
     device_map = snap["device_map"]
     candidate_power_ids = discover_metered_power_sensors(states, "", [])
+    probe_dev_ids = (
+        select_topology_probe_devices(states, snap.get("entity_category_map"))
+        if len(candidate_power_ids) >= 2
+        else []
+    )
+    fetch_ids = list(dict.fromkeys(candidate_power_ids + probe_dev_ids))
 
     def _run_sync() -> dict[str, Any]:
         hist: dict[str, Any] = {}
-        if candidate_power_ids and hass is not None:
+        if fetch_ids and hass is not None:
             try:
                 end = dt.datetime.now(dt.timezone.utc)
                 start = end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS)
                 ha = NativeHAInterface(hass, snap)
-                hist = ha.get_history(candidate_power_ids, start, end)
+                hist = ha.get_history(fetch_ids, start, end)
             except Exception:
                 hist = {}
-        return discover_power_meter_topology(
+        topo = discover_power_meter_topology(
             states,
             history_by_entity=hist or None,
             device_map=device_map,
         )
+        # Also compute physics-filtered metered consumer devices from the same 48h history
+        # so the setup confirmation screen shows the exact consumers Wattology will track.
+        try:
+            tot_s = str(topo.get("total_sensor") or "")
+            ph_list = [str(p) for p in (topo.get("phase_sensors") or []) if p]
+            parent_list = [str(p) for p in (topo.get("parent_phase_sensors") or []) if p]
+            circ_list = [str(c) for c in (topo.get("monitored_circuits") or []) if c]
+            excl_phases = list(dict.fromkeys(ph_list + parent_list + circ_list))
+            raw_metered = discover_metered_power_sensors(
+                states, tot_s, excl_phases, device_map=device_map
+            )
+            if raw_metered and hist:
+                states_by_id = {str(s.get("entity_id") or ""): s for s in states if s.get("entity_id")}
+                filtered_m, _ = filter_metered_consumers_from_history(
+                    raw_metered, hist, states_by_id, tot_s
+                )
+                topo["_detected_metered"] = filtered_m
+            else:
+                topo["_detected_metered"] = raw_metered
+        except Exception:
+            pass
+        return topo
 
     rec = None
     try:
@@ -297,6 +327,18 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         super().__init__()
         self._pending_reset_opts: dict[str, Any] | None = None
+        self._detected_setup: dict[str, Any] | None = None
+
+    def _own_wattology_sensor_ids(self) -> list[str]:
+        """Return Wattology's own output sensor IDs so users cannot pick them as meters."""
+        own_ids: list[str] = []
+        if self.hass is not None and getattr(self.hass, "states", None) is not None:
+            for st in self.hass.states.async_all():
+                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+                attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+                if eid.startswith("sensor.") and (attrs or {}).get("wattology_role"):
+                    own_ids.append(eid)
+        return own_ids
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -305,20 +347,131 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._abort_if_unique_id_configured()
 
         if user_input is not None:
-            return self.async_create_entry(title="Wattology", data={})
+            det = self._detected_setup or {}
+            det_found = bool(det.get("detected"))
+            det_total = str(det.get("total") or "")
+            det_phases = list(det.get("phases") or [])
+            det_circuits = dict(det.get("circuits") or {})
+            det_metered = list(det.get("metered") or [])
 
-        detected_summary = "Automatic detection (will verify from recorder history on startup)"
+            if not user_input:
+                # Bare empty submission (e.g. legacy 1-click submit): accept detected values
+                chosen_total = det_total
+                chosen_phases = det_phases
+                chosen_metered = det_metered
+            else:
+                chosen_total = str(user_input.get(CONF_TOTAL_SENSOR) or "").strip()
+                if chosen_total.startswith("virtual:") or chosen_total.lower() == "auto":
+                    chosen_total = ""
+                chosen_phases = (
+                    _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
+                    if CONF_PHASE_SENSORS in user_input
+                    else det_phases
+                )
+                chosen_metered = (
+                    _parse_sensor_list(user_input.get(CONF_METERED_SENSORS))
+                    if CONF_METERED_SENSORS in user_input
+                    else det_metered
+                )
+
+            # Never double-count the confirmed total or phase sensors as metered consumers
+            excl_set = set(chosen_phases)
+            if chosen_total:
+                excl_set.add(chosen_total)
+            chosen_metered = [m for m in chosen_metered if m not in excl_set]
+
+            options: dict[str, Any] = {}
+            if det_found or chosen_total or chosen_phases or chosen_metered:
+                options[CONF_TOTAL_SENSOR] = chosen_total or "auto"
+                options[CONF_PHASE_SENSORS] = chosen_phases
+                options[CONF_METERED_SENSORS] = chosen_metered
+                if det_circuits and chosen_total == det_total and chosen_phases == det_phases:
+                    options[CONF_CIRCUIT_SENSORS] = det_circuits
+            return self.async_create_entry(title="Wattology", data={}, options=options)
+
+        det_found = False
+        det_total = ""
+        det_phases: list[str] = []
+        det_circuits: dict[str, list[str]] = {}
+        det_metered: list[str] = []
+        detected_summary = (
+            "No active power meter detected yet. Pick your whole-house meter below, "
+            "or leave blank to auto-detect once sensors report."
+        )
         try:
             topo = await _async_detect_topology_with_history(self.hass)
-            detected_summary = f"{topo['topology']} — {topo['description']} ({topo['total_sensor']})"
+            det_found = True
+            raw_tot = str(topo.get("total_sensor") or "").strip()
+            det_total = "" if raw_tot.startswith("virtual:") else raw_tot
+            det_phases, det_circuits = extract_circuit_phase_map(topo)
+            if "_detected_metered" in topo:
+                det_metered = _parse_sensor_list(topo.get("_detected_metered"))
+            elif self.hass is not None and getattr(self.hass, "states", None) is not None:
+                snap = snapshot_ha_context(self.hass)
+                excl = list(dict.fromkeys(det_phases + list(det_circuits.keys())))
+                det_metered = discover_metered_power_sensors(
+                    snap["states"], raw_tot, excl, device_map=snap["device_map"]
+                )
+            lines = [
+                f"{topo['topology']} — {topo['description']} ({raw_tot or 'auto'})",
+            ]
+            if det_circuits:
+                preview_c = ", ".join(f"`{c}`" for c in list(det_circuits.keys())[:6])
+                extra_c = f" (+{len(det_circuits) - 6} more)" if len(det_circuits) > 6 else ""
+                lines.append(
+                    f"Detected circuits ({len(det_circuits)}): {preview_c}{extra_c} "
+                    "(circuit-to-phase mapping can be fine-tuned later in Wattology → Settings)."
+                )
+            detected_summary = "\n".join(lines)
         except ValueError:
-            detected_summary = "No active power meter detected yet (will auto-detect as soon as sensors report)"
+            pass
         except Exception:
             pass
 
+        self._detected_setup = {
+            "detected": det_found,
+            "total": det_total,
+            "phases": det_phases,
+            "circuits": det_circuits,
+            "metered": det_metered,
+        }
+
+        own_sensor_ids = self._own_wattology_sensor_ids()
+        total_key = (
+            vol.Optional(CONF_TOTAL_SENSOR, description={"suggested_value": det_total})
+            if det_total
+            else vol.Optional(CONF_TOTAL_SENSOR)
+        )
+        schema = vol.Schema(
+            {
+                total_key: selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        exclude_entities=own_sensor_ids,
+                    )
+                ),
+                vol.Optional(CONF_PHASE_SENSORS, default=det_phases): selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        multiple=True,
+                        exclude_entities=own_sensor_ids,
+                    )
+                ),
+                vol.Optional(CONF_METERED_SENSORS, default=det_metered): selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        multiple=True,
+                        exclude_entities=own_sensor_ids,
+                    )
+                ),
+            }
+        )
         return self.async_show_form(
             step_id="user",
-            data_schema=vol.Schema({}),
+            data_schema=schema,
             description_placeholders={"detected_summary": detected_summary},
         )
 
@@ -411,13 +564,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             cur_total = ""
 
         # Exclude Wattology's own output sensors so users cannot create feedback loops
-        own_sensor_ids: list[str] = []
-        if self.hass is not None and getattr(self.hass, "states", None) is not None:
-            for st in self.hass.states.async_all():
-                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
-                attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
-                if eid.startswith("sensor.") and (attrs or {}).get("wattology_role"):
-                    own_sensor_ids.append(eid)
+        own_sensor_ids = self._own_wattology_sensor_ids()
 
         cur_phases = _parse_sensor_list(opts.get(CONF_PHASE_SENSORS))
         if not cur_phases and CONF_PHASE_SENSORS not in opts and model:

@@ -2,9 +2,13 @@
   "config": {
     "step": {
       "user": {
-        "title": "Wattology (Zero-Config Setup)",
-        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, hybrid, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
-        "data": {}
+        "title": "Confirm Power Meter Topology",
+        "description": "Wattology analyzed your power sensors to recognize your meter topology. Review or adjust the meters below, then click Submit to begin learning your home's power consumption.\n\n**Detected setup:**\n{detected_summary}",
+        "data": {
+          "total_sensor": "Whole-house total power sensor",
+          "phase_sensors": "Phase power sensors (leave empty for single meter)",
+          "metered_sensors": "Directly metered consumer devices (smart plugs / appliances)"
+        }
       },
       "reconfigure": {
         "title": "Meter & Model Settings",
@@ -28,6 +32,19 @@
       "init": {
         "title": "Override Device Power Consumption",
         "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their inferred values. Leave a box blank (or clear an existing number) to use the inferred wattage.\n\n**Current overrides:**\n{current_overrides}"
+      }
+    }
+  },
+  "issues": {
+    "restart_required": {
+      "title": "Restart Home Assistant to finish updating Wattology",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Restart Home Assistant",
+            "description": "Wattology has been updated from **v{running_version}** to **v{installed_version}** on disk, but Home Assistant is still running the previous version.\n\nClick **Submit** to restart Home Assistant now, or close this dialog to restart later."
+          }
+        }
       }
     }
   }

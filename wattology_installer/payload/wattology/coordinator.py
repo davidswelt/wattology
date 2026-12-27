@@ -46,6 +46,7 @@ from .core.audit import (
     parse_rate_from_llm_response,
 )
 from .core.backends import FitConfig, PowerEstimator
+from .core.ha_integration import MAX_AI_TASK_ATTEMPTS, rank_ai_task_entities
 from .core.model import (
     AI_GROUP_NAMES_PROMPT_VERSION,
     GROUP_NAME_MAX_CHARS,
@@ -529,21 +530,231 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as exc:
             _LOGGER.debug("Could not post Wattology learn notification: %s", exc)
 
-    def get_ai_task_entity_id(self) -> str | None:
-        """Return the first available `ai_task.*` entity_id configured in Home Assistant, or None."""
-        if self.hass is None or getattr(self.hass, "states", None) is None:
+    def _get_preferred_ai_task_entity_id(self) -> str | None:
+        """Return Home Assistant's configured default `gen_data_entity_id`, if set."""
+        if self.hass is None or not isinstance(getattr(self.hass, "data", None), dict):
             return None
+        hass_data = self.hass.data
+        candidate_keys: list[Any] = ["ai_task_preferences"]
         try:
-            for st in self.hass.states.async_all():
-                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
-                if not eid.startswith("ai_task."):
-                    continue
-                val = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else "")).lower()
-                if val != "unavailable":
-                    return eid
+            from homeassistant.components import ai_task as ai_task_comp
+
+            for attr in ("DATA_PREFERENCES",):
+                k = getattr(ai_task_comp, attr, None)
+                if k is not None:
+                    candidate_keys.insert(0, k)
         except Exception:
-            return None
+            pass
+        try:
+            from homeassistant.components.ai_task import const as ai_task_const
+
+            k = getattr(ai_task_const, "DATA_PREFERENCES", None)
+            if k is not None and k not in candidate_keys:
+                candidate_keys.insert(0, k)
+        except Exception:
+            pass
+
+        for key in candidate_keys:
+            prefs = hass_data.get(key)
+            if prefs is None:
+                continue
+            eid = (
+                prefs.get("gen_data_entity_id")
+                if isinstance(prefs, dict)
+                else getattr(prefs, "gen_data_entity_id", None)
+            )
+            if isinstance(eid, str) and eid.startswith("ai_task."):
+                return eid
         return None
+
+    def _collect_ai_task_metadata(self, entity_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Read platform, model, disabled state, and loaded state for `ai_task.*` entities."""
+        if self.hass is None or not entity_ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        ent_reg = None
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            ent_reg = er.async_get(self.hass)
+        except Exception:
+            ent_reg = None
+        if ent_reg is None:
+            return out
+
+        cfg_entries = getattr(self.hass, "config_entries", None)
+        get_entry = getattr(cfg_entries, "async_get_entry", None) if cfg_entries is not None else None
+
+        for eid in entity_ids:
+            try:
+                reg_ent = ent_reg.async_get(eid)
+            except Exception:
+                reg_ent = None
+            if reg_ent is None:
+                continue
+            platform = str(getattr(reg_ent, "platform", "") or "")
+            disabled = getattr(reg_ent, "disabled_by", None) is not None
+            model_hint = ""
+            entry_loaded: bool | None = None
+            entry_id = getattr(reg_ent, "config_entry_id", None)
+            sub_id = getattr(reg_ent, "config_subentry_id", None)
+            if entry_id and callable(get_entry):
+                try:
+                    entry = get_entry(entry_id)
+                    if entry is not None:
+                        st_obj = getattr(entry, "state", None)
+                        if st_obj is not None:
+                            st_val = str(getattr(st_obj, "value", st_obj)).lower()
+                            entry_loaded = st_val == "loaded"
+                        sub_map = getattr(entry, "subentries", None)
+                        if sub_id and isinstance(sub_map, dict) and sub_id in sub_map:
+                            sub = sub_map[sub_id]
+                            sub_data = getattr(sub, "data", None) or {}
+                            if isinstance(sub_data, dict):
+                                model_hint = str(
+                                    sub_data.get("chat_model")
+                                    or sub_data.get("model")
+                                    or getattr(sub, "title", "")
+                                    or ""
+                                )
+                        if not model_hint:
+                            opts = getattr(entry, "options", None) or {}
+                            if isinstance(opts, dict):
+                                model_hint = str(opts.get("chat_model") or opts.get("model") or "")
+                except Exception:
+                    pass
+            out[eid] = {
+                "platform": platform,
+                "model": model_hint,
+                "disabled": disabled,
+                "entry_loaded": entry_loaded,
+            }
+        return out
+
+    def get_ranked_ai_task_entities(self, max_candidates: int | None = None) -> list[str]:
+        """Return usable `ai_task.*` entities ranked: HA default -> Gemini -> Claude -> OpenAI -> other."""
+        if self.hass is None or getattr(self.hass, "states", None) is None:
+            return []
+        try:
+            all_states = self.hass.states.async_all()
+        except Exception:
+            return []
+        ai_states = []
+        ai_eids: list[str] = []
+        for st in all_states:
+            eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else "")).strip()
+            if eid.startswith("ai_task."):
+                ai_states.append(st)
+                ai_eids.append(eid)
+        if not ai_states:
+            return []
+        meta = self._collect_ai_task_metadata(ai_eids)
+        preferred = self._get_preferred_ai_task_entity_id()
+        ranked = rank_ai_task_entities(ai_states, preferred_entity_id=preferred, metadata_by_id=meta)
+        if max_candidates is not None and max_candidates > 0:
+            return ranked[:max_candidates]
+        return ranked
+
+    def get_ai_task_entity_id(self) -> str | None:
+        """Return the highest-priority available `ai_task.*` entity_id configured in HA, or None."""
+        ranked = self.get_ranked_ai_task_entities(max_candidates=1)
+        return ranked[0] if ranked else None
+
+    async def _async_call_ai_task(
+        self,
+        task_name: str,
+        instructions: str,
+        *,
+        parser: Callable[[Any], Any] | None = None,
+        max_attempts: int = MAX_AI_TASK_ATTEMPTS,
+        timeout_s: float = 45.0,
+    ) -> tuple[Any, str | None]:
+        """Try up to `max_attempts` ranked `ai_task.*` entities until one returns a valid response.
+
+        Returns `(result, entity_id_used)`, or `(None, None)` if all attempts fail.
+        """
+        if self._shutdown or self.hass is None:
+            return None, None
+        services = getattr(self.hass, "services", None)
+        if services is None or not hasattr(services, "async_call"):
+            return None, None
+        candidates = self.get_ranked_ai_task_entities(max_candidates=max(1, int(max_attempts)))
+        if not candidates:
+            return None, None
+
+        for idx, ai_ent in enumerate(candidates):
+            if self._shutdown:
+                return None, None
+            try:
+                resp = await asyncio.wait_for(
+                    services.async_call(
+                        "ai_task",
+                        "generate_data",
+                        {
+                            "entity_id": ai_ent,
+                            "task_name": task_name,
+                            "instructions": instructions,
+                        },
+                        blocking=True,
+                        return_response=True,
+                    ),
+                    timeout=timeout_s,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Wattology AI task '%s' failed on %s (%d/%d): %s",
+                    task_name,
+                    ai_ent,
+                    idx + 1,
+                    len(candidates),
+                    exc,
+                )
+                continue
+
+            if self._shutdown:
+                return None, None
+
+            if parser is not None:
+                try:
+                    parsed = parser(resp)
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Wattology AI task '%s' parser failed on %s (%d/%d): %s",
+                        task_name,
+                        ai_ent,
+                        idx + 1,
+                        len(candidates),
+                        exc,
+                    )
+                    continue
+                if parsed is not None and parsed != {} and parsed != "":
+                    return parsed, ai_ent
+                _LOGGER.warning(
+                    "Wattology AI task '%s' returned unusable output on %s (%d/%d); trying next LLM",
+                    task_name,
+                    ai_ent,
+                    idx + 1,
+                    len(candidates),
+                )
+                continue
+
+            text = (
+                str(resp.get("data") or resp.get("text") or "").strip()
+                if isinstance(resp, dict)
+                else (str(resp).strip() if resp is not None else "")
+            )
+            if text:
+                return text, ai_ent
+            _LOGGER.warning(
+                "Wattology AI task '%s' returned empty response on %s (%d/%d); trying next LLM",
+                task_name,
+                ai_ent,
+                idx + 1,
+                len(candidates),
+            )
+        return None, None
 
     def _friendly_name_map(self, snapshot: dict[str, Any] | None = None) -> dict[str, str]:
         fname_by_id: dict[str, str] = {}
@@ -687,26 +898,19 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             max_chars=GROUP_NAME_MAX_CHARS,
             existing_names=existing_names,
         )
-        resp = await services.async_call(
-            "ai_task",
-            "generate_data",
-            {
-                "entity_id": ai_ent,
-                "task_name": "Wattology Group Names",
-                "instructions": prompt,
-            },
-            blocking=True,
-            return_response=True,
+        existing_set = set(existing_names)
+        parsed, _used_ent = await self._async_call_ai_task(
+            "Wattology Group Names",
+            prompt,
+            parser=lambda resp: parse_group_naming_response(
+                resp,
+                id_to_sig,
+                max_chars=GROUP_NAME_MAX_CHARS,
+                existing_names=existing_set,
+            ) or None,
+            timeout_s=35.0,
         )
-        if self._shutdown:
-            return False
-        parsed = parse_group_naming_response(
-            resp,
-            id_to_sig,
-            max_chars=GROUP_NAME_MAX_CHARS,
-            existing_names=set(existing_names),
-        )
-        if not parsed:
+        if self._shutdown or not isinstance(parsed, dict) or not parsed:
             return False
         cached.update(parsed)
         model["_ai_group_names"] = cached
@@ -763,29 +967,27 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if kwh_rate is None and services is not None and hasattr(services, "async_call"):
             try:
                 rate_prompt = build_rate_lookup_prompt(snapshot.get("ha_config"))
-                rate_resp = await services.async_call(
-                    "ai_task",
-                    "generate_data",
-                    {
-                        "entity_id": ai_ent,
-                        "task_name": "Wattology Local Electricity Rate",
-                        "instructions": rate_prompt,
-                    },
-                    blocking=True,
-                    return_response=True,
+
+                def _parse_rate_resp(rate_resp: Any) -> float | None:
+                    raw_txt = (
+                        str(rate_resp.get("data") or rate_resp.get("text") or "")
+                        if isinstance(rate_resp, dict)
+                        else str(rate_resp or "")
+                    )
+                    return parse_rate_from_llm_response(raw_txt)
+
+                parsed_rate, _ = await self._async_call_ai_task(
+                    "Wattology Local Electricity Rate",
+                    rate_prompt,
+                    parser=_parse_rate_resp,
+                    timeout_s=25.0,
                 )
-                raw_txt = (
-                    str(rate_resp.get("data") or rate_resp.get("text") or "")
-                    if isinstance(rate_resp, dict)
-                    else str(rate_resp or "")
-                )
-                parsed_rate = parse_rate_from_llm_response(raw_txt)
                 if parsed_rate is not None:
-                    kwh_rate = parsed_rate
+                    kwh_rate = float(parsed_rate)
                     rate_source = "llm_estimated"
                     if isinstance(self.model, dict):
                         self.model["_cached_kwh_rate"] = {
-                            "rate": parsed_rate,
+                            "rate": float(parsed_rate),
                             "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                         }
             except Exception as exc:
@@ -811,26 +1013,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._shutdown:
                 return None
             prompt = build_ai_audit_prompt(audit)
-            ai_advice = ""
-            if services is not None and hasattr(services, "async_call"):
-                resp = await services.async_call(
-                    "ai_task",
-                    "generate_data",
-                    {
-                        "entity_id": ai_ent,
-                        "task_name": "Wattology Energy Audit",
-                        "instructions": prompt,
-                    },
-                    blocking=True,
-                    return_response=True,
-                )
-                if isinstance(resp, dict):
-                    ai_advice = str(resp.get("data") or resp.get("text") or "").strip()
-                elif resp is not None:
-                    ai_advice = str(resp).strip()
-            audit["ai_task_entity"] = ai_ent
+            ai_advice, used_ai_ent = await self._async_call_ai_task(
+                "Wattology Energy Audit",
+                prompt,
+                timeout_s=60.0,
+            )
+            audit["ai_task_entity"] = used_ai_ent or ai_ent
             if ai_advice:
-                audit["ai_advice"] = ai_advice
+                audit["ai_advice"] = str(ai_advice)
 
             if self._shutdown:
                 return None
