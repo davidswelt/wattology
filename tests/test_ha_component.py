@@ -1896,6 +1896,127 @@ class TestHAComponent(unittest.TestCase):
         self.assertTrue(grouped["Bath"][0]["label"].startswith("Bath West A & Bath West B"))
         self.assertTrue(grouped["Kitchen"][0]["label"].startswith("Bar Light, ILISM, & Pop Remix"))
 
+    def test_multi_llm_ranking_ha_default_and_three_attempt_failover(self) -> None:
+        """1. rank_ai_task_entities prioritizes HA default -> Gemini -> Claude -> OpenAI -> other,
+        inspecting registry platform and router subentry model names while filtering out
+        unavailable, disabled, unloaded, and image-only entities.
+        2. Coordinator fails over across up to 3 LLMs on exceptions, timeouts, or unparseable
+        responses, and stops at 3 attempts when 4+ LLMs all fail."""
+        _install_ha_stubs()
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.core.ha_integration import rank_ai_task_entities
+        from custom_components.wattology.core.model import group_members_signature
+
+        states = [
+            {"entity_id": "ai_task.local_ollama", "state": "unknown", "attributes": {"friendly_name": "Ollama", "supported_features": 1}},
+            {"entity_id": "ai_task.openai_main", "state": "unknown", "attributes": {"friendly_name": "OpenAI Task", "supported_features": 7}},
+            {"entity_id": "ai_task.router_claude", "state": "unknown", "attributes": {"friendly_name": "Router 1", "supported_features": 3}},
+            {"entity_id": "ai_task.renamed_helper", "state": "unknown", "attributes": {"friendly_name": "My Helper", "supported_features": 7}},
+            {"entity_id": "ai_task.image_only", "state": "unknown", "attributes": {"friendly_name": "DALL-E Image", "supported_features": 4}},
+            {"entity_id": "ai_task.down_gemini", "state": "unavailable", "attributes": {"friendly_name": "Gemini Down", "supported_features": 7}},
+            {"entity_id": "ai_task.disabled_claude", "state": "unknown", "attributes": {"friendly_name": "Claude Disabled", "supported_features": 1}},
+            {"entity_id": "ai_task.unloaded_openai", "state": "unknown", "attributes": {"friendly_name": "OpenAI Reauth", "supported_features": 1}},
+        ]
+        meta = {
+            "ai_task.local_ollama": {"platform": "ollama", "model": "llama3.2:3b", "disabled": False, "entry_loaded": True},
+            "ai_task.openai_main": {"platform": "openai_conversation", "model": "gpt-4o", "disabled": False, "entry_loaded": True},
+            "ai_task.router_claude": {"platform": "open_router", "model": "anthropic/claude-sonnet-4", "disabled": False, "entry_loaded": True},
+            "ai_task.renamed_helper": {"platform": "google_generative_ai_conversation", "model": "gemini-2.5-flash", "disabled": False, "entry_loaded": True},
+            "ai_task.disabled_claude": {"platform": "anthropic", "model": "claude-3-7", "disabled": True, "entry_loaded": True},
+            "ai_task.unloaded_openai": {"platform": "openai_conversation", "model": "gpt-4o", "disabled": False, "entry_loaded": False},
+        }
+
+        # Without HA default: Gemini -> Claude (via OpenRouter model) -> OpenAI -> Ollama
+        ranked_no_pref = rank_ai_task_entities(states, metadata_by_id=meta)
+        self.assertEqual(
+            ranked_no_pref,
+            [
+                "ai_task.renamed_helper",
+                "ai_task.router_claude",
+                "ai_task.openai_main",
+                "ai_task.local_ollama",
+            ],
+        )
+
+        # With HA default set to OpenAI: HA default first, then Gemini -> Claude -> Ollama (no duplicate!)
+        ranked_with_pref = rank_ai_task_entities(
+            states, preferred_entity_id="ai_task.openai_main", metadata_by_id=meta
+        )
+        self.assertEqual(
+            ranked_with_pref,
+            [
+                "ai_task.openai_main",
+                "ai_task.renamed_helper",
+                "ai_task.router_claude",
+                "ai_task.local_ollama",
+            ],
+        )
+
+        # Failover test: 4 usable LLMs configured; HA default (OpenAI) raises, Gemini returns garbage,
+        # Claude succeeds on attempt #3 (Ollama is never touched).
+        g1_members = ["light.p1", "light.p2", "light.p3", "light.p4"]
+        hass = _FakeHass([
+            {"entity_id": "ai_task.ollama_local", "state": "unknown", "attributes": {"friendly_name": "Ollama", "supported_features": 1}},
+            {"entity_id": "ai_task.openai_gpt", "state": "unknown", "attributes": {"friendly_name": "OpenAI", "supported_features": 1}},
+            {"entity_id": "ai_task.claude_sonnet", "state": "unknown", "attributes": {"friendly_name": "Claude", "supported_features": 1}},
+            {"entity_id": "ai_task.google_gemini", "state": "unknown", "attributes": {"friendly_name": "Google Gemini", "supported_features": 1}},
+            {"entity_id": "light.p1", "state": "on", "attributes": {"friendly_name": "Planet Jupiter"}},
+            {"entity_id": "light.p2", "state": "on", "attributes": {"friendly_name": "Planet Mars"}},
+            {"entity_id": "light.p3", "state": "on", "attributes": {"friendly_name": "Window East"}},
+            {"entity_id": "light.p4", "state": "on", "attributes": {"friendly_name": "Window West"}},
+        ])
+        hass.data["ai_task_preferences"] = types.SimpleNamespace(gen_data_entity_id="ai_task.openai_gpt")
+
+        called_order: list[str] = []
+
+        async def _fake_service_call(domain: str, service: str, data: dict[str, Any], **_kw: Any) -> Any:
+            eid = data["entity_id"]
+            called_order.append(eid)
+            if eid == "ai_task.openai_gpt":
+                raise RuntimeError("Invalid API key")
+            if eid == "ai_task.google_gemini":
+                return {"data": "not valid json at all"}
+            if eid == "ai_task.claude_sonnet":
+                return {"data": '{"G1": "Planets & Windows"}'}
+            return {"data": '{"G1": "Should Not Reach Ollama"}'}
+
+        hass.services = types.SimpleNamespace(async_call=_fake_service_call)
+        entry = types.SimpleNamespace(entry_id="test_failover", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        model: dict[str, Any] = {
+            "baseline_total": 50.0,
+            "features": [
+                {"name": "g_living", "members": g1_members, "area": "Living Room", "watts_total": 120.0},
+            ],
+        }
+        changed = asyncio.run(coord._async_refresh_group_names(model))
+        self.assertTrue(changed)
+        self.assertEqual(
+            called_order,
+            ["ai_task.openai_gpt", "ai_task.google_gemini", "ai_task.claude_sonnet"],
+        )
+        self.assertEqual(
+            model["_ai_group_names"][group_members_signature(g1_members)],
+            "Planets & Windows",
+        )
+
+        # Cap at 3 attempts when all 4 configured LLMs fail (4th is never called)
+        called_all_fail: list[str] = []
+
+        async def _all_fail(domain: str, service: str, data: dict[str, Any], **_kw: Any) -> Any:
+            called_all_fail.append(data["entity_id"])
+            raise RuntimeError("provider down")
+
+        hass.services = types.SimpleNamespace(async_call=_all_fail)
+        res, used = asyncio.run(coord._async_call_ai_task("Test Audit", "hello"))
+        self.assertIsNone(res)
+        self.assertIsNone(used)
+        self.assertEqual(len(called_all_fail), 3)
+        self.assertEqual(
+            called_all_fail,
+            ["ai_task.openai_gpt", "ai_task.google_gemini", "ai_task.claude_sonnet"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
