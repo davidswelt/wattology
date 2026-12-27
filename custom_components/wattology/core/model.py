@@ -936,6 +936,9 @@ def estimate_current_room_power(
     states_by_id: dict[str, dict[str, Any]],
     dimmer_gamma: float | None = None,
     device_overrides: dict[str, float] | None = None,
+    dark_loads: list[dict[str, Any]] | None = None,
+    prev_active_dark_ids: set[str] | None = None,
+    dark_entity_ids: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -986,11 +989,24 @@ def estimate_current_room_power(
     ai_group_names = model.get("_ai_group_names") if isinstance(model.get("_ai_group_names"), dict) else None
 
     # Live smart-load accounting per monitored circuit (for unified live circuit residuals R_k)
+    # and per main AC phase (for conservation-safe dark-load matching & hypothesis detection).
     monitored_circuits = list(model.get("monitored_circuits") or [])
     monitored_set = set(monitored_circuits)
     circuit_smart_sum: dict[str, float] = {c: 0.0 for c in monitored_circuits}
     circuit_areas: dict[str, str] = dict(model.get("circuit_areas") or {})
     metered_splits_map: dict[str, Any] = dict((model.get("fit") or {}).get("metered_phase_splits") or {})
+    v_res_map: dict[str, Any] = dict(model.get("virtual_phase_residuals") or {})
+    parent_phases = [str(p) for p in (model.get("parent_phase_sensors") or []) if p and not str(p).startswith("virtual:")]
+    raw_model_phases = [str(p) for p in (model.get("phase_sensors") or []) if p and not str(p).startswith("virtual:")]
+    main_phase_ids = parent_phases if parent_phases else [p for p in raw_model_phases if p not in monitored_set]
+    # Map each main AC phase -> its corresponding model residual channel (itself or virtual:unmonitored_*)
+    phase_to_vch: dict[str, str] = {}
+    for v_key, recipe in v_res_map.items():
+        if isinstance(recipe, dict):
+            par = str(recipe.get("parent") or "")
+            if par in main_phase_ids:
+                phase_to_vch[par] = str(v_key)
+    phase_known_sum: dict[str, float] = {p: 0.0 for p in main_phase_ids}
 
     rooms: dict[str, float] = {}
     active_consumers: list[dict[str, Any]] = []
@@ -1000,13 +1016,19 @@ def estimate_current_room_power(
         cur_w = _safe_float_watts(states_by_id.get(ms, {}))
         val_w = cur_w if cur_w is not None else 0.0
         rooms[area] = rooms.get(area, 0.0) + val_w
-        if monitored_set and val_w > 0.0:
+        if val_w > 0.0:
             splits = mc.get("phase_splits") or metered_splits_map.get(ms) or {}
             if isinstance(splits, dict):
-                for c_eid in monitored_circuits:
-                    frac = float(splits.get(c_eid) or 0.0)
+                if monitored_set:
+                    for c_eid in monitored_circuits:
+                        frac = float(splits.get(c_eid) or 0.0)
+                        if frac > 0.0:
+                            circuit_smart_sum[c_eid] += val_w * frac
+                for p_eid in main_phase_ids:
+                    ch_key = phase_to_vch.get(p_eid, p_eid)
+                    frac = float(splits.get(ch_key) or splits.get(p_eid) or 0.0)
                     if frac > 0.0:
-                        circuit_smart_sum[c_eid] += val_w * frac
+                        phase_known_sum[p_eid] += val_w * frac
         if val_w >= 1.0:
             active_consumers.append({
                 "name": _friendly_name(ms),
@@ -1070,13 +1092,19 @@ def estimate_current_room_power(
             level = max(_live_level(e, use_brightness=not has_b_key) for e in members)
         cur_load = w * level
         rooms[area] = rooms.get(area, 0.0) + cur_load
-        if monitored_set and level > 0.0:
+        if level > 0.0:
             w_by_p = grp.get("watts_by_phase") or {}
             scale_ov = (w / inferred_w) if inferred_w > 0.5 else 1.0
-            for c_eid in monitored_circuits:
-                wc = float(w_by_p.get(c_eid) or 0.0) * scale_ov
-                if wc > 0.0:
-                    circuit_smart_sum[c_eid] += wc * level
+            if monitored_set:
+                for c_eid in monitored_circuits:
+                    wc = float(w_by_p.get(c_eid) or 0.0) * scale_ov
+                    if wc > 0.0:
+                        circuit_smart_sum[c_eid] += wc * level
+            for p_eid in main_phase_ids:
+                ch_key = phase_to_vch.get(p_eid, p_eid)
+                wp = float(w_by_p.get(ch_key) or w_by_p.get(p_eid) or 0.0) * scale_ov
+                if wp > 0.0:
+                    phase_known_sum[p_eid] += wp * level
         if cur_load >= 1.0:
             disp_name, group_details = format_feature_display_name(
                 list(members), area, _friendly_name, ai_group_names
@@ -1166,7 +1194,82 @@ def estimate_current_room_power(
             actual_total_w = None
     else:
         actual_total_w = None
-    unaccounted_w = round(actual_total_w - estimated_total_w, 1) if actual_total_w is not None else None
+    unaccounted_pre_dark = round(actual_total_w - estimated_total_w, 1) if actual_total_w is not None else None
+
+    # Compute per-phase residuals R_p(t) = actual_p - known_p - baseline_p (for dark-load matching)
+    residual_by_phase: dict[str, float] = {}
+    for p_eid in main_phase_ids:
+        p_live = _safe_float_watts(states_by_id.get(p_eid, {}))
+        if p_live is None:
+            continue
+        ch_key = phase_to_vch.get(p_eid, p_eid)
+        eff_p_live = float(p_live)
+        if ch_key in v_res_map and isinstance(v_res_map[ch_key], dict):
+            for sub_id, coeff in (v_res_map[ch_key].get("subtract") or {}).items():
+                sub_val = _safe_float_watts(states_by_id.get(str(sub_id), {}))
+                if sub_val is not None:
+                    eff_p_live -= float(coeff) * float(sub_val)
+            eff_p_live = max(0.0, eff_p_live)
+        b_p = float(b_by_phase.get(ch_key, b_by_phase.get(p_eid, 0.0)) or 0.0)
+        residual_by_phase[p_eid] = round(eff_p_live - phase_known_sum.get(p_eid, 0.0) - b_p, 1)
+
+    # Match user-configured unmonitored ("dark") appliances strictly on post-HA residuals
+    active_dark_loads: dict[str, float] = {}
+    post_dark_resid_by_phase = dict(residual_by_phase)
+    post_dark_resid_total = unaccounted_pre_dark
+    if dark_loads:
+        from .dark_loads import match_dark_loads_live
+
+        active_dark_loads = match_dark_loads_live(
+            dark_loads,
+            residual_by_phase,
+            unaccounted_pre_dark,
+            prev_active_ids=prev_active_dark_ids,
+        )
+        if active_dark_loads:
+            dl_by_id = {str(d.get("id") or ""): d for d in dark_loads if isinstance(d, dict)}
+            dark_eids = dark_entity_ids or {}
+            total_dark_w = 0.0
+            for dl_id, w_live in active_dark_loads.items():
+                dl = dl_by_id.get(dl_id)
+                if not dl or w_live < 1.0:
+                    continue
+                area = str(dl.get("area") or "Unassigned")
+                rooms[area] = rooms.get(area, 0.0) + w_live
+                total_dark_w += w_live
+                active_consumers.append({
+                    "name": str(dl.get("name") or dl_id),
+                    "area": area,
+                    "area_slug": slugify_area(area),
+                    "watts": round(w_live, 1),
+                    "kind": "dark_load",
+                    "entity_id": str(dark_eids.get(dl_id) or ""),
+                    "group_details": "",
+                })
+                bp = dl.get("watts_by_phase") or {}
+                bp_sum = sum(float(v) for v in bp.values()) if bp else 0.0
+                if bp and bp_sum > 1e-6:
+                    for ps, w_p in bp.items():
+                        if ps in post_dark_resid_by_phase:
+                            share = float(w_p) / bp_sum
+                            post_dark_resid_by_phase[ps] = round(
+                                max(0.0, post_dark_resid_by_phase[ps] - w_live * share), 1
+                            )
+                elif post_dark_resid_by_phase:
+                    pos_sum = sum(max(0.0, v) for v in post_dark_resid_by_phase.values())
+                    if pos_sum > 1e-6:
+                        for ps, rv in list(post_dark_resid_by_phase.items()):
+                            if rv > 0.0:
+                                post_dark_resid_by_phase[ps] = round(
+                                    max(0.0, rv - w_live * (rv / pos_sum)), 1
+                                )
+            active_consumers.sort(key=lambda c: -float(c["watts"]))
+            rooms_rounded = {area: round(val, 1) for area, val in sorted(rooms.items(), key=lambda kv: -kv[1])}
+            estimated_total_w = round(baseline_w + sum(rooms_rounded.values()), 1)
+            if actual_total_w is not None:
+                post_dark_resid_total = round(actual_total_w - estimated_total_w, 1)
+
+    unaccounted_w = post_dark_resid_total
     return {
         "rooms": rooms_rounded,
         "baseline_w": baseline_w,
@@ -1174,6 +1277,10 @@ def estimate_current_room_power(
         "actual_total_w": round(actual_total_w, 1) if actual_total_w is not None else None,
         "unaccounted_w": unaccounted_w,
         "active_consumers": active_consumers,
+        "active_dark_loads": active_dark_loads,
+        "residual_by_phase": residual_by_phase,
+        "post_dark_residual_by_phase": post_dark_resid_by_phase,
+        "post_dark_residual_total": post_dark_resid_total,
     }
 
 def _is_varying_dimmer(col: np.ndarray, min_on_std: float = 0.03) -> bool:

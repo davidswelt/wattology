@@ -27,8 +27,9 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, INTEGRATION_VERSION
+from .const import CONF_DARK_LOADS, DOMAIN, INTEGRATION_VERSION
 from .coordinator import WattologyCoordinator
+from .core.dark_loads import normalize_dark_loads_list
 from .core.model import slugify_area
 
 
@@ -41,26 +42,33 @@ def _device_info(entry_id: str) -> DeviceInfo:
     )
 
 
-def _discover_model_areas(model: dict[str, Any] | None, overrides: dict[str, Any] | None = None) -> list[str]:
-    if not model:
-        return []
+def _discover_model_areas(
+    model: dict[str, Any] | None,
+    overrides: dict[str, Any] | None = None,
+    dark_loads: list[dict[str, Any]] | None = None,
+) -> list[str]:
     areas: set[str] = set()
-    for f in model.get("features") or []:
-        if float(f.get("watts_total") or 0.0) >= 1.0:
-            areas.add(str(f.get("area") or "Unassigned"))
-    for mc in model.get("metered_consumers") or []:
-        if float(mc.get("max_w") or 0.0) >= 1.0:
-            areas.add(str(mc.get("area") or "Unassigned"))
-    for area in (model.get("circuit_areas") or {}).values():
+    if model:
+        for f in model.get("features") or []:
+            if float(f.get("watts_total") or 0.0) >= 1.0:
+                areas.add(str(f.get("area") or "Unassigned"))
+        for mc in model.get("metered_consumers") or []:
+            if float(mc.get("max_w") or 0.0) >= 1.0:
+                areas.add(str(mc.get("area") or "Unassigned"))
+        for area in (model.get("circuit_areas") or {}).values():
+            if area:
+                areas.add(str(area))
+        member_areas = model.get("member_areas") or {}
+        for k, v in (overrides or {}).items():
+            try:
+                if v is not None and float(v) >= 1.0 and k in member_areas:
+                    areas.add(str(member_areas[k] or "Unassigned"))
+            except (TypeError, ValueError):
+                pass
+    for dl in normalize_dark_loads_list(dark_loads):
+        area = str(dl.get("area") or "").strip()
         if area:
-            areas.add(str(area))
-    member_areas = model.get("member_areas") or {}
-    for k, v in (overrides or {}).items():
-        try:
-            if v is not None and float(v) >= 1.0 and k in member_areas:
-                areas.add(str(member_areas[k] or "Unassigned"))
-        except (TypeError, ValueError):
-            pass
+            areas.add(area)
     return sorted(areas)
 
 
@@ -82,7 +90,8 @@ async def async_setup_entry(
     ]
 
     overrides = (entry.options or {}).get("device_overrides") if getattr(entry, "options", None) else None
-    for area in _discover_model_areas(coordinator.model, overrides):
+    dark_loads = (entry.options or {}).get(CONF_DARK_LOADS) if getattr(entry, "options", None) else None
+    for area in _discover_model_areas(coordinator.model, overrides, dark_loads):
         known_areas.add(area)
         initial_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
         initial_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
@@ -93,7 +102,8 @@ async def async_setup_entry(
     def _on_coordinator_update() -> None:
         new_entities: list[SensorEntity] = []
         cur_ov = (entry.options or {}).get("device_overrides") if getattr(entry, "options", None) else None
-        for area in _discover_model_areas(coordinator.model, cur_ov):
+        cur_dl = (entry.options or {}).get(CONF_DARK_LOADS) if getattr(entry, "options", None) else None
+        for area in _discover_model_areas(coordinator.model, cur_ov, cur_dl):
             if area not in known_areas:
                 known_areas.add(area)
                 new_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
@@ -214,11 +224,15 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         if self._uid_suffix == "estimated_total_power":
             live = self.coordinator.compute_live_rooms()
             top = tuple(
-                (str(c.get("name") or ""), round(float(c.get("watts") or 0.0)))
+                (str(c.get("name") or ""), round(float(c.get("watts") or 0.0)), str(c.get("kind") or ""))
                 for c in (live.get("active_consumers") or [])
                 if float(c.get("watts") or 0.0) >= 5.0
             )[:12] if live else ()
-            return (val, top)
+            hyps = tuple(
+                (str(h.get("sig") or ""), bool(h.get("active_now")), round(float(h.get("watts_total") or 0.0) / 25.0))
+                for h in (live.get("hypothesized_dark_loads") or [])
+            ) if live else ()
+            return (val, top, hyps)
         return val
 
     @property
@@ -230,6 +244,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
                 attrs["top_consumers"] = [
                     c for c in (live.get("active_consumers") or []) if float(c.get("watts") or 0.0) >= 5.0
                 ][:12]
+                attrs["hypothesized_dark_loads"] = list(live.get("hypothesized_dark_loads") or [])
         return attrs
 
 

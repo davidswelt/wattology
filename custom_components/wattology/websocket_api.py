@@ -20,6 +20,7 @@ from .config_flow import (
 )
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_DARK_LOADS,
     CONF_METERED_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
@@ -33,6 +34,12 @@ from .const import (
     INTEGRATION_VERSION,
 )
 from .core.backends import TOPOLOGY_PREFETCH_HOURS
+from .core.dark_loads import (
+    MIN_DARK_LOAD_WATTS,
+    find_dark_load_collisions,
+    normalize_dark_load,
+    normalize_dark_loads_list,
+)
 from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
@@ -260,6 +267,42 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
     else:
         effective_warnings = []
 
+    # Configured dark loads (enriched with live state + virtual binary_sensor entity_id)
+    dark_loads_norm = normalize_dark_loads_list(opts.get(CONF_DARK_LOADS))
+    live_now = coord.compute_live_rooms() if (coord is not None and getattr(coord, "model", None)) else None
+    active_dark_map = (live_now or {}).get("active_dark_loads") or {}
+    dark_eids = coord.get_dark_load_entity_ids() if (coord is not None and hasattr(coord, "get_dark_load_entity_ids")) else {}
+    dark_loads_out: list[dict[str, Any]] = []
+    for dl in dark_loads_norm:
+        dl_id = dl["id"]
+        w_live = round(float(active_dark_map.get(dl_id, 0.0)), 1)
+        dark_loads_out.append({
+            **dl,
+            "active": w_live > 0.0,
+            "watts_live": w_live,
+            "entity_id": dark_eids.get(dl_id, ""),
+        })
+    dark_collisions = find_dark_load_collisions(dark_loads_norm)
+    hyp_dark = list((live_now or {}).get("hypothesized_dark_loads") or [])
+
+    # Available room/area names for the Settings dark-load room selector
+    area_names: set[str] = {r["room"] for r in rooms_out if r["room"] not in ("Unobserved Devices", "Other Overrides")}
+    for dl in dark_loads_norm:
+        if dl.get("area"):
+            area_names.add(str(dl["area"]))
+    try:
+        from homeassistant.helpers import area_registry as ar
+
+        area_reg = ar.async_get(hass)
+        if area_reg is not None and hasattr(area_reg, "async_list_areas"):
+            for a_obj in area_reg.async_list_areas():
+                an = str(getattr(a_obj, "name", "") or "").strip()
+                if an:
+                    area_names.add(an)
+    except Exception:
+        pass
+    available_areas = sorted(area_names, key=lambda s: (s == "Unassigned", s.lower()))
+
     return {
         "topology": topo_info,
         "options": {
@@ -275,6 +318,11 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "power_sensors": _list_power_sensors(hass),
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
+        "available_areas": available_areas,
+        "dark_loads": dark_loads_out,
+        "dark_load_collisions": dark_collisions,
+        "hypothesized_dark_loads": hyp_dark,
+        "min_dark_load_watts": MIN_DARK_LOAD_WATTS,
         "uncertain_devices": uncertain_names,
         "warnings": effective_warnings,
         "currency": currency,
@@ -422,6 +470,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing.get(CONF_DARK_LOADS) or [])
         clean_phases = _parse_sensor_list(msg.get("phase_sensors"))
         phase_set = set(clean_phases)
         clean_circuits = {
@@ -443,6 +492,7 @@ def async_register_websocket_commands(hass: Any) -> None:
         raw_rate = float(msg.get("kwh_rate", 0.0))
         merged[CONF_KWH_RATE] = raw_rate if (math.isfinite(raw_rate) and 0.0 <= raw_rate <= 100.0) else 0.0
         merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
+        merged[CONF_DARK_LOADS] = preserved_dark_loads
 
         model_keys = (
             CONF_TOTAL_SENSOR,
@@ -522,6 +572,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing.get(CONF_DARK_LOADS) or [])
 
         detected_total = ""
         detected_phases: list[str] = []
@@ -554,6 +605,7 @@ def async_register_websocket_commands(hass: Any) -> None:
                 CONF_HOURS: DEFAULT_HOURS,
                 CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
                 CONF_DEVICE_OVERRIDES: preserved_overrides,
+                CONF_DARK_LOADS: preserved_dark_loads,
             }
             _apply_options_update(hass, entry, coord, merged)
             if coord is not None:
@@ -578,6 +630,125 @@ def async_register_websocket_commands(hass: Any) -> None:
             "metered_sensors": detected_metered,
         }
         connection.send_result(msg["id"], payload)
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/save_dark_load",
+            vol.Optional("id"): str,
+            vol.Required("name"): str,
+            vol.Optional("area", default="Unassigned"): str,
+            vol.Optional("watts_total", default=0.0): vol.Coerce(float),
+            vol.Optional("watts_by_phase", default={}): {str: vol.Coerce(float)},
+            vol.Optional("phases", default=[]): [str],
+            vol.Optional("dismiss_sig"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_save_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        entry, coord = _find_entry_and_coordinator(hass)
+        if entry is None:
+            connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
+            return
+        existing = dict(getattr(entry, "options", None) or {})
+        cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
+        edit_id = str(msg.get("id") or "").strip()
+        other_ids = {d["id"] for d in cur_list if d["id"] != edit_id}
+        norm = normalize_dark_load(
+            {
+                "id": edit_id,
+                "name": msg.get("name"),
+                "area": msg.get("area"),
+                "watts_total": msg.get("watts_total"),
+                "watts_by_phase": msg.get("watts_by_phase"),
+                "phases": msg.get("phases"),
+            },
+            existing_ids=other_ids,
+        )
+        if norm is None:
+            connection.send_error(
+                msg["id"],
+                "invalid_dark_load",
+                f"Provide a name and wattage of at least {MIN_DARK_LOAD_WATTS:.0f} W.",
+            )
+            return
+        replaced = False
+        new_list: list[dict[str, Any]] = []
+        for item in cur_list:
+            if item["id"] == norm["id"]:
+                new_list.append(norm)
+                replaced = True
+            else:
+                new_list.append(item)
+        if not replaced:
+            new_list.append(norm)
+
+        merged = dict(existing)
+        merged[CONF_DARK_LOADS] = new_list
+        _apply_options_update(hass, entry, coord, merged)
+        if coord is not None:
+            if msg.get("dismiss_sig") and hasattr(coord, "_dismissed_hypotheses"):
+                coord._dismissed_hypotheses.pop(str(msg["dismiss_sig"]), None)
+            if hasattr(coord, "_dispatch_live_update"):
+                coord._dispatch_live_update()
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/delete_dark_load",
+            vol.Required("dark_load_id"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_delete_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        entry, coord = _find_entry_and_coordinator(hass)
+        if entry is None:
+            connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
+            return
+        dl_id = str(msg.get("dark_load_id") or "").strip()
+        existing = dict(getattr(entry, "options", None) or {})
+        cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
+        new_list = [d for d in cur_list if d["id"] != dl_id]
+        merged = dict(existing)
+        merged[CONF_DARK_LOADS] = new_list
+        _apply_options_update(hass, entry, coord, merged)
+        if coord is not None and hasattr(coord, "_dispatch_live_update"):
+            coord._dispatch_live_update()
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/dismiss_dark_hypothesis",
+            vol.Required("sig"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_dismiss_dark_hypothesis(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is not None and hasattr(coord, "dismiss_dark_hypothesis"):
+            coord.dismiss_dark_hypothesis(str(msg.get("sig") or ""))
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/capture_dark_load",
+            vol.Required("action"): vol.In(["start", "measure"]),
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_capture_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is None:
+            connection.send_error(msg["id"], "not_found", "Wattology coordinator not available")
+            return
+        action = str(msg.get("action") or "")
+        if action == "start":
+            connection.send_result(msg["id"], coord.capture_dark_load_start())
+        else:
+            connection.send_result(msg["id"], coord.capture_dark_load_measure())
 
     @websocket_api.websocket_command({vol.Required("type"): "wattology/export_replay_bundle"})
     @websocket_api.require_admin
@@ -648,5 +819,9 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_save_topology)
     websocket_api.async_register_command(hass, ws_validate_topology)
     websocket_api.async_register_command(hass, ws_reset_topology)
+    websocket_api.async_register_command(hass, ws_save_dark_load)
+    websocket_api.async_register_command(hass, ws_delete_dark_load)
+    websocket_api.async_register_command(hass, ws_dismiss_dark_hypothesis)
+    websocket_api.async_register_command(hass, ws_capture_dark_load)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
     hass.data[f"{DOMAIN}_ws_registered"] = True

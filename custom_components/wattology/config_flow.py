@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - fallback for older HA / minimal stubs
 
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_DARK_LOADS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
     CONF_HOURS,
@@ -511,6 +512,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="already_configured")
         existing_opts = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing_opts.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing_opts.get(CONF_DARK_LOADS) or [])
 
         if user_input is not None:
             confirmed = self._build_confirmed_topology_options(user_input, self._detected_setup or {})
@@ -521,6 +523,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_HOURS: existing_opts.get(CONF_HOURS, DEFAULT_HOURS),
                 CONF_DOMAINS: _parse_domain_list(user_input.get(CONF_DOMAINS)),
                 CONF_DEVICE_OVERRIDES: preserved_overrides,
+                CONF_DARK_LOADS: preserved_dark_loads,
             }
             if CONF_CIRCUIT_SENSORS in confirmed:
                 merged[CONF_CIRCUIT_SENSORS] = confirmed[CONF_CIRCUIT_SENSORS]

@@ -138,6 +138,24 @@ def _install_ha_stubs() -> None:
 
     sw_mod.SwitchEntity = _FakeSwitchEntity
 
+    bs_mod = _mod("homeassistant.components.binary_sensor")
+    bs_mod.BinarySensorDeviceClass = types.SimpleNamespace(POWER="power", RUNNING="running")
+
+    class _FakeBinarySensorEntity:
+        async def async_added_to_hass(self) -> None:
+            pass
+
+        async def async_will_remove_from_hass(self) -> None:
+            pass
+
+        def async_write_ha_state(self) -> None:
+            self.written = getattr(self, "written", 0) + 1
+
+        async def async_remove(self) -> None:
+            self.removed = True
+
+    bs_mod.BinarySensorEntity = _FakeBinarySensorEntity
+
     img_mod = _mod("homeassistant.components.image")
 
     class _FakeImageEntity:
@@ -2631,6 +2649,219 @@ class TestHAComponent(unittest.TestCase):
                 ):
                     asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 4, "apply": True}))
                 self.assertEqual(conn.results[-1]["warnings"], [])
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("homeassistant.components.websocket_api", None)
+            else:
+                sys.modules["homeassistant.components.websocket_api"] = prev_ws
+
+    def test_dark_loads_matching_hypotheses_binary_sensor_and_ws_flow(self) -> None:
+        """Dark loads: >=300W normalization, phase-aware matching with hysteresis & hard
+        conservation clamp, last-hour hypothesis clustering, virtual binary_sensor lifecycle,
+        room/Top-Consumers attribution, live capture, and WS CRUD."""
+        _install_ha_stubs()
+        from custom_components.wattology import binary_sensor as bs_mod
+        from custom_components.wattology import sensor as sensor_mod
+        from custom_components.wattology import websocket_api as ws_mod
+        from custom_components.wattology.const import CONF_DARK_LOADS, DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.core.dark_loads import (
+            detect_unidentified_loads,
+            find_dark_load_collisions,
+            match_dark_loads_live,
+            normalize_dark_load,
+        )
+
+        # 1. Normalization & collision checks (300 W floor)
+        self.assertIsNone(normalize_dark_load({"name": "Small Charger", "watts_total": 150.0}))
+        kettle = normalize_dark_load({"name": "Kettle", "area": "Kitchen", "watts_total": 2100.0, "phases": ["sensor.pa"]})
+        dish = normalize_dark_load({"name": "Dishwasher", "area": "Kitchen", "watts_total": 2100.0, "phases": ["sensor.pb"]})
+        toaster = normalize_dark_load({"name": "Toaster", "area": "Kitchen", "watts_total": 2000.0, "phases": ["sensor.pa"]})
+        self.assertIsNotNone(kettle)
+        self.assertIsNotNone(dish)
+        self.assertIsNotNone(toaster)
+        # Same wattage on DIFFERENT phases -> no collision
+        self.assertEqual(find_dark_load_collisions([kettle, dish]), [])
+        # Similar wattage on SAME phase -> collision warning
+        colls = find_dark_load_collisions([kettle, toaster])
+        self.assertEqual(len(colls), 1)
+        self.assertIn("Kettle", colls[0]["message"])
+
+        # 2. Phase-aware live matching, hysteresis, and hard conservation clamp
+        #    2100 W on Phase B matches Dishwasher ONLY (not Kettle on Phase A!)
+        m_dish = match_dark_loads_live([kettle, dish], {"sensor.pa": 20.0, "sensor.pb": 2080.0}, 2100.0)
+        self.assertEqual(list(m_dish.keys()), [dish["id"]])
+        self.assertAlmostEqual(m_dish[dish["id"]], 2080.0, delta=1.0)
+
+        #    Simultaneous Kettle (Phase A) + Dishwasher (Phase B)
+        m_both = match_dark_loads_live([kettle, dish], {"sensor.pa": 2110.0, "sensor.pb": 2090.0}, 4200.0)
+        self.assertEqual(set(m_both.keys()), {kettle["id"], dish["id"]})
+
+        #    Hysteresis: 78% of 2100 W (1638 W) stays ON if previously active, but does NOT turn ON fresh
+        m_fresh_low = match_dark_loads_live([dish], {"sensor.pa": 0.0, "sensor.pb": 1640.0}, 1640.0, prev_active_ids=set())
+        self.assertEqual(m_fresh_low, {})
+        m_stay_on = match_dark_loads_live([dish], {"sensor.pa": 0.0, "sensor.pb": 1640.0}, 1640.0, prev_active_ids={dish["id"]})
+        self.assertIn(dish["id"], m_stay_on)
+
+        #    Hard conservation clamp: when residual drops to 100 W, NEVER stays latched ON
+        m_off = match_dark_loads_live([dish], {"sensor.pa": 0.0, "sensor.pb": 100.0}, 100.0, prev_active_ids={dish["id"]})
+        self.assertEqual(m_off, {})
+
+        #    Single-meter mode (no per-phase residuals)
+        oven = normalize_dark_load({"name": "Oven", "area": "Kitchen", "watts_total": 2800.0})
+        m_sm = match_dark_loads_live([oven], {}, 2750.0)
+        self.assertIn(oven["id"], m_sm)
+
+        # 3. Last-hour unidentified load hypothesis detection & clustering
+        now_t = 10000.0
+        samples = [
+            (now_t - 1800, {"sensor.pa": 10.0, "sensor.pb": 15.0}, 25.0),
+            # Short 5s glitch -> ignored
+            (now_t - 1700, {"sensor.pa": 900.0, "sensor.pb": 10.0}, 910.0),
+            (now_t - 1695, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),
+            # Under 300 W (220 W) -> ignored
+            (now_t - 1600, {"sensor.pa": 220.0, "sensor.pb": 10.0}, 230.0),
+            (now_t - 1400, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),
+            # Two cycling oven pulses on Phase B (~2400 W) -> clustered into 1 hypothesis (2 occurrences)
+            (now_t - 1200, {"sensor.pa": 15.0, "sensor.pb": 2380.0}, 2395.0),
+            (now_t - 1100, {"sensor.pa": 15.0, "sensor.pb": 2410.0}, 2425.0),
+            (now_t - 1020, {"sensor.pa": 15.0, "sensor.pb": 10.0}, 25.0),
+            (now_t - 800, {"sensor.pa": 10.0, "sensor.pb": 2420.0}, 2430.0),
+            (now_t - 700, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),
+            # Currently active 450 W load on Phase A
+            (now_t - 30, {"sensor.pa": 460.0, "sensor.pb": 10.0}, 470.0),
+            (now_t - 5, {"sensor.pa": 450.0, "sensor.pb": 10.0}, 460.0),
+        ]
+        hyps = detect_unidentified_loads(samples, now_ts=now_t, min_watts=300.0)
+        self.assertEqual(len(hyps), 2)
+        # Active-now load sorts first
+        self.assertTrue(hyps[0]["active_now"])
+        self.assertAlmostEqual(hyps[0]["watts_total"], 455.0, delta=20.0)
+        self.assertEqual(hyps[0]["phases"], ["sensor.pa"])
+        # Cycling 2400 W oven clustered with 2 occurrences
+        self.assertFalse(hyps[1]["active_now"])
+        self.assertAlmostEqual(hyps[1]["watts_total"], 2400.0, delta=40.0)
+        self.assertEqual(hyps[1]["occurrences"], 2)
+        self.assertEqual(hyps[1]["phases"], ["sensor.pb"])
+        # Dismissing hides that signature
+        hyps_after = detect_unidentified_loads(samples, now_ts=now_t, min_watts=300.0, dismissed_sigs={hyps[0]["sig"]})
+        self.assertEqual(len(hyps_after), 1)
+        self.assertEqual(hyps_after[0]["sig"], hyps[1]["sig"])
+
+        # 4. End-to-end Coordinator + virtual BinarySensor + Room discovery + WS CRUD + Live Capture
+        handlers: dict[str, Any] = {}
+        ws_stub = types.ModuleType("homeassistant.components.websocket_api")
+        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+        ws_stub.require_admin = lambda fn: fn
+        ws_stub.async_response = lambda fn: fn
+        ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
+        prev_ws = sys.modules.get("homeassistant.components.websocket_api")
+        sys.modules["homeassistant.components.websocket_api"] = ws_stub
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.results: list[dict[str, Any]] = []
+
+            def send_result(self, _id: int, payload: dict[str, Any]) -> None:
+                self.results.append(payload)
+
+            def send_error(self, _id: int, code: str, msg: str) -> None:
+                raise AssertionError(f"Unexpected WS error {code}: {msg}")
+
+        try:
+            hass = _FakeHass([
+                {"entity_id": "sensor.tot", "state": "300", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+                {"entity_id": "sensor.pa", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+                {"entity_id": "sensor.pb", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            ])
+            entry = types.SimpleNamespace(
+                entry_id="dark_entry_1",
+                data={},
+                options={},
+                async_on_unload=lambda _cb: None,
+            )
+            coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+            coord.model = {
+                "total_sensor": "sensor.tot",
+                "phase_sensors": ["sensor.pa", "sensor.pb"],
+                "baseline_total": 300.0,
+                "baseline_by_phase": {"sensor.pa": 150.0, "sensor.pb": 150.0},
+                "features": [],
+                "metered_consumers": [],
+                "meter_topology": {"topology": "2-phase", "description": "2-phase"},
+            }
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+            hass.data[DOMAIN] = {entry.entry_id: coord}
+            ws_mod.async_register_websocket_commands(hass)
+            conn = _FakeConn()
+
+            # Set up virtual binary_sensor platform
+            added_bs: list[Any] = []
+            asyncio.run(bs_mod.async_setup_entry(hass, entry, lambda ents: added_bs.extend(ents)))
+            self.assertEqual(len(added_bs), 0)
+
+            # 4a. Live capture: start baseline at 300 W, turn on 2100 W Dishwasher on Phase B, measure
+            asyncio.run(handlers["ws_capture_dark_load"](hass, conn, {"id": 1, "action": "start"}))
+            self.assertTrue(conn.results[-1]["started"])
+            hass._states[0]["state"] = "2400"
+            hass._states[2]["state"] = "2250"
+            asyncio.run(handlers["ws_capture_dark_load"](hass, conn, {"id": 2, "action": "measure"}))
+            cap = conn.results[-1]
+            self.assertTrue(cap["ok"])
+            self.assertAlmostEqual(cap["watts_total"], 2100.0, delta=5.0)
+            self.assertEqual(cap["phases"], ["sensor.pb"])
+
+            # 4b. Unidentified load appears in live ring buffer after >=10s elevated residual
+            import time as _time
+            t_live = _time.time() + 10.0
+            coord.compute_live_rooms(force=True, now_ts=t_live)
+            live_hyp = coord.compute_live_rooms(force=True, now_ts=t_live + 25.0)
+            self.assertEqual(len(live_hyp["hypothesized_dark_loads"]), 1)
+            hyp_sig = live_hyp["hypothesized_dark_loads"][0]["sig"]
+
+            # AggregatePowerSensor exposes hypothesized_dark_loads for the main dashboard card
+            agg_tot = sensor_mod.AggregatePowerSensor(coord, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power")
+            self.assertEqual(len(agg_tot.extra_state_attributes["hypothesized_dark_loads"]), 1)
+
+            # 4c. Save dark load via WS -> creates virtual binary_sensor, attributes room & Top Consumers!
+            asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
+                "id": 3,
+                "name": "Dishwasher",
+                "area": "Laundry",
+                "watts_total": 2100.0,
+                "watts_by_phase": {"sensor.pb": 2100.0},
+                "phases": ["sensor.pb"],
+                "dismiss_sig": hyp_sig,
+            }))
+            self.assertEqual(len(entry.options[CONF_DARK_LOADS]), 1)
+            self.assertEqual(len(added_bs), 1)
+            dl_ent = added_bs[0]
+            self.assertTrue(dl_ent.is_on)
+            self.assertEqual(dl_ent.extra_state_attributes["area"], "Laundry")
+            self.assertAlmostEqual(dl_ent.extra_state_attributes["watts_live"], 2100.0, delta=5.0)
+
+            # Room discovery includes dark-load-only area ("Laundry")
+            self.assertIn("Laundry", sensor_mod._discover_model_areas(coord.model, None, entry.options[CONF_DARK_LOADS]))
+
+            # Live rooms & Top Consumers now include Dishwasher in Laundry, unaccounted drops to 0 W,
+            # and the previously hypothesized ~2100 W Phase B load disappears immediately!
+            live_after = coord.compute_live_rooms(force=True, now_ts=t_live + 30.0)
+            self.assertAlmostEqual(live_after["rooms"]["Laundry"], 2100.0, delta=5.0)
+            self.assertAlmostEqual(live_after["unaccounted_w"], 0.0, delta=5.0)
+            self.assertEqual(live_after["hypothesized_dark_loads"], [])
+            self.assertTrue(any(c["name"] == "Dishwasher" and c["kind"] == "dark_load" for c in live_after["active_consumers"]))
+
+            # Turning power back down switches the virtual binary_sensor OFF immediately!
+            hass._states[0]["state"] = "300"
+            hass._states[2]["state"] = "150"
+            coord.compute_live_rooms(force=True, now_ts=t_live + 40.0)
+            self.assertFalse(dl_ent.is_on)
+
+            # 4d. Delete dark load removes it cleanly
+            dl_id = entry.options[CONF_DARK_LOADS][0]["id"]
+            asyncio.run(handlers["ws_delete_dark_load"](hass, conn, {"id": 4, "dark_load_id": dl_id}))
+            self.assertEqual(entry.options[CONF_DARK_LOADS], [])
+            self.assertEqual(conn.results[-1]["dark_loads"], [])
         finally:
             if prev_ws is None:
                 sys.modules.pop("homeassistant.components.websocket_api", None)
