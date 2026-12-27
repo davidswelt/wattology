@@ -22,6 +22,11 @@ class WattologySettingsCard extends HTMLElement {
     this._openDropdown = null;
     this._sensorSearch = "";
     this._pollTimer = null;
+    this._topoWarnings = [];
+    this._topoValidated = false;
+    this._validatingTopo = false;
+    this._validateSeq = 0;
+    this._validateTimer = null;
     this._onDocKeyDown = (e) => {
       if (e.key === "Escape" && (this._openDropdown || this._confirmExport)) {
         this._openDropdown = null;
@@ -73,6 +78,10 @@ class WattologySettingsCard extends HTMLElement {
     if (this._pollTimer) {
       clearInterval(this._pollTimer);
       this._pollTimer = null;
+    }
+    if (this._validateTimer) {
+      clearTimeout(this._validateTimer);
+      this._validateTimer = null;
     }
   }
 
@@ -225,10 +234,10 @@ class WattologySettingsCard extends HTMLElement {
     }
   }
 
-  _startRelearnPoll() {
+  _startRelearnPoll(prevUpdatedArg = null) {
     if (this._pollTimer) clearInterval(this._pollTimer);
     let ticks = 0;
-    const prevUpdated = this._data?.topology?.updated_at;
+    const prevUpdated = prevUpdatedArg !== null ? prevUpdatedArg : this._data?.topology?.updated_at;
     this._pollTimer = setInterval(async () => {
       ticks += 1;
       try {
@@ -284,6 +293,7 @@ class WattologySettingsCard extends HTMLElement {
           circuit_sensors: detObj.circuit_sensors || {},
           metered_sensors: detObj.metered_sensors || [],
         });
+        this._scheduleValidateTopology(true);
       }
       const nPh = this._topoDraft.phase_sensors.length;
       const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
@@ -343,6 +353,50 @@ class WattologySettingsCard extends HTMLElement {
       this._error = (err && err.message) || String(err);
       this._render();
     }
+  }
+
+  _scheduleValidateTopology(immediate = false) {
+    if (this._validateTimer) {
+      clearTimeout(this._validateTimer);
+      this._validateTimer = null;
+    }
+    const seq = ++this._validateSeq;
+    const draft = this._topoDraft;
+    const hasChannels = Boolean(
+      draft &&
+      ((draft.phase_sensors && draft.phase_sensors.length > 0) ||
+        Object.keys(draft.circuit_sensors || {}).length > 0)
+    );
+    if (!this._hass || !draft || !draft.total_sensor || !hasChannels) {
+      this._topoWarnings = [];
+      this._topoValidated = false;
+      this._validatingTopo = false;
+      return;
+    }
+    this._validatingTopo = true;
+    this._topoValidated = false;
+    const payload = {
+      type: "wattology/validate_topology",
+      total_sensor: draft.total_sensor,
+      phase_sensors: [...(draft.phase_sensors || [])],
+      circuit_sensors: draft.circuit_sensors || {},
+    };
+    this._validateTimer = setTimeout(async () => {
+      this._validateTimer = null;
+      try {
+        const res = await this._hass.callWS(payload);
+        if (seq !== this._validateSeq) return;
+        this._topoWarnings = Array.isArray(res?.warnings) ? res.warnings.filter(Boolean) : [];
+        this._validatingTopo = false;
+        this._topoValidated = true;
+        this._render();
+      } catch (_err) {
+        if (seq !== this._validateSeq) return;
+        this._validatingTopo = false;
+        this._topoValidated = false;
+        this._render();
+      }
+    }, immediate ? 0 : 250);
   }
 
   _sensorName(id) {
@@ -885,7 +939,7 @@ class WattologySettingsCard extends HTMLElement {
       const warnings = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : [];
       const warningsHtml = warnings.length
         ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
-            <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Fit Warnings</div>
+            <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Sensor &amp; Fit Warnings</div>
             ${warnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
           </div>`
         : "";
@@ -1196,6 +1250,19 @@ class WattologySettingsCard extends HTMLElement {
                 }
               </div>
 
+              ${
+                this._validatingTopo
+                  ? `<div style="border:1px solid var(--divider-color,rgba(127,127,127,0.28));background:rgba(127,127,127,0.06);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--secondary-text-color)">⏳ Checking whether configured phases/circuits match whole-house meter…</div>`
+                  : this._topoWarnings.length
+                  ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
+                      <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Sensor Configuration Warning</div>
+                      ${this._topoWarnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
+                    </div>`
+                  : this._topoValidated && draft.total_sensor && (draft.phase_sensors.length > 0 || circuitIds.length > 0)
+                  ? `<div style="border:1px solid rgba(34,197,94,.40);background:rgba(34,197,94,.08);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--success-color, #15803d)">✓ Configured phase/circuit sensors match <code>${this._esc(draft.total_sensor)}</code>.</div>`
+                  : ""
+              }
+
               <div class="field">
                 <label>Directly metered consumer devices (optional — smart plugs &amp; appliance monitors; exclude solar/suppliers &amp; peak/avg stats)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
@@ -1309,6 +1376,7 @@ class WattologySettingsCard extends HTMLElement {
       if (!this._topoDraft) return;
       this._screen = "topology";
       this._openDropdown = null;
+      this._scheduleValidateTopology(true);
       this._render();
     });
     root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
@@ -1431,6 +1499,7 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         this._topoDraft.total_sensor = btn.dataset.pickTotal;
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1454,6 +1523,7 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         this._topoDraft.phase_sensors.push(btn.dataset.addPhase);
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1467,6 +1537,7 @@ class WattologySettingsCard extends HTMLElement {
             (p) => p !== pid
           );
         }
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1495,12 +1566,14 @@ class WattologySettingsCard extends HTMLElement {
           ? [this._topoDraft.phase_sensors[0]]
           : [];
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
     root.querySelectorAll("[data-rm-circ]").forEach((btn) => {
       btn.addEventListener("click", () => {
         delete this._topoDraft.circuit_sensors[btn.dataset.rmCirc];
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1514,6 +1587,7 @@ class WattologySettingsCard extends HTMLElement {
         } else {
           this._topoDraft.circuit_sensors[cid] = [...cur, pid];
         }
+        this._scheduleValidateTopology();
         this._render();
       });
     });

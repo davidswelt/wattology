@@ -116,6 +116,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._shutdown: bool = False
         self._fit_lock: asyncio.Lock = asyncio.Lock()
         self._next_fit_fresh_start: bool = False
+        self._pending_topology_warnings: list[str] | None = None
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -473,6 +474,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
 
             self.model = new_model
+            self._pending_topology_warnings = None
             self.status = "ready"
             self.last_error = None
             self._live_rooms_cache = None

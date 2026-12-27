@@ -32,12 +32,14 @@ from .const import (
     DOMAIN,
     INTEGRATION_VERSION,
 )
+from .core.backends import TOPOLOGY_PREFETCH_HOURS
 from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
+    validate_topology_from_history,
 )
-from .ha_native import snapshot_ha_context
+from .ha_native import NativeHAInterface, snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -221,6 +223,28 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         if isinstance(u, dict) and u.get("name") and str(u.get("key") or "") not in overrides
     ][:4]
 
+    # Never display stale fit warnings from a previous sensor configuration after
+    # the user has already edited/saved a new topology.
+    pending_warnings = getattr(coord, "_pending_topology_warnings", None) if coord is not None else None
+    if isinstance(pending_warnings, list):
+        effective_warnings = list(pending_warnings)
+    elif isinstance(model, dict):
+        model_tot_raw = str(model.get("total_sensor") or "").strip()
+        model_tot_norm = "" if model_tot_raw.startswith("virtual:") else model_tot_raw
+        saved_sig = (
+            cur_total,
+            sorted(cur_phases),
+            {k: sorted(v) for k, v in sorted(cur_circuits.items())},
+        )
+        model_sig = (
+            model_tot_norm,
+            sorted(det_phases),
+            {k: sorted(v) for k, v in sorted(det_circuits.items())},
+        )
+        effective_warnings = list(model.get("warnings") or []) if saved_sig == model_sig else []
+    else:
+        effective_warnings = []
+
     return {
         "topology": topo_info,
         "options": {
@@ -237,12 +261,62 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
         "uncertain_devices": uncertain_names,
-        "warnings": list((model or {}).get("warnings") or []),
+        "warnings": effective_warnings,
         "currency": currency,
         "status": status_str,
         "version": INTEGRATION_VERSION,
         "learning": status_str in ("learning", "fitting", "refitting"),
     }
+
+
+async def _async_validate_topology(
+    hass: Any,
+    total_sensor: str,
+    phase_sensors: list[str],
+    circuit_sensors: dict[str, list[str]],
+) -> list[str]:
+    """Quick 48h recorder check for phase/circuit sum & short-history warnings."""
+    tot = str(total_sensor or "").strip()
+    clean_phases = _parse_sensor_list(phase_sensors)
+    phase_set = set(clean_phases)
+    clean_circuits = {
+        str(c).strip(): [str(p).strip() for p in (ps or []) if str(p).strip() in phase_set]
+        for c, ps in (circuit_sensors or {}).items()
+        if str(c).strip() and not str(c).strip().startswith("virtual:") and str(c).strip() not in phase_set
+    }
+    if not tot or tot.lower() == "auto" or tot.startswith("virtual:"):
+        return []
+    if not clean_phases and not clean_circuits:
+        return []
+    fetch_ids = list(dict.fromkeys([tot, *clean_phases, *clean_circuits.keys()]))
+    snap = snapshot_ha_context(hass)
+
+    def _run_sync() -> list[str]:
+        if hass is None:
+            return []
+        try:
+            end = dt.datetime.now(dt.timezone.utc)
+            start = end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS)
+            ha = NativeHAInterface(hass, snap)
+            hist = ha.get_history(fetch_ids, start, end)
+        except Exception:
+            return []
+        if not hist:
+            return []
+        return validate_topology_from_history(tot, clean_phases, clean_circuits, hist)
+
+    rec = None
+    try:
+        from homeassistant.components.recorder import get_instance
+
+        rec = get_instance(hass)
+    except Exception:
+        rec = None
+    if rec is not None and hasattr(rec, "async_add_executor_job"):
+        return await rec.async_add_executor_job(_run_sync)
+    if hass is not None and hasattr(hass, "async_add_executor_job"):
+        return await hass.async_add_executor_job(_run_sync)
+    return _run_sync()
 
 
 def _apply_options_update(hass: Any, entry: Any, coord: Any, merged: dict[str, Any]) -> None:
@@ -376,6 +450,14 @@ def async_register_websocket_commands(hass: Any) -> None:
 
         refit_started = False
         if topology_changed and coord is not None:
+            # Immediately replace stale warnings from the old model with live validation
+            # of the newly saved sensor configuration (cleared once the new fit finishes).
+            try:
+                coord._pending_topology_warnings = await _async_validate_topology(
+                    hass, clean_total, clean_phases, clean_circuits
+                )
+            except Exception:
+                coord._pending_topology_warnings = []
             # Use fresh_start=True when total_sensor changed (old priors were fitted on a
             # different meter), while keeping incremental Kalman warm-start when only phases,
             # circuits, metered devices, or domains changed so rarely-used loads are preserved.
@@ -390,6 +472,25 @@ def async_register_websocket_commands(hass: Any) -> None:
         payload = build_settings_payload(hass)
         payload["refit_started"] = refit_started
         connection.send_result(msg["id"], payload)
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/validate_topology",
+            vol.Optional("total_sensor", default=""): str,
+            vol.Optional("phase_sensors", default=[]): [str],
+            vol.Optional("circuit_sensors", default={}): {str: [str]},
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_validate_topology(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        warnings = await _async_validate_topology(
+            hass,
+            str(msg.get("total_sensor") or ""),
+            list(msg.get("phase_sensors") or []),
+            dict(msg.get("circuit_sensors") or {}),
+        )
+        connection.send_result(msg["id"], {"warnings": warnings})
 
     @websocket_api.websocket_command(
         {
@@ -441,6 +542,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             }
             _apply_options_update(hass, entry, coord, merged)
             if coord is not None:
+                coord._pending_topology_warnings = []
                 coro = (
                     coord.async_request_fresh_refresh()
                     if hasattr(coord, "async_request_fresh_refresh")
@@ -529,6 +631,7 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
+    websocket_api.async_register_command(hass, ws_validate_topology)
     websocket_api.async_register_command(hass, ws_reset_topology)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
     hass.data[f"{DOMAIN}_ws_registered"] = True

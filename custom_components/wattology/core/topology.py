@@ -320,6 +320,157 @@ def compile_manual_topology(
     }
 
 
+def check_phase_sum_warnings(
+    total_sensor: str,
+    phase_sensors: list[str],
+    y_total: np.ndarray,
+    y_phases: dict[str, np.ndarray],
+) -> list[str]:
+    """Return warning(s) when configured phase/circuit sensors do not add up to total_sensor.
+
+    Shared by both `PowerEstimator.fit()` and live Settings topology validation so
+    users get immediate, identical feedback before and during learning.
+    """
+    if not phase_sensors or not total_sensor or total_sensor.startswith("virtual:"):
+        return []
+    if len(y_total) < 20 or not isinstance(y_phases, dict):
+        return []
+    phase_arrays = [y_phases[ps] for ps in phase_sensors if ps in y_phases]
+    if not phase_arrays:
+        return []
+    ph_sum = np.sum(np.vstack(phase_arrays), axis=0)
+    diff_ps = y_total - ph_sum
+    abs_diff_ps = np.abs(diff_ps)
+    q95_ps = float(np.percentile(abs_diff_ps, 95))
+    keep_ps = abs_diff_ps <= max(q95_ps, 1e-6)
+    t_eval = y_total[keep_ps]
+    d_eval = diff_ps[keep_ps]
+    ss_res_ps = float(np.sum(d_eval * d_eval))
+    ss_tot_ps = float(np.sum((t_eval - float(np.mean(t_eval))) ** 2))
+    r2_ps = (1.0 - ss_res_ps / ss_tot_ps) if ss_tot_ps > 1e-6 else (1.0 if ss_res_ps < 1.0 else 0.0)
+    med_err_ps = float(np.median(abs_diff_ps))
+    med_tot_ps = max(float(np.median(np.abs(y_total))), 1.0)
+    if r2_ps < 0.85 and med_err_ps > 50.0 and (med_err_ps / med_tot_ps) > 0.15:
+        real_neg = any(
+            float(np.mean(y_phases[ps] < -25.0)) > 0.05
+            for ps in phase_sensors
+            if not ps.startswith("virtual:") and ps in y_phases
+        )
+        if real_neg:
+            return [
+                f"Configured phase/circuit sensors do not add up to {total_sensor} "
+                f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W) and go negative "
+                "(likely grid import/export with PV or battery). "
+                "Consider switching to single-meter mode (clear Phases in Configure)."
+            ]
+        return [
+            f"Configured phase/circuit sensors do not add up to {total_sensor} "
+            f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W). "
+            "Check your phase/circuit configuration or try single-meter mode."
+        ]
+    return []
+
+
+def validate_topology_from_history(
+    total_sensor: str,
+    phase_sensors: list[str],
+    circuit_sensors: dict[str, list[str]] | None,
+    history_by_entity: dict[str, list[dict[str, Any]]],
+) -> list[str]:
+    """Fast history-backed validation of a proposed `(total, phases, circuits)` config.
+
+    Only requires recorder history for the configured power sensors (typically 2–6
+    entities over 48h), allowing instant feedback in the Settings UI before or while
+    full model learning runs.
+    """
+    tot = str(total_sensor or "").strip()
+    if not tot or tot.lower() == "auto" or tot.startswith("virtual:"):
+        return []
+    topo = compile_manual_topology(tot, phase_sensors or [], circuit_sensors or {})
+    eff_phases = [str(p) for p in (topo.get("phase_sensors") or []) if p]
+    v_res = dict(topo.get("virtual_phase_residuals") or {})
+    real_channels = list(
+        dict.fromkeys(
+            [str(p).strip() for p in (phase_sensors or []) if str(p).strip() and not str(p).strip().startswith("virtual:")]
+            + [str(c).strip() for c in (circuit_sensors or {}).keys() if str(c).strip() and not str(c).strip().startswith("virtual:")]
+        )
+    )
+    if not real_channels:
+        return []
+
+    t_tot, w_tot = _extract_watts_arrays(history_by_entity.get(tot, []))
+    if len(t_tot) < 20:
+        return []
+
+    warnings: list[str] = []
+    tot_n = len(t_tot)
+    series_by_id: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    dropped_short: set[str] = set()
+    latest_start = float(t_tot[0])
+
+    for ps in real_channels:
+        t_ps, w_ps = _extract_watts_arrays(history_by_entity.get(ps, []))
+        if len(t_ps) == 0:
+            loss_frac = 1.0
+        else:
+            kept_n = int(np.sum(t_tot >= t_ps[0]))
+            loss_frac = 1.0 - (kept_n / tot_n)
+        if loss_frac > 0.70:
+            dropped_short.add(ps)
+            warnings.append(
+                f"Skipped {ps} because its history starts late and would drop "
+                f"{loss_frac * 100:.0f}% of training events."
+            )
+        else:
+            if loss_frac >= 0.25:
+                warnings.append(
+                    f"{ps} has shorter history than {tot} "
+                    f"(trimmed {loss_frac * 100:.0f}% of training events)."
+                )
+            series_by_id[ps] = (t_ps, w_ps)
+            if float(t_ps[0]) > latest_start:
+                latest_start = float(t_ps[0])
+
+    surviving_real = [ps for ps in real_channels if ps not in dropped_short]
+    if not surviving_real:
+        return warnings
+
+    mask = t_tot >= latest_start
+    t_eval = t_tot[mask]
+    y_tot_eval = w_tot[mask]
+    if len(t_eval) < 20:
+        return warnings
+
+    y_real: dict[str, np.ndarray] = {tot: y_tot_eval}
+    for ps in surviving_real:
+        t_ps, w_ps = series_by_id[ps]
+        idx = np.clip(np.searchsorted(t_ps, t_eval, side="right") - 1, 0, len(w_ps) - 1)
+        y_real[ps] = w_ps[idx]
+
+    y_phases: dict[str, np.ndarray] = {}
+    eval_channels: list[str] = []
+    for ch in eff_phases:
+        if ch.startswith("virtual:"):
+            recipe = v_res.get(ch)
+            if not isinstance(recipe, dict):
+                continue
+            parent = str(recipe.get("parent") or "")
+            if parent not in y_real:
+                continue
+            arr = y_real[parent].copy()
+            for sub_id, coeff in (recipe.get("subtract") or {}).items():
+                if sub_id in y_real:
+                    arr = arr - float(coeff) * y_real[sub_id]
+            y_phases[ch] = np.maximum(0.0, arr)
+            eval_channels.append(ch)
+        elif ch in y_real:
+            y_phases[ch] = y_real[ch]
+            eval_channels.append(ch)
+
+    warnings.extend(check_phase_sum_warnings(tot, eval_channels, y_tot_eval, y_phases))
+    return warnings
+
+
 def _discover_topology_from_history(
     all_power: list[str],
     states_by_id: dict[str, dict[str, Any]],

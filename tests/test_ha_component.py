@@ -2427,6 +2427,200 @@ class TestHAComponent(unittest.TestCase):
         self.assertNotIn("_pending_fresh_refit", hass2.data[DOMAIN])
         self.assertIn((f"{DOMAIN}_reconfigure_fit", "async_request_fresh_refresh"), scheduled)
 
+    def test_live_topology_validation_and_stale_warning_suppression(self) -> None:
+        """validate_topology_from_history and WS save/validate give immediate feedback on
+        current sensor settings and never leave stale warnings from a previous config."""
+        from unittest.mock import AsyncMock, patch
+
+        _install_ha_stubs()
+        from custom_components.wattology import websocket_api as ws_mod
+        from custom_components.wattology.const import (
+            CONF_PHASE_SENSORS,
+            CONF_TOTAL_SENSOR,
+            DOMAIN,
+        )
+        from custom_components.wattology.core.topology import validate_topology_from_history
+
+        # Build synthetic 3-phase history where A + B + C == Total
+        t0 = dt.datetime(2026, 6, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+        hist: dict[str, list[dict[str, Any]]] = {
+            "sensor.tot": [],
+            "sensor.pa": [],
+            "sensor.pb": [],
+            "sensor.pc": [],
+            "sensor.pv_pa": [],
+            "sensor.late_p": [],
+        }
+        for i in range(40):
+            ts_iso = (t0 + dt.timedelta(minutes=15 * i)).isoformat()
+            a = 200.0 + 40.0 * (i % 5)
+            b = 150.0 + 30.0 * ((i + 1) % 4)
+            c = 300.0 + 60.0 * ((i + 2) % 3)
+            hist["sensor.pa"].append({"state": str(a), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+            hist["sensor.pb"].append({"state": str(b), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+            hist["sensor.pc"].append({"state": str(c), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+            hist["sensor.tot"].append({"state": str(a + b + c), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+            hist["sensor.pv_pa"].append({"state": str(-120.0 if i % 2 == 0 else 50.0), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+            if i >= 35:
+                hist["sensor.late_p"].append({"state": str(c), "last_changed": ts_iso, "attributes": {"unit_of_measurement": "W"}})
+
+        # 1. Pure validation helper: complete 3-phase -> no warnings; missing phase C -> immediate warning
+        self.assertEqual(
+            validate_topology_from_history("sensor.tot", ["sensor.pa", "sensor.pb", "sensor.pc"], {}, hist),
+            [],
+        )
+        w_missing = validate_topology_from_history("sensor.tot", ["sensor.pa", "sensor.pb"], {}, hist)
+        self.assertEqual(len(w_missing), 1)
+        self.assertIn("do not add up to sensor.tot", w_missing[0])
+
+        # Negative PV grid phase -> negative-phase warning
+        w_pv = validate_topology_from_history("sensor.tot", ["sensor.pv_pa", "sensor.pb"], {}, hist)
+        self.assertEqual(len(w_pv), 1)
+        self.assertIn("go negative", w_pv[0])
+
+        # Late-starting phase sensor -> short-history warning
+        w_late = validate_topology_from_history("sensor.tot", ["sensor.pa", "sensor.pb", "sensor.late_p"], {}, hist)
+        self.assertTrue(any("Skipped sensor.late_p" in w for w in w_late))
+
+        # Single-meter mode -> no warnings
+        self.assertEqual(validate_topology_from_history("sensor.tot", [], {}, hist), [])
+
+        # 2. WebSocket integration: stale warnings suppressed when options differ from model,
+        #    and ws_save_topology / ws_validate_topology / ws_reset_topology update immediately
+        handlers: dict[str, Any] = {}
+        ws_stub = types.ModuleType("homeassistant.components.websocket_api")
+        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+        ws_stub.require_admin = lambda fn: fn
+        ws_stub.async_response = lambda fn: fn
+        ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
+        prev_ws = sys.modules.get("homeassistant.components.websocket_api")
+        sys.modules["homeassistant.components.websocket_api"] = ws_stub
+
+        class _StubCoord:
+            def __init__(self) -> None:
+                self.model: dict[str, Any] = {
+                    "total_sensor": "sensor.tot",
+                    "phase_sensors": ["sensor.pa", "sensor.pb"],
+                    "warnings": ["Old mismatch warning from broken 2-phase fit"],
+                }
+                self.status = "ready"
+                self._pending_topology_warnings: list[str] | None = None
+
+            def create_background_task(self, coro: Any, _name: str) -> Any:
+                coro.close()
+                return None
+
+            async def async_request_refresh(self) -> None:
+                pass
+
+            async def async_request_fresh_refresh(self) -> None:
+                pass
+
+            def _refresh_live_subscription(self) -> None:
+                pass
+
+            def compute_live_rooms(self, *, force: bool = False) -> None:
+                return None
+
+            def _build_payload(self) -> dict[str, Any]:
+                return {}
+
+            def async_set_updated_data(self, _d: Any) -> None:
+                pass
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.results: list[dict[str, Any]] = []
+
+            def send_result(self, _id: int, payload: dict[str, Any]) -> None:
+                self.results.append(payload)
+
+            def send_error(self, _id: int, code: str, msg: str) -> None:
+                raise AssertionError(f"Unexpected WS error {code}: {msg}")
+
+        try:
+            hass = _FakeHass([])
+            entry = types.SimpleNamespace(
+                entry_id="ws_warn_1",
+                data={},
+                options={
+                    CONF_TOTAL_SENSOR: "sensor.tot",
+                    CONF_PHASE_SENSORS: ["sensor.pa", "sensor.pb"],
+                },
+            )
+            coord = _StubCoord()
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+            hass.data[DOMAIN] = {entry.entry_id: coord}
+            ws_mod.async_register_websocket_commands(hass)
+            conn = _FakeConn()
+
+            # 2a. Matching saved options & fitted model -> shows fitted warning
+            p0 = ws_mod.build_settings_payload(hass)
+            self.assertEqual(p0["warnings"], ["Old mismatch warning from broken 2-phase fit"])
+
+            # 2b. If options were changed (e.g. via Reconfigure) while old model is still loaded,
+            #     stale warnings from the old model are suppressed immediately!
+            entry.options[CONF_PHASE_SENSORS] = ["sensor.pa", "sensor.pb", "sensor.pc"]
+            p_reconf = ws_mod.build_settings_payload(hass)
+            self.assertEqual(p_reconf["warnings"], [])
+
+            # Reset options back to old broken 2-phase for WS save/validate tests
+            entry.options[CONF_PHASE_SENSORS] = ["sensor.pa", "sensor.pb"]
+
+            async def _fake_validate(_h: Any, tot: str, phs: list[str], circs: dict[str, list[str]]) -> list[str]:
+                return validate_topology_from_history(tot, phs, circs, hist)
+
+            with patch.object(ws_mod, "_async_validate_topology", side_effect=_fake_validate):
+                # 2c. Live validation WS command gives instant feedback before Save
+                asyncio.run(handlers["ws_validate_topology"](hass, conn, {
+                    "id": 1,
+                    "total_sensor": "sensor.tot",
+                    "phase_sensors": ["sensor.pa", "sensor.pb"],
+                    "circuit_sensors": {},
+                }))
+                self.assertEqual(len(conn.results[-1]["warnings"]), 1)
+                self.assertIn("do not add up", conn.results[-1]["warnings"][0])
+
+                # 2d. Saving the FIXED 3-phase config clears the stale warning IMMEDIATELY
+                asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                    "id": 2,
+                    "total_sensor": "sensor.tot",
+                    "phase_sensors": ["sensor.pa", "sensor.pb", "sensor.pc"],
+                    "circuit_sensors": {},
+                    "metered_sensors": [],
+                    "domains": ["light"],
+                    "kwh_rate": 0.25,
+                }))
+                self.assertTrue(conn.results[-1]["refit_started"])
+                self.assertEqual(conn.results[-1]["warnings"], [])
+
+                # 2e. Saving a BROKEN config shows the warning IMMEDIATELY without waiting for fit
+                asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                    "id": 3,
+                    "total_sensor": "sensor.tot",
+                    "phase_sensors": ["sensor.pa"],
+                    "circuit_sensors": {},
+                    "metered_sensors": [],
+                    "domains": ["light"],
+                    "kwh_rate": 0.25,
+                }))
+                self.assertEqual(len(conn.results[-1]["warnings"]), 1)
+                self.assertIn("do not add up to sensor.tot", conn.results[-1]["warnings"][0])
+
+                # 2f. Resetting to auto clears pending warnings immediately
+                with patch.object(
+                    ws_mod,
+                    "_async_detect_topology_with_history",
+                    AsyncMock(return_value={"topology": "single", "total_sensor": "sensor.tot", "phase_sensors": []}),
+                ):
+                    asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 4, "apply": True}))
+                self.assertEqual(conn.results[-1]["warnings"], [])
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("homeassistant.components.websocket_api", None)
+            else:
+                sys.modules["homeassistant.components.websocket_api"] = prev_ws
+
 
 if __name__ == "__main__":
     unittest.main()
