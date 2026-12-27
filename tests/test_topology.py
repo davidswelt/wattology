@@ -998,6 +998,88 @@ class TestPowerTopology(unittest.TestCase):
         metered = pnf.discover_metered_power_sensors(states, "sensor.inverter_house_consumption", [])
         self.assertEqual(metered, ["sensor.fridge_power"])
 
+    def test_device_transition_responsiveness_rejects_unlabeled_solar_and_keeps_quiet_phases(self) -> None:
+        """1. An unlabeled high-power sensor (e.g. renamed 'Power Now' solar forecast/PV at 4500 W)
+        that does NOT move when lights/switches toggle must not beat or mask the real house
+        consumption meter.
+        2. Quiet AC phases (no smart lights on L2/L3) must still remain in the 3-phase partition."""
+        t0 = dt.datetime(2026, 6, 15, 0, 0, tzinfo=dt.timezone.utc)
+        # 240 samples every 5 minutes (20 hours)
+        n = 240
+        ts = [t0 + dt.timedelta(minutes=5 * i) for i in range(n)]
+        light_on = np.array([1.0 if (i % 12) in (2, 3, 4, 5) else 0.0 for i in range(n)], dtype=float)
+        sw_on = np.array([1.0 if (i % 16) in (7, 8, 9, 10) else 0.0 for i in range(n)], dtype=float)
+
+        # Unlabeled 'Power Now' (no solar/solcast/forecast keyword): smooth bell curve peaking at 4500 W
+        hours = np.arange(n, dtype=float) * (5.0 / 60.0)
+        power_now = np.maximum(0.0, 4500.0 * np.sin(np.pi * (hours - 5.0) / 14.0))
+        # Real 3-phase house load: all smart loads on L1; L2 & L3 have zero smart-light response!
+        l1 = 220.0 + 120.0 * light_on + 90.0 * sw_on
+        l2 = np.full(n, 180.0)
+        l3 = np.full(n, 150.0)
+        house_tot = l1 + l2 + l3
+
+        def _p_rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": ts[i].isoformat(), "attributes": {"unit_of_measurement": "W"}}
+                for i, v in enumerate(arr)
+            ]
+
+        def _d_rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": "on" if arr[i] > 0.5 else "off", "last_changed": ts[i].isoformat(), "attributes": {}}
+                for i in range(n)
+            ]
+
+        # Case 1: Single house load meter vs unlabeled 4500 W 'Power Now'
+        states_single = [
+            {"entity_id": "sensor.power_now", "state": "3200", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Power Now"}},
+            {"entity_id": "sensor.house_load", "state": "550", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "House Load"}},
+            {"entity_id": "light.living", "state": "off", "attributes": {}},
+            {"entity_id": "switch.office", "state": "off", "attributes": {}},
+        ]
+        hist_single = {
+            "sensor.power_now": _p_rows(power_now),
+            "sensor.house_load": _p_rows(house_tot),
+            "light.living": _d_rows(light_on),
+            "switch.office": _d_rows(sw_on),
+        }
+        topo_single = pnf.discover_power_meter_topology(states_single, history_by_entity=hist_single)
+        self.assertEqual(topo_single["total_sensor"], "sensor.house_load")
+
+        # Case 2: 3-phase meter (quiet L2/L3) vs unlabeled 4500 W 'Power Now'
+        states_3ph = [
+            {"entity_id": "sensor.power_now", "state": "3200", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Power Now"}},
+            {"entity_id": "sensor.house_load", "state": "550", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "House Load"}},
+            {"entity_id": "sensor.house_l1", "state": "220", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.house_l2", "state": "180", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.house_l3", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.living", "state": "off", "attributes": {}},
+            {"entity_id": "switch.office", "state": "off", "attributes": {}},
+        ]
+        dev_map_3ph = {
+            "sensor.power_now": "dev_other",
+            "sensor.house_load": "dev_meter",
+            "sensor.house_l1": "dev_meter",
+            "sensor.house_l2": "dev_meter",
+            "sensor.house_l3": "dev_meter",
+        }
+        hist_3ph = {
+            **hist_single,
+            "sensor.house_l1": _p_rows(l1),
+            "sensor.house_l2": _p_rows(l2),
+            "sensor.house_l3": _p_rows(l3),
+        }
+        topo_3ph = pnf.discover_power_meter_topology(
+            states_3ph, history_by_entity=hist_3ph, device_map=dev_map_3ph
+        )
+        self.assertEqual(topo_3ph["topology"], "3-phase")
+        self.assertEqual(topo_3ph["total_sensor"], "sensor.house_load")
+        self.assertEqual(
+            topo_3ph["phase_sensors"],
+            ["sensor.house_l1", "sensor.house_l2", "sensor.house_l3"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

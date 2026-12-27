@@ -36,6 +36,7 @@ from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
+    select_topology_probe_devices,
 )
 from .ha_native import NativeHAInterface, snapshot_ha_context
 
@@ -258,15 +259,21 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
     states = snap["states"]
     device_map = snap["device_map"]
     candidate_power_ids = discover_metered_power_sensors(states, "", [])
+    probe_dev_ids = (
+        select_topology_probe_devices(states, snap.get("entity_category_map"))
+        if len(candidate_power_ids) >= 2
+        else []
+    )
+    fetch_ids = list(dict.fromkeys(candidate_power_ids + probe_dev_ids))
 
     def _run_sync() -> dict[str, Any]:
         hist: dict[str, Any] = {}
-        if candidate_power_ids and hass is not None:
+        if fetch_ids and hass is not None:
             try:
                 end = dt.datetime.now(dt.timezone.utc)
                 start = end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS)
                 ha = NativeHAInterface(hass, snap)
-                hist = ha.get_history(candidate_power_ids, start, end)
+                hist = ha.get_history(fetch_ids, start, end)
             except Exception:
                 hist = {}
         return discover_power_meter_topology(

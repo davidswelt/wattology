@@ -512,6 +512,53 @@ class TestBackends(unittest.TestCase):
         dim_feat = [f for f in m["features"] if "light.dim_lamp" in f["members"]][0]
         self.assertAlmostEqual(dim_feat["watts_total"], 100.0, delta=5.0)
 
+    def test_fit_prefetches_probe_devices_to_disambiguate_unlabeled_solar_sensor(self) -> None:
+        """PowerEstimator.fit() with total_sensor='auto' prefetches probe device histories
+        so an unlabeled 4 kW non-responsive sensor ('Power Now') does not beat the real house load."""
+        t0 = dt.datetime(2026, 6, 15, 0, 0, tzinfo=dt.timezone.utc)
+        n = 180
+        ts_iso = [(t0 + dt.timedelta(minutes=5 * i)).isoformat() for i in range(n)]
+        lamp = np.array([1.0 if (i % 10) in (2, 3, 4, 5) else 0.0 for i in range(n)], dtype=float)
+        hours = np.arange(n, dtype=float) * (5.0 / 60.0)
+        power_now = np.maximum(0.0, 4200.0 * np.sin(np.pi * (hours - 2.0) / 12.0))
+        home_load = 400.0 + 110.0 * lamp
+
+        def _p_rows(arr: np.ndarray) -> list[dict[str, Any]]:
+            return [
+                {"state": f"{float(v):.1f}", "last_changed": ts_iso[i], "attributes": {"unit_of_measurement": "W"}}
+                for i, v in enumerate(arr)
+            ]
+
+        states = [
+            {"entity_id": "sensor.power_now", "state": "3500", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Power Now"}},
+            {"entity_id": "sensor.home_load", "state": "400", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Home Load"}},
+            {"entity_id": "light.living_lamp", "state": "off", "attributes": {}},
+        ]
+        hist = {
+            "sensor.power_now": _p_rows(power_now),
+            "sensor.home_load": _p_rows(home_load),
+            "light.living_lamp": [
+                {"state": "on" if lamp[i] > 0.5 else "off", "last_changed": ts_iso[i], "attributes": {}}
+                for i in range(n)
+            ],
+        }
+        ha = FakeHAInterface(states, {"light.living_lamp": "Living"}, {}, hist)
+        m = pe.PowerEstimator(ha=ha, store=pe.MemoryModelStore()).fit(
+            pe.FitConfig(
+                total_sensor="auto",
+                phase_sensors="auto",
+                metered_sensors="none",
+                hours=24.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=5 * n),
+        )
+        self.assertEqual(m["total_sensor"], "sensor.home_load")
+        lamp_feat = [f for f in m["features"] if "light.living_lamp" in f["members"]][0]
+        self.assertAlmostEqual(lamp_feat["watts_total"], 110.0, delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
