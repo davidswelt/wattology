@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from .const import DASHBOARD_SCHEMA_VERSION, DOMAIN, PLATFORMS
+from .const import DASHBOARD_SCHEMA_VERSION, DOMAIN, INTEGRATION_VERSION, PLATFORMS
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -21,10 +22,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async_ensure_wattology_dashboard,
         async_register_settings_card_frontend,
     )
+    from .repairs import (
+        SERVICE_NOTIFY_RESTART_REQUIRED,
+        async_check_disk_version_mismatch,
+        async_clear_restart_required_issue,
+        async_create_restart_required_issue,
+    )
     from .websocket_api import async_register_websocket_commands
 
     async_register_websocket_commands(hass)
     await async_register_settings_card_frontend(hass)
+    async_clear_restart_required_issue(hass)
+
+    services = getattr(hass, "services", None)
+    if (
+        services is not None
+        and hasattr(services, "async_register")
+        and not (hasattr(services, "has_service") and services.has_service(DOMAIN, SERVICE_NOTIFY_RESTART_REQUIRED))
+    ):
+        async def _handle_notify_restart(call: Any) -> None:
+            data = getattr(call, "data", None) or {}
+            new_ver = str(data.get("version") or "").strip() if isinstance(data, dict) else ""
+            if not new_ver:
+                await async_check_disk_version_mismatch(hass, running_version=INTEGRATION_VERSION)
+            else:
+                async_create_restart_required_issue(
+                    hass,
+                    installed_version=new_ver,
+                    running_version=INTEGRATION_VERSION,
+                )
+
+        services.async_register(DOMAIN, SERVICE_NOTIFY_RESTART_REQUIRED, _handle_notify_restart)
 
     coordinator = WattologyCoordinator(hass, entry)
     entry.async_on_unload(coordinator.async_shutdown_listeners)
@@ -97,6 +125,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator.create_background_task(_sync_dashboard(force=True), f"{DOMAIN}_refresh_dashboard")
 
     entry.async_on_unload(coordinator.async_add_listener(_on_coord_topology_change))
+
+    # 4. Periodically check if manifest.json on disk was updated (e.g. via HACS or rsync)
+    #    so Home Assistant surfaces a native Settings -> Repairs restart prompt.
+    try:
+        from homeassistant.core import callback as _ha_callback
+        from homeassistant.helpers.event import async_track_time_interval
+
+        @_ha_callback
+        def _on_version_check(_now: Any) -> None:
+            coordinator.create_background_task(
+                async_check_disk_version_mismatch(hass, running_version=INTEGRATION_VERSION),
+                f"{DOMAIN}_check_disk_version",
+            )
+
+        entry.async_on_unload(
+            async_track_time_interval(hass, _on_version_check, dt.timedelta(minutes=15))
+        )
+    except Exception:
+        pass
 
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     return True

@@ -34,5 +34,18 @@
         "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their inferred values. Leave a box blank (or clear an existing number) to use the inferred wattage.\n\n**Current overrides:**\n{current_overrides}"
       }
     }
+  },
+  "issues": {
+    "restart_required": {
+      "title": "Restart Home Assistant to finish updating Wattology",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Restart Home Assistant",
+            "description": "Wattology has been updated from **v{running_version}** to **v{installed_version}** on disk, but Home Assistant is still running the previous version.\n\nClick **Submit** to restart Home Assistant now, or close this dialog to restart later."
+          }
+        }
+      }
+    }
   }
 }

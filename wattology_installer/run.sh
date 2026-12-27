@@ -54,21 +54,36 @@ else
     bashio::log.info "Wattology ${NEW_VERSION} installed successfully."
 
     if [ -n "${SUPERVISOR_TOKEN:-}" ]; then
-        if [ "${OLD_VERSION}" = "none" ]; then
-            MSG="Wattology **v${NEW_VERSION}** has been installed to \`custom_components/wattology\`. Restart Home Assistant, then go to **Settings → Devices & Services → Add Integration → Wattology**."
-        else
-            MSG="Wattology has been updated from **v${OLD_VERSION}** to **v${NEW_VERSION}**. Restart Home Assistant to load the new version."
+        REPAIR_CREATED="false"
+        if [ "${OLD_VERSION}" != "none" ]; then
+            REPAIR_PAYLOAD="$(jq -nc --arg ver "${NEW_VERSION}" '{version: $ver}')"
+            if curl -fsS --connect-timeout 5 --max-time 15 -X POST \
+                -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d "${REPAIR_PAYLOAD}" \
+                "http://supervisor/core/api/services/wattology/notify_restart_required" >/dev/null 2>&1; then
+                REPAIR_CREATED="true"
+                bashio::log.info "Created Home Assistant Repairs issue prompting restart for Wattology ${NEW_VERSION}."
+            fi
         fi
 
-        PAYLOAD="$(jq -nc --arg title "Wattology ${NEW_VERSION} Ready" --arg msg "${MSG}" \
-            '{notification_id: "wattology_installer", title: $title, message: $msg}')"
+        if [ "${REPAIR_CREATED}" != "true" ]; then
+            if [ "${OLD_VERSION}" = "none" ]; then
+                MSG="Wattology **v${NEW_VERSION}** has been installed to \`custom_components/wattology\`. Restart Home Assistant, then go to **Settings → Devices & Services → Add Integration → Wattology**."
+            else
+                MSG="Wattology has been updated from **v${OLD_VERSION}** to **v${NEW_VERSION}**. Restart Home Assistant to load the new version."
+            fi
 
-        curl -fsS --connect-timeout 5 --max-time 15 -X POST \
-            -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "${PAYLOAD}" \
-            "http://supervisor/core/api/services/persistent_notification/create" >/dev/null || \
-            bashio::log.warning "Could not create Home Assistant notification (non-fatal)."
+            PAYLOAD="$(jq -nc --arg title "Wattology ${NEW_VERSION} Ready" --arg msg "${MSG}" \
+                '{notification_id: "wattology_installer", title: $title, message: $msg}')"
+
+            curl -fsS --connect-timeout 5 --max-time 15 -X POST \
+                -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+                -H "Content-Type: application/json" \
+                -d "${PAYLOAD}" \
+                "http://supervisor/core/api/services/persistent_notification/create" >/dev/null || \
+                bashio::log.warning "Could not create Home Assistant notification (non-fatal)."
+        fi
         bashio::log.info "Done. Please restart Home Assistant to load Wattology ${NEW_VERSION}."
     fi
 fi

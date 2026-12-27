@@ -170,6 +170,33 @@ def _install_ha_stubs() -> None:
     def_mod = _mod("homeassistant.data_entry_flow")
     def_mod.section = lambda schema, options=None: {"section": schema, "options": options}
 
+    rep_mod = _mod("homeassistant.components.repairs")
+
+    class _FakeRepairsFlow:
+        def __init__(self) -> None:
+            self.hass: Any = None
+
+        def async_show_form(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "form", **kwargs}
+
+        def async_create_entry(self, **kwargs: Any) -> dict[str, Any]:
+            return {"type": "create_entry", **kwargs}
+
+    rep_mod.RepairsFlow = _FakeRepairsFlow
+
+    ir_mod = _mod("homeassistant.helpers.issue_registry")
+    ir_mod.IssueSeverity = types.SimpleNamespace(WARNING="warning", ERROR="error", CRITICAL="critical")
+    ir_mod._created_issues = {}
+
+    def _fake_create_issue(hass: Any, domain: str, issue_id: str, **kwargs: Any) -> None:
+        ir_mod._created_issues[(domain, issue_id)] = kwargs
+
+    def _fake_delete_issue(hass: Any, domain: str, issue_id: str) -> None:
+        ir_mod._created_issues.pop((domain, issue_id), None)
+
+    ir_mod.async_create_issue = _fake_create_issue
+    ir_mod.async_delete_issue = _fake_delete_issue
+
     uc_mod = _mod("homeassistant.helpers.update_coordinator")
 
     class _FakeCoordinator:
@@ -2136,6 +2163,79 @@ class TestHAComponent(unittest.TestCase):
                 CONF_METERED_SENSORS: [],
             }))
             self.assertEqual(created3["options"], {})
+
+    def test_restart_required_repair_issue_fix_flow_and_disk_check(self) -> None:
+        """Restart-required Repairs issue shows confirmation dialog, triggers
+        homeassistant.restart ONLY on user Submit, clears on startup, and detects
+        on-disk manifest.json version changes."""
+        import tempfile
+        from unittest.mock import AsyncMock
+
+        _install_ha_stubs()
+        import homeassistant.helpers.issue_registry as ir_mod
+        from custom_components.wattology.const import DOMAIN
+        from custom_components.wattology.repairs import (
+            RESTART_REQUIRED_ISSUE_ID,
+            async_check_disk_version_mismatch,
+            async_clear_restart_required_issue,
+            async_create_fix_flow,
+            async_create_restart_required_issue,
+        )
+
+        ir_mod._created_issues.clear()
+        hass = _FakeHass([])
+        mock_call = AsyncMock()
+        hass.services = types.SimpleNamespace(async_call=mock_call)
+
+        # 1. Create non-persistent fixable WARNING repair issue
+        async_create_restart_required_issue(hass, installed_version="0.1.13", running_version="0.1.12")
+        issue = ir_mod._created_issues.get((DOMAIN, RESTART_REQUIRED_ISSUE_ID))
+        self.assertIsNotNone(issue)
+        self.assertTrue(issue["is_fixable"])
+        self.assertFalse(issue["is_persistent"])
+        self.assertEqual(issue["severity"], "warning")
+        self.assertEqual(issue["translation_key"], "restart_required")
+
+        # 2. Repair fix flow shows confirmation form (0 restart calls) and restarts ONLY on Submit
+        flow = asyncio.run(async_create_fix_flow(hass, RESTART_REQUIRED_ISSUE_ID, issue["data"]))
+        flow.hass = hass
+        form = asyncio.run(flow.async_step_init(None))
+        self.assertEqual(form["type"], "form")
+        self.assertEqual(form["description_placeholders"]["installed_version"], "0.1.13")
+        self.assertEqual(mock_call.await_count, 0)
+
+        done = asyncio.run(flow.async_step_init({}))
+        self.assertEqual(done["type"], "create_entry")
+        self.assertEqual(mock_call.await_count, 1)
+        self.assertEqual(mock_call.await_args.args[:2], ("homeassistant", "restart"))
+        self.assertEqual(mock_call.await_args.kwargs.get("blocking"), False)
+
+        # 3. Clearing removes the issue cleanly
+        async_clear_restart_required_issue(hass)
+        self.assertNotIn((DOMAIN, RESTART_REQUIRED_ISSUE_ID), ir_mod._created_issues)
+
+        # 4. On-disk manifest.json mismatch detection
+        with tempfile.TemporaryDirectory() as tmp:
+            mf = Path(tmp) / "manifest.json"
+            mf.write_text(json.dumps({"version": "0.1.12"}), encoding="utf-8")
+            self.assertFalse(
+                asyncio.run(async_check_disk_version_mismatch(hass, manifest_path=mf, running_version="0.1.12"))
+            )
+            self.assertNotIn((DOMAIN, RESTART_REQUIRED_ISSUE_ID), ir_mod._created_issues)
+
+            mf.write_text(json.dumps({"version": "0.1.13"}), encoding="utf-8")
+            self.assertTrue(
+                asyncio.run(async_check_disk_version_mismatch(hass, manifest_path=mf, running_version="0.1.12"))
+            )
+            self.assertIn((DOMAIN, RESTART_REQUIRED_ISSUE_ID), ir_mod._created_issues)
+
+        # 5. Translation schema complies with hassfest (title + fix_flow, NOT description + fix_flow)
+        for fname in ("strings.json", "translations/en.json"):
+            t_data = json.loads((COMP_DIR / fname).read_text(encoding="utf-8"))
+            rr = t_data["issues"]["restart_required"]
+            self.assertIn("title", rr)
+            self.assertIn("fix_flow", rr)
+            self.assertNotIn("description", rr)
 
 
 if __name__ == "__main__":
