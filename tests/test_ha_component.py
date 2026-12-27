@@ -2554,9 +2554,25 @@ class TestHAComponent(unittest.TestCase):
             ws_mod.async_register_websocket_commands(hass)
             conn = _FakeConn()
 
-            # 2a. Matching saved options & fitted model -> shows fitted warning
+            # 2a. Matching saved options & fitted model -> shows fitted warning & thermostatic metadata
+            coord.model["features"] = [
+                {
+                    "name": "switch.coffee",
+                    "members": ["switch.coffee"],
+                    "area": "Kitchen",
+                    "watts_total": 400.0,
+                    "watts_se": 35.0,
+                    "thermostatic": True,
+                    "peak_watts": 1388.0,
+                    "duty_cycle": 0.29,
+                }
+            ]
             p0 = ws_mod.build_settings_payload(hass)
             self.assertEqual(p0["warnings"], ["Old mismatch warning from broken 2-phase fit"])
+            kitchen_items = next(r["items"] for r in p0["rooms"] if r["room"] == "Kitchen")
+            self.assertTrue(kitchen_items[0]["thermostatic"])
+            self.assertEqual(kitchen_items[0]["peak_watts"], 1388.0)
+            self.assertEqual(kitchen_items[0]["duty_cycle"], 0.29)
 
             # 2b. If options were changed (e.g. via Reconfigure) while old model is still loaded,
             #     stale warnings from the old model are suppressed immediately!

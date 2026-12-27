@@ -900,6 +900,11 @@ class WattologySettingsCard extends HTMLElement {
                                       : `Inferred: ${Math.round(item.inferred)} W`
                                     : "Not yet observed"
                                 }
+                                ${
+                                  item.thermostatic && item.peak_watts
+                                    ? ` · <span title="Thermostatic / cycling load averaged over ON duration">Thermostatic avg (~${Math.round(item.peak_watts)} W peak)</span>`
+                                    : ""
+                                }
                                 ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
                               </div>
                             </div>

@@ -1807,6 +1807,178 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(live_dup["active_consumers"][0]["name"], "Bar Light, ILISM, & Pop Remix")
         self.assertEqual(live_dup["active_consumers"][0]["group_details"], "")
 
+    def test_thermostatic_switch_detection_and_episode_averaging(self) -> None:
+        """Internally thermostated switches (e.g. coffee machine: 1400W peak heat-up,
+        ~30% duty cycle -> ~420W avg) are detected via ON/OFF asymmetry and averaged
+        with local per-episode baselines + dt weighting, while steady loads stay untouched."""
+        # Build 6 days of 3-phase timestamps (1-minute grid = 8640 rows)
+        # Coffee machine (Phase A): 6 morning 2h episodes (7:00-9:00),
+        #   first 12 min heating (1400 W), then cycling 3 min ON / 9 min OFF (overall 30% duty = 420 W).
+        #   On 1 of 6 episodes, heating happens to be active at turn-OFF; on 5 of 6 it is idle at turn-OFF.
+        #   Diurnal background rises +250 W during daytime (proving local pre/post baseline works!).
+        #   Episode 3 also has an unmonitored 2200 W oven for 20 min (proving outlier robustness!).
+        # Steady water pump (Phase B): 800 W whenever ON (6 episodes of 30 min).
+        # Steady garage light (Phase C): 120 W whenever ON (10 episodes of 45 min).
+        n_mins = 6 * 24 * 60
+        ts = np.arange(n_mins, dtype=float) * 60.0
+        n = len(ts)
+        x_coffee = np.zeros(n, dtype=float)
+        p_coffee_actual = np.zeros(n, dtype=float)
+        x_pump = np.zeros(n, dtype=float)
+        x_light = np.zeros(n, dtype=float)
+
+        for day in range(6):
+            d0 = day * 1440
+            # Coffee machine ON 07:00-09:00 (120 min)
+            c_start = d0 + 7 * 60
+            c_end = c_start + 120
+            x_coffee[c_start:c_end] = 1.0
+            for m in range(120):
+                # First 12 min heat-up, then 12 min idle / 3 min reheat -> 36/120 = 30% duty (idle at turn-OFF!)
+                if m < 12 or (m >= 24 and ((m - 24) % 15) < 3 and m < 114):
+                    p_coffee_actual[c_start + m] = 1400.0
+            if day == 5:
+                # One episode happens to be heating right at turn-OFF
+                p_coffee_actual[c_end - 3 : c_end] = 1400.0
+
+            # Steady water pump ON 13:00-13:30 (30 min, 800 W continuously)
+            p_start = d0 + 13 * 60
+            x_pump[p_start : p_start + 30] = 1.0
+
+            # Steady garage light ON 19:00-19:45 and 21:00-21:45 (120 W continuously)
+            x_light[d0 + 19 * 60 : d0 + 19 * 60 + 45] = 1.0
+            x_light[d0 + 21 * 60 : d0 + 21 * 60 + 45] = 1.0
+
+        # Smooth diurnal baseline on Phase A: 150 W at night, +250 W during morning/daytime
+        hour_of_day = (ts / 3600.0) % 24.0
+        bg_a = 150.0 + 250.0 * np.clip(np.sin(np.pi * (hour_of_day - 4.0) / 16.0), 0.0, 1.0)
+        bg_b = np.full(n, 120.0)
+        bg_c = np.full(n, 130.0)
+
+        # Unmonitored 2200 W oven on Phase A during episode 3 (day=2, 07:40-08:00)
+        oven = np.zeros(n, dtype=float)
+        oven[2 * 1440 + 7 * 60 + 40 : 2 * 1440 + 8 * 60] = 2200.0
+
+        y_pa = bg_a + p_coffee_actual + oven
+        y_pb = bg_b + 800.0 * x_pump
+        y_pc = bg_c + 120.0 * x_light
+        y_tot = y_pa + y_pb + y_pc
+
+        X_feat = np.column_stack([x_coffee, x_pump, x_light])
+        groups = [
+            pnf.FeatureGroup(name="switch.coffee_machine", members=["switch.coffee_machine"], area="Kitchen"),
+            pnf.FeatureGroup(name="switch.water_pump", members=["switch.water_pump"], area="Garden"),
+            pnf.FeatureGroup(name="light.garage", members=["light.garage"], area="Garage"),
+        ]
+        fit = pnf.fit_nnls_model(
+            X_feat,
+            groups,
+            {"sensor.pa": y_pa, "sensor.pb": y_pb, "sensor.pc": y_pc},
+            y_tot,
+            ["sensor.pa", "sensor.pb", "sensor.pc"],
+            timestamps=ts,
+            regression="delta",
+            test_fraction=0.2,
+        )
+        by_name = {g.name: g for g in groups}
+
+        # Coffee machine: detected as thermostatic, peak ~1400 W, averaged ~350 W (true duty 30/120 = 25%)
+        coffee = by_name["switch.coffee_machine"]
+        self.assertTrue(coffee.thermostatic)
+        self.assertEqual(coffee.model_type, "thermostatic")
+        self.assertIsNotNone(coffee.peak_watts)
+        self.assertAlmostEqual(coffee.peak_watts, 1400.0, delta=60.0)
+        self.assertAlmostEqual(coffee.watts_total, 350.0, delta=25.0)
+        self.assertAlmostEqual(coffee.duty_cycle, 0.25, delta=0.03)
+        self.assertAlmostEqual(coffee.watts_by_phase["sensor.pa"], coffee.watts_total, delta=5.0)
+
+        # Case B: Even if the coffee machine is ALWAYS turned off right after a brew (so turn-OFF
+        # drop == 1400 W on 100% of episodes!), sustained intra-episode cycling still detects it!
+        p_coffee_brew_off = p_coffee_actual.copy()
+        for day in range(6):
+            c_end = day * 1440 + 7 * 60 + 120
+            p_coffee_brew_off[c_end - 3 : c_end] = 1400.0  # 33/120 = 27.5% -> 385 W
+        y_pa_b = bg_a + p_coffee_brew_off
+        groups_b = [
+            pnf.FeatureGroup(name="switch.coffee_machine", members=["switch.coffee_machine"], area="Kitchen"),
+            pnf.FeatureGroup(name="switch.water_pump", members=["switch.water_pump"], area="Garden"),
+            pnf.FeatureGroup(name="light.garage", members=["light.garage"], area="Garage"),
+        ]
+        pnf.fit_nnls_model(
+            X_feat,
+            groups_b,
+            {"sensor.pa": y_pa_b, "sensor.pb": y_pb, "sensor.pc": y_pc},
+            y_pa_b + y_pb + y_pc,
+            ["sensor.pa", "sensor.pb", "sensor.pc"],
+            timestamps=ts,
+            regression="delta",
+            test_fraction=0.2,
+        )
+        coffee_b = {g.name: g for g in groups_b}["switch.coffee_machine"]
+        self.assertTrue(coffee_b.thermostatic)
+        self.assertAlmostEqual(coffee_b.watts_total, 385.0, delta=30.0)
+
+        # Steady water pump and garage light: untouched, NOT flagged as thermostatic
+        pump = by_name["switch.water_pump"]
+        self.assertFalse(pump.thermostatic)
+        self.assertEqual(pump.model_type, "binary")
+        self.assertAlmostEqual(pump.watts_total, 800.0, delta=15.0)
+
+        garage = by_name["light.garage"]
+        self.assertFalse(garage.thermostatic)
+        self.assertEqual(garage.model_type, "binary")
+        self.assertAlmostEqual(garage.watts_total, 120.0, delta=10.0)
+
+        # Single-meter mode + report-on-change irregular sampling (dense during heating, sparse during idle)
+        # 4 episodes of 60 min each: 12 min heating (1400 W, sampled every 10s = 72 pts),
+        # 48 min idle (0 W, sampled every 600s = 5 pts) -> true dt-weighted avg = 280 W!
+        t_irreg: list[float] = []
+        x_irreg: list[float] = []
+        y_irreg: list[float] = []
+        for ep in range(4):
+            base_t = ep * 7200.0
+            # Pre-ON baseline (10 min at 300 W)
+            for dt_s in range(0, 600, 60):
+                t_irreg.append(base_t + dt_s)
+                x_irreg.append(0.0)
+                y_irreg.append(300.0)
+            # 12 min heating (dense: every 10s)
+            on_t = base_t + 600.0
+            for dt_s in range(0, 720, 10):
+                t_irreg.append(on_t + dt_s)
+                x_irreg.append(1.0)
+                y_irreg.append(300.0 + 1400.0)
+            # 48 min idle (sparse: every 600s)
+            for dt_s in range(720, 3600, 600):
+                t_irreg.append(on_t + dt_s)
+                x_irreg.append(1.0)
+                y_irreg.append(300.0)
+            # Post-OFF baseline (10 min at 300 W)
+            off_t = on_t + 3600.0
+            for dt_s in range(0, 600, 60):
+                t_irreg.append(off_t + dt_s)
+                x_irreg.append(0.0)
+                y_irreg.append(300.0)
+
+        groups_sm = [
+            pnf.FeatureGroup(name="switch.espresso", members=["switch.espresso"], area="Kitchen"),
+        ]
+        pnf.fit_nnls_model(
+            np.asarray(x_irreg, dtype=float)[:, None],
+            groups_sm,
+            {},
+            np.asarray(y_irreg, dtype=float),
+            [],
+            timestamps=np.asarray(t_irreg, dtype=float),
+            regression="delta",
+            test_fraction=0.0,
+        )
+        esp = groups_sm[0]
+        self.assertTrue(esp.thermostatic)
+        self.assertAlmostEqual(esp.peak_watts, 1400.0, delta=30.0)
+        # Unweighted sample average would be >1300 W; dt-weighted must be ~280 W (12/60 * 1400)
+        self.assertAlmostEqual(esp.watts_total, 280.0, delta=25.0)
+
 
 if __name__ == "__main__":
     unittest.main()

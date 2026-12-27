@@ -766,7 +766,10 @@ class FeatureGroup:
     watts_se: float | None = None
     watts_var: float | None = None
     carried_forward: bool = False
-    model_type: str = "binary"  # "dimmer" or "binary"
+    model_type: str = "binary"  # "dimmer", "thermostatic", or "binary"
+    thermostatic: bool = False
+    peak_watts: float | None = None
+    duty_cycle: float | None = None
 
 GROUP_NAME_MAX_CHARS = 30
 AI_GROUP_NAMES_PROMPT_VERSION = 2
@@ -1674,6 +1677,9 @@ def build_transition_dataset(
         # adjacent transitions so short ON/OFF toggles never average ON and OFF together!
         pre_idx = np.arange(prev_bound, i_start)
         pre = pre_idx[t[pre_idx] >= t_before_lo] if len(pre_idx) > 0 else pre_idx
+        if len(pre) == 0 and len(pre_idx) > 0 and (t[i_start] - t[pre_idx[-1]]) <= 600.0:
+            # Report-on-change meter was steady before the toggle: use the last ZOH sample
+            pre = pre_idx[-1:]
         post_idx = np.arange(i_end, next_bound)
         post = post_idx[t[post_idx] <= t_after_hi] if len(post_idx) > 0 else post_idx
         if len(pre) == 0 or len(post) == 0:
@@ -1837,6 +1843,253 @@ def estimate_upper_tail_100w(
         "sd": round(sd, 1),
         "thresh": round(thresh, 1),
     }
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Return the weighted median of `values` with non-negative `weights`."""
+    if len(values) == 0:
+        return 0.0
+    order = np.argsort(values)
+    v = values[order]
+    w = np.maximum(0.0, weights[order])
+    total_w = float(np.sum(w))
+    if total_w <= 1e-12:
+        return float(np.median(v))
+    cdf = np.cumsum(w) / total_w
+    idx = int(np.searchsorted(cdf, 0.5))
+    return float(v[min(idx, len(v) - 1)])
+
+
+def _refine_thermostatic_loads(
+    ts_m: np.ndarray,
+    X_m: np.ndarray,
+    dX_m: np.ndarray,
+    yp_resid_map: dict[str, np.ndarray],
+    dph_resid_map: dict[str, np.ndarray],
+    ytot_res: np.ndarray,
+    dtot_res: np.ndarray,
+    p_weights: dict[str, np.ndarray],
+    w_tot_m: np.ndarray,
+    present_phases: list[str],
+    groups: list[FeatureGroup],
+    *,
+    min_peak_watts: float = 150.0,
+    min_transitions_each: int = 3,
+    local_bg_window_s: float = 600.0,
+    min_episode_s: float = 60.0,
+    max_step_dt_s: float = 3600.0,
+) -> dict[int, dict[str, Any]]:
+    """Detect thermostatic / duty-cycled switches and refine their average wattage.
+
+    Internally thermostated appliances controlled by a binary HA switch (e.g.
+    coffee/espresso machines, towel warmers, irons, boilers) draw full heating-element
+    power right on turn-ON (so delta regression learns `w_peak`, e.g. 1,400 W), then
+    cycle ON/OFF internally while the switch stays ON (average e.g. 400 W).
+
+    Stage 1 detects these devices via ON vs OFF transition asymmetry (`med_on >= 150 W`,
+    `med_off < 0.45 * med_on`, and `>= 50%` of turn-OFFs occurring while idle).
+    Stage 2 clamps all other learned devices, subtracts each ON episode's local pre/post
+    background baseline (on the device's dominant AC phase when multi-phase), and
+    computes the duration-weighted median excess power bounded to `[0, w_peak]`.
+
+    Mutates `p_weights` and `w_tot_m` in place (including baseline intercepts) and
+    returns `{feature_idx: {"peak_watts", "duty_cycle", "episodes", "episode_var"}}`.
+    """
+    n_m, n_feat = X_m.shape
+    if n_feat == 0 or n_m < 10 or len(dX_m) < 2 * min_transitions_each:
+        return {}
+
+    has_all_phases = len(p_weights) == len(present_phases) and len(present_phases) > 0
+
+    # Process highest-wattage candidates first so multiple thermostatic loads
+    # benefit sequentially from refined residuals.
+    cand_order: list[tuple[float, int]] = []
+    for j, grp in enumerate(groups):
+        if grp.brightness_members or grp.unrecorded_brightness:
+            continue
+        if grp.members and all(str(m).startswith("light.") for m in grp.members):
+            continue
+        w_tot_j = (
+            sum(float(p_weights[ps][j + 1]) for ps in present_phases)
+            if has_all_phases
+            else float(w_tot_m[j + 1])
+        )
+        if w_tot_j >= min_peak_watts:
+            cand_order.append((w_tot_j, j))
+    cand_order.sort(key=lambda kv: -kv[0])
+
+    thermo_info: dict[int, dict[str, Any]] = {}
+    any_updated = False
+
+    for w_delta_tot, j in cand_order:
+        # Pick the cleanest residual channel: dominant phase if >= 85% single-phase, else total.
+        use_phase: str | None = None
+        if has_all_phases:
+            top_ps = max(present_phases, key=lambda ps: float(p_weights[ps][j + 1]))
+            top_w = float(p_weights[top_ps][j + 1])
+            if top_w >= 0.85 * w_delta_tot and top_ps in yp_resid_map and top_ps in dph_resid_map:
+                use_phase = top_ps
+
+        if use_phase is not None:
+            ch_y = yp_resid_map[use_phase]
+            ch_d = dph_resid_map[use_phase]
+            ch_w = p_weights[use_phase][1:]
+            ch_w_j = float(ch_w[j])
+        else:
+            ch_y = ytot_res
+            ch_d = dtot_res
+            ch_w = w_tot_m[1:]
+            ch_w_j = float(ch_w[j])
+
+        if ch_w_j < min_peak_watts or len(ch_d) != len(dX_m):
+            continue
+
+        # 1. Transition asymmetry check (ON step vs OFF drop on partial delta residuals)
+        on_mask = dX_m[:, j] >= 0.85
+        off_mask = dX_m[:, j] <= -0.85
+        if int(np.sum(on_mask)) < min_transitions_each or int(np.sum(off_mask)) < min_transitions_each:
+            continue
+
+        d_other = (dX_m @ ch_w) - (dX_m[:, j] * ch_w_j)
+        d_part = ch_d - d_other
+        steps_on = d_part[on_mask] / np.maximum(dX_m[on_mask, j], 0.85)
+        drops_off = -d_part[off_mask] / np.maximum(-dX_m[off_mask, j], 0.85)
+        med_on = float(np.median(steps_on))
+        med_off = float(np.median(drops_off))
+        if med_on < min_peak_watts:
+            continue
+        frac_idle_off = float(np.mean(drops_off < 0.45 * med_on))
+        has_off_asymmetry = med_off < 0.45 * med_on and frac_idle_off >= 0.50
+        peak_ch = max(ch_w_j, med_on)
+
+        # 2. Local-baseline time-weighted episode integration (clamping all other fitted loads)
+        r_ch = ch_y - ((X_m @ ch_w) - (X_m[:, j] * ch_w_j))
+        x_on = X_m[:, j] >= 0.85
+        x_off = X_m[:, j] < 0.10
+        off_vals = r_ch[x_off]
+        b_global = max(0.0, float(np.median(off_vals))) if len(off_vals) > 0 else 0.0
+
+        ep_watts: list[float] = []
+        ep_durs: list[float] = []
+        ep_idle_fracs: list[float] = []
+        idx = 0
+        while idx < n_m:
+            if not x_on[idx]:
+                idx += 1
+                continue
+            i0 = idx
+            while idx < n_m and x_on[idx]:
+                idx += 1
+            i1 = idx - 1  # inclusive end of ON run
+
+            t_on = float(ts_m[i0])
+            t_off = float(ts_m[i1 + 1]) if (i1 + 1) < n_m else float(ts_m[i1])
+            ep_span = t_off - t_on
+            if ep_span < min_episode_s:
+                continue
+
+            # Pre-ON and post-OFF local steady background windows
+            pre_mask = x_off[:i0] & (ts_m[:i0] >= (t_on - local_bg_window_s)) & (ts_m[:i0] < t_on)
+            b_pre = float(np.median(r_ch[:i0][pre_mask])) if np.any(pre_mask) else None
+            if (i1 + 1) < n_m:
+                post_slice_off = x_off[i1 + 1 :]
+                post_slice_t = ts_m[i1 + 1 :]
+                post_mask = post_slice_off & (post_slice_t >= t_off) & (post_slice_t <= (t_off + local_bg_window_s))
+                b_post = float(np.median(r_ch[i1 + 1 :][post_mask])) if np.any(post_mask) else None
+            else:
+                b_post = None
+
+            ep_t = ts_m[i0 : i1 + 1]
+            ep_r = r_ch[i0 : i1 + 1]
+            if b_pre is not None and b_post is not None:
+                frac = np.clip((ep_t - t_on) / max(ep_span, 1.0), 0.0, 1.0)
+                b_loc = b_pre + (b_post - b_pre) * frac
+            elif b_pre is not None:
+                b_loc = np.full(len(ep_t), b_pre, dtype=float)
+            elif b_post is not None:
+                b_loc = np.full(len(ep_t), b_post, dtype=float)
+            else:
+                b_loc = np.full(len(ep_t), b_global, dtype=float)
+
+            # ZOH interval durations inside the episode (capped against recorder outages)
+            t_next = np.empty(len(ep_t), dtype=float)
+            if len(ep_t) > 1:
+                t_next[:-1] = ep_t[1:]
+            t_next[-1] = t_off
+            dts = np.clip(t_next - ep_t, 0.0, max_step_dt_s)
+            total_dt = float(np.sum(dts))
+            if total_dt < min_episode_s:
+                continue
+
+            # Cap per-sample excess to 1.15 * peak so unmonitored ovens/kettles can't blow up mean
+            raw_excess = ep_r - b_loc
+            idle_dt = float(np.sum(dts[raw_excess < 0.25 * peak_ch]))
+            excess = np.clip(raw_excess, 0.0, 1.15 * peak_ch)
+            w_ep = min(peak_ch, float(np.sum(excess * dts) / total_dt))
+            ep_watts.append(w_ep)
+            ep_durs.append(total_dt)
+            ep_idle_fracs.append(idle_dt / total_dt)
+
+        total_on_s = float(np.sum(ep_durs)) if ep_durs else 0.0
+        if len(ep_watts) < 2 or total_on_s < 300.0:
+            continue
+
+        ew_arr = np.asarray(ep_watts, dtype=float)
+        ed_arr = np.asarray(ep_durs, dtype=float)
+        ei_arr = np.asarray(ep_idle_fracs, dtype=float)
+        w_avg_ch = _weighted_median(ew_arr, ed_arr)
+        idle_frac_on = _weighted_median(ei_arr, ed_arr)
+        duty_vs_peak = w_avg_ch / peak_ch
+
+        # Trigger via EITHER:
+        # (A) clear ON/OFF transition asymmetry (idle at most turn-OFFs) with duty < 0.85, OR
+        # (B) strong sustained intra-episode cycling (>=3 episodes, >=30 min total ON,
+        #     >=35% of ON duration spent idle at <25% of peak, duty <= 0.75) — catches
+        #     appliances like espresso machines even when turned off right after a brew cycle.
+        has_sustained_cycling = (
+            len(ep_watts) >= 3
+            and total_on_s >= 1800.0
+            and idle_frac_on >= 0.35
+            and duty_vs_peak <= 0.75
+        )
+        if not ((has_off_asymmetry and duty_vs_peak < 0.85) or has_sustained_cycling):
+            continue
+
+        duty_vs_peak = max(0.03, min(0.85, duty_vs_peak))
+        w_target_ch = peak_ch * duty_vs_peak
+        weight_scale = w_target_ch / max(ch_w_j, 1e-6)
+
+        # Scale phase weights and total weight to match the refined average wattage
+        if has_all_phases:
+            for ps in present_phases:
+                p_weights[ps][j + 1] = float(p_weights[ps][j + 1]) * weight_scale
+        w_tot_m[j + 1] = float(w_tot_m[j + 1]) * weight_scale
+
+        # Estimate empirical uncertainty across episodes (scaled back to total watts)
+        scale_to_tot = w_delta_tot / max(ch_w_j, 1e-6)
+        peak_tot = max(w_delta_tot, peak_ch * scale_to_tot)
+        ep_tot = ew_arr * scale_to_tot
+        w_norm = ed_arr / max(float(np.sum(ed_arr)), 1e-9)
+        ep_mean = float(np.sum(w_norm * ep_tot))
+        ep_var = float(np.sum(w_norm * ((ep_tot - ep_mean) ** 2))) / max(1, len(ep_tot) - 1)
+        thermo_info[j] = {
+            "peak_watts": round(peak_tot, 1),
+            "duty_cycle": round(duty_vs_peak, 3),
+            "episodes": len(ep_tot),
+            "episode_var": round(min(1e6, max(4.0, ep_var)), 2),
+        }
+        any_updated = True
+
+    if any_updated:
+        if has_all_phases:
+            for ps in present_phases:
+                if ps in yp_resid_map:
+                    p_weights[ps][0] = max(
+                        0.0, float(np.median(yp_resid_map[ps] - (X_m @ p_weights[ps][1:])))
+                    )
+        w_tot_m[0] = max(0.0, float(np.median(ytot_res - (X_m @ w_tot_m[1:]))))
+
+    return thermo_info
+
 
 def fit_nnls_model(
     X_feat: np.ndarray,
@@ -2291,12 +2544,29 @@ def fit_nnls_model(
                 X_m_tot, y_tot_resid[mask], ridge=ridge,
                 has_intercept=True, sample_weights=rec_w,
             )
+        thermo_info: dict[int, dict[str, Any]] = {}
+        if use_d and timestamps is not None and n_feat > 0:
+            thermo_info = _refine_thermostatic_loads(
+                timestamps[mask],
+                X_feat[mask],
+                dX_m,
+                yp_resid_map,
+                dph_resid_map,
+                y_tot_resid[mask],
+                dtot_res,
+                p_weights,
+                w_tot_m,
+                present_phases,
+                groups,
+            )
+
         fit_ctx = {
             "mask": mask,
             "yp_resid": yp_resid_map,
             "dph_resid": dph_resid_map,
             "ytot_resid": y_tot_resid[mask],
             "dtot_resid": dtot_res,
+            "thermo_info": thermo_info,
         }
         return p_weights, meter_weights, quiet_ms, w_tot_m, n_tr_rows, use_d, dX_m, fit_ctx
 
@@ -2581,6 +2851,16 @@ def fit_nnls_model(
 
         grp.watts_by_phase = w_by_p
         grp.watts_total = w_sum
+        t_info = (final_fit_ctx.get("thermo_info") or {}).get(j)
+        if t_info is not None:
+            grp.thermostatic = True
+            grp.peak_watts = float(t_info["peak_watts"])
+            grp.duty_cycle = float(t_info["duty_cycle"])
+            grp.model_type = "thermostatic"
+        else:
+            grp.thermostatic = False
+            grp.peak_watts = None
+            grp.duty_cycle = None
         if w_by_p and var_by_phase:
             active_ps = [ps for ps, val in w_by_p.items() if val > 0.0 and ps in var_by_phase]
             if active_ps:
@@ -2591,6 +2871,9 @@ def fit_nnls_model(
             v_j = float(var_total_vec[j])
         else:
             v_j = 2500.0
+        if t_info is not None:
+            duty_sq = float(t_info["duty_cycle"]) ** 2
+            v_j = min(1e6, max(v_j * duty_sq, float(t_info.get("episode_var") or 4.0)))
         if upper_tail_scale > 1.0:
             v_j = min(1e6, v_j * (upper_tail_scale ** 2))
         grp.watts_var = round(v_j, 2)
@@ -3023,6 +3306,9 @@ def apply_incremental_warm_start(
                 watts_se=round(math.sqrt(max(0.0, aged_var)), 1),
                 carried_forward=True,
                 model_type=str(pf.get("model_type") or "binary"),
+                thermostatic=bool(pf.get("thermostatic", False)),
+                peak_watts=pf.get("peak_watts"),
+                duty_cycle=pf.get("duty_cycle"),
             )
         )
         carried_members.update(pm)

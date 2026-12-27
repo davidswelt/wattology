@@ -167,9 +167,10 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             "updated_at": model.get("updated_at"),
         }
 
-    # Build group member previews & 95% CI half-widths (1.96 * SE) from fitted features
+    # Build group member previews, 95% CI half-widths (1.96 * SE), and thermostatic metadata
     group_member_preview: dict[str, str] = {}
     ci95_by_key: dict[str, float] = {}
+    thermo_by_key: dict[str, dict[str, Any]] = {}
     if isinstance(model, dict):
         states_by_id = {}
         if hass is not None and getattr(hass, "states", None) is not None:
@@ -195,6 +196,17 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                             ci95_by_key[members[0]] = ci95_val
                 except (TypeError, ValueError):
                     pass
+            if f.get("thermostatic") and f.get("peak_watts") and gkey:
+                try:
+                    t_meta = {
+                        "peak_watts": round(float(f["peak_watts"]), 0),
+                        "duty_cycle": round(float(f.get("duty_cycle") or 0.0), 2),
+                    }
+                    thermo_by_key[gkey] = t_meta
+                    if len(members) == 1:
+                        thermo_by_key[members[0]] = t_meta
+                except (TypeError, ValueError):
+                    pass
 
     raw_groups = _build_override_groups(hass, coord, overrides)
     rooms_out: list[dict[str, Any]] = []
@@ -208,6 +220,9 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                     "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
                     "ci95": ci95_by_key.get(it["key"]),
+                    "thermostatic": it["key"] in thermo_by_key,
+                    "peak_watts": (thermo_by_key.get(it["key"]) or {}).get("peak_watts"),
+                    "duty_cycle": (thermo_by_key.get(it["key"]) or {}).get("duty_cycle"),
                     "override": float(it["override"]) if it.get("override") is not None else None,
                 }
                 for it in items
