@@ -1979,6 +1979,90 @@ class TestPowerModel(unittest.TestCase):
         # Unweighted sample average would be >1300 W; dt-weighted must be ~280 W (12/60 * 1400)
         self.assertAlmostEqual(esp.watts_total, 280.0, delta=25.0)
 
+        # Case C: Stage 1 Tukey IRLS collapses w_delta to ~0 W because 100% of turn-OFFs are
+        # rock-steady idle (0 W, low variance) while turn-ONs have boiler ramp-up noise (+1400 W).
+        # Must STILL detect thermostatic and recover ~350 W on Phase A (NOT leave it at 0 W!).
+        from unittest.mock import patch as _patch
+        from custom_components.wattology.core import model as _model_mod
+        p_noisy_on = np.zeros(n, dtype=float)
+        for day in range(6):
+            c_start = day * 1440 + 7 * 60
+            for m in range(120):
+                if m < 12 or (m >= 24 and ((m - 24) % 15) < 3 and m < 114):
+                    p_noisy_on[c_start + m] = 1400.0
+            # Inject ramp-up jitter right after turn-ON (raises post-ON plateau variance so
+            # inverse-variance weighting favors the rock-steady 0 W turn-OFFs in Stage 1!)
+            p_noisy_on[c_start] = 1150.0
+            p_noisy_on[c_start + 1] = 1650.0
+            p_noisy_on[c_start + 2] = 1400.0
+        y_pa_c = np.full(n, 150.0) + p_noisy_on
+        groups_c_raw = [
+            pnf.FeatureGroup(name="switch.coffee_machine", members=["switch.coffee_machine"], area="Kitchen"),
+            pnf.FeatureGroup(name="switch.water_pump", members=["switch.water_pump"], area="Garden"),
+            pnf.FeatureGroup(name="light.garage", members=["light.garage"], area="Garage"),
+        ]
+        with _patch.object(_model_mod, "_refine_thermostatic_loads", return_value={}):
+            pnf.fit_nnls_model(
+                X_feat, groups_c_raw, {"sensor.pa": y_pa_c, "sensor.pb": y_pb, "sensor.pc": y_pc},
+                y_pa_c + y_pb + y_pc, ["sensor.pa", "sensor.pb", "sensor.pc"],
+                timestamps=ts, regression="delta", test_fraction=0.0,
+            )
+        # Confirm Stage 1 alone actually collapsed to <100 W!
+        self.assertLess(groups_c_raw[0].watts_total, 100.0)
+
+        groups_c_fixed = [
+            pnf.FeatureGroup(name="switch.coffee_machine", members=["switch.coffee_machine"], area="Kitchen"),
+            pnf.FeatureGroup(name="switch.water_pump", members=["switch.water_pump"], area="Garden"),
+            pnf.FeatureGroup(name="light.garage", members=["light.garage"], area="Garage"),
+        ]
+        pnf.fit_nnls_model(
+            X_feat, groups_c_fixed, {"sensor.pa": y_pa_c, "sensor.pb": y_pb, "sensor.pc": y_pc},
+            y_pa_c + y_pb + y_pc, ["sensor.pa", "sensor.pb", "sensor.pc"],
+            timestamps=ts, regression="delta", test_fraction=0.0,
+        )
+        coffee_c = groups_c_fixed[0]
+        self.assertTrue(coffee_c.thermostatic)
+        self.assertAlmostEqual(coffee_c.peak_watts, 1400.0, delta=80.0)
+        self.assertAlmostEqual(coffee_c.watts_total, 350.0, delta=30.0)
+        self.assertAlmostEqual(coffee_c.watts_by_phase["sensor.pa"], coffee_c.watts_total, delta=5.0)
+        self.assertAlmostEqual(coffee_c.watts_by_phase["sensor.pb"], 0.0, delta=1.0)
+
+        # Case D: Quiet rolling window (<6 transitions) in apply_incremental_warm_start preserves
+        # previously learned thermostatic average instead of blending in a raw peak step.
+        prev_model = {
+            "features": [{
+                "name": "switch.coffee_machine",
+                "members": ["switch.coffee_machine"],
+                "area": "Kitchen",
+                "watts_total": 350.0,
+                "watts_by_phase": {"sensor.pa": 350.0, "sensor.pb": 0.0, "sensor.pc": 0.0},
+                "dominant_phases": ["A"],
+                "watts_var": 225.0,
+                "transition_count": 12,
+                "thermostatic": True,
+                "peak_watts": 1400.0,
+                "duty_cycle": 0.25,
+                "model_type": "thermostatic",
+            }]
+        }
+        new_quiet = [pnf.FeatureGroup(
+            name="switch.coffee_machine",
+            members=["switch.coffee_machine"],
+            area="Kitchen",
+            watts_total=1380.0,
+            watts_by_phase={"sensor.pa": 1380.0, "sensor.pb": 0.0, "sensor.pc": 0.0},
+            watts_var=100.0,
+            transition_count=2,
+        )]
+        merged, _ = _model_mod.apply_incremental_warm_start(
+            new_quiet, [], prev_model,
+            states_by_id={"switch.coffee_machine": {"entity_id": "switch.coffee_machine"}},
+            phase_sensors=["sensor.pa", "sensor.pb", "sensor.pc"],
+        )
+        self.assertTrue(merged[0].thermostatic)
+        self.assertAlmostEqual(merged[0].watts_total, 350.0, delta=1.0)
+        self.assertEqual(merged[0].peak_watts, 1400.0)
+
 
 if __name__ == "__main__":
     unittest.main()

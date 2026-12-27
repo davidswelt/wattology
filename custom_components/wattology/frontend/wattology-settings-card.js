@@ -884,7 +884,14 @@ class WattologySettingsCard extends HTMLElement {
                         return `
                           <div class="dev-row">
                             <div style="min-width:0;flex:1">
-                              <div class="dev-name">${this._esc(item.name)}</div>
+                              <div class="dev-name">
+                                ${this._esc(item.name)}
+                                ${
+                                  item.thermostatic
+                                    ? `<span style="display:inline-block;font-size:11px;font-weight:500;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,.15);color:var(--warning-color,#b45309);margin-left:6px;vertical-align:middle" title="Detected as a thermostatically cycling load (heats on turn-ON, then cycles ON/OFF while the switch stays ON)">Thermostatic</span>`
+                                    : ""
+                                }
+                              </div>
                               ${
                                 item.subtext
                                   ? `<div class="dev-sub" style="margin-top:2px;line-height:1.4;${item.subtext.includes(".") && !item.subtext.includes(",") ? "font-family:monospace;font-size:11px" : ""}">${this._esc(item.subtext)}</div>`
@@ -895,21 +902,21 @@ class WattologySettingsCard extends HTMLElement {
                                   item.inferred > 0
                                     ? item.ci95 != null && item.ci95 > 0
                                       ? item.inferred < item.ci95
-                                        ? `Inferred: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
-                                        : `Inferred: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
-                                      : `Inferred: ${Math.round(item.inferred)} W`
+                                        ? `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
+                                        : `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
+                                      : `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} W`
                                     : "Not yet observed"
                                 }
                                 ${
                                   item.thermostatic && item.peak_watts
-                                    ? ` · <span title="Thermostatic / cycling load averaged over ON duration">Thermostatic avg (~${Math.round(item.peak_watts)} W peak)</span>`
+                                    ? ` · <span title="Peak heating power observed at turn-ON and estimated average duty cycle">Peak: ~${Math.round(item.peak_watts)} W${item.duty_cycle ? ` (${Math.round(item.duty_cycle * 100)}% duty)` : ""}</span>`
                                     : ""
                                 }
                                 ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
                               </div>
                             </div>
                             <div class="dev-ctrl">
-                              <div class="input-box w-input ${isClamped ? "clamped" : ""}">
+                              <div class="input-box w-input ${isClamped ? "clamped" : ""}" title="${item.thermostatic ? "Override effective average wattage used for energy and live estimates (leave blank for auto)" : "Override inferred wattage (leave blank for auto)"}">
                                 <input type="number" min="0" max="20000" step="1"
                                   placeholder="Auto"
                                   value="${isClamped ? ov : ""}"

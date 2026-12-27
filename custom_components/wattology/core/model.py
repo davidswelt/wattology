@@ -1900,34 +1900,73 @@ def _refine_thermostatic_loads(
 
     has_all_phases = len(p_weights) == len(present_phases) and len(present_phases) > 0
 
-    # Process highest-wattage candidates first so multiple thermostatic loads
-    # benefit sequentially from refined residuals.
-    cand_order: list[tuple[float, int]] = []
+    # Gather all non-light, non-dimmable binary candidates with >= min_transitions_each
+    # ON and OFF transitions. Evaluate even when Stage 1 `w_tot_j` collapsed toward 0 W
+    # (which happens if Tukey IRLS locked onto quiet 0 W idle turn-OFFs instead of
+    # noisier +1,400 W boiler turn-ONs!).
+    cand_order: list[tuple[float, int, np.ndarray, np.ndarray]] = []
     for j, grp in enumerate(groups):
         if grp.brightness_members or grp.unrecorded_brightness:
             continue
         if grp.members and all(str(m).startswith("light.") for m in grp.members):
+            continue
+        on_mask = dX_m[:, j] >= 0.85
+        off_mask = dX_m[:, j] <= -0.85
+        if int(np.sum(on_mask)) < min_transitions_each or int(np.sum(off_mask)) < min_transitions_each:
             continue
         w_tot_j = (
             sum(float(p_weights[ps][j + 1]) for ps in present_phases)
             if has_all_phases
             else float(w_tot_m[j + 1])
         )
-        if w_tot_j >= min_peak_watts:
-            cand_order.append((w_tot_j, j))
+        # Quick turn-ON magnitude estimate on total residual so collapsed-to-zero
+        # thermostatic heaters are still included and sorted by true heating power.
+        est_on_tot = 0.0
+        if len(dtot_res) == len(dX_m):
+            w_t_vec = w_tot_m[1:]
+            d_other_t = (dX_m @ w_t_vec) - (dX_m[:, j] * float(w_t_vec[j]))
+            est_on_tot = float(np.median((dtot_res[on_mask] - d_other_t[on_mask]) / np.maximum(dX_m[on_mask, j], 0.85)))
+        score_w = max(w_tot_j, est_on_tot)
+        if score_w >= min_peak_watts:
+            cand_order.append((score_w, j, on_mask, off_mask))
     cand_order.sort(key=lambda kv: -kv[0])
 
     thermo_info: dict[int, dict[str, Any]] = {}
     any_updated = False
 
-    for w_delta_tot, j in cand_order:
-        # Pick the cleanest residual channel: dominant phase if >= 85% single-phase, else total.
+    for _score_w, j, on_mask, off_mask in cand_order:
+        w_delta_tot = (
+            sum(float(p_weights[ps][j + 1]) for ps in present_phases)
+            if has_all_phases
+            else float(w_tot_m[j + 1])
+        )
+        stage1_collapsed = w_delta_tot < min_peak_watts
+
+        # Pick the cleanest residual channel: dominant phase if single-phase, else total.
         use_phase: str | None = None
+        med_on_by_phase: dict[str, float] = {}
+        pos_on_sum = 0.0
         if has_all_phases:
-            top_ps = max(present_phases, key=lambda ps: float(p_weights[ps][j + 1]))
-            top_w = float(p_weights[top_ps][j + 1])
-            if top_w >= 0.85 * w_delta_tot and top_ps in yp_resid_map and top_ps in dph_resid_map:
-                use_phase = top_ps
+            if not stage1_collapsed:
+                top_ps = max(present_phases, key=lambda ps: float(p_weights[ps][j + 1]))
+                top_w = float(p_weights[top_ps][j + 1])
+                if top_w >= 0.85 * w_delta_tot and top_ps in yp_resid_map and top_ps in dph_resid_map:
+                    use_phase = top_ps
+            else:
+                # Stage 1 collapsed toward 0 W: locate phase(s) from turn-ON steps directly
+                for ps in present_phases:
+                    if ps not in dph_resid_map or len(dph_resid_map[ps]) != len(dX_m):
+                        continue
+                    w_ps_vec = p_weights[ps][1:]
+                    d_oth_ps = (dX_m @ w_ps_vec) - (dX_m[:, j] * float(w_ps_vec[j]))
+                    steps_ps = (dph_resid_map[ps][on_mask] - d_oth_ps[on_mask]) / np.maximum(dX_m[on_mask, j], 0.85)
+                    med_on_by_phase[ps] = float(np.median(steps_ps))
+                pos_on_sum = sum(max(0.0, v) for v in med_on_by_phase.values())
+                if pos_on_sum < min_peak_watts:
+                    continue
+                top_ps = max(med_on_by_phase, key=lambda ps: med_on_by_phase[ps])
+                if med_on_by_phase[top_ps] >= 0.70 * pos_on_sum and med_on_by_phase[top_ps] >= min_peak_watts and top_ps in yp_resid_map:
+                    use_phase = top_ps
 
         if use_phase is not None:
             ch_y = yp_resid_map[use_phase]
@@ -1940,15 +1979,10 @@ def _refine_thermostatic_loads(
             ch_w = w_tot_m[1:]
             ch_w_j = float(ch_w[j])
 
-        if ch_w_j < min_peak_watts or len(ch_d) != len(dX_m):
+        if len(ch_d) != len(dX_m):
             continue
 
         # 1. Transition asymmetry check (ON step vs OFF drop on partial delta residuals)
-        on_mask = dX_m[:, j] >= 0.85
-        off_mask = dX_m[:, j] <= -0.85
-        if int(np.sum(on_mask)) < min_transitions_each or int(np.sum(off_mask)) < min_transitions_each:
-            continue
-
         d_other = (dX_m @ ch_w) - (dX_m[:, j] * ch_w_j)
         d_part = ch_d - d_other
         steps_on = d_part[on_mask] / np.maximum(dX_m[on_mask, j], 0.85)
@@ -1956,6 +1990,11 @@ def _refine_thermostatic_loads(
         med_on = float(np.median(steps_on))
         med_off = float(np.median(drops_off))
         if med_on < min_peak_watts:
+            continue
+        # Require consistent turn-ON heating steps (prevents random coincidences from
+        # triggering recovery when Stage 1 collapsed toward 0 W)
+        frac_strong_on = float(np.mean(steps_on >= max(0.50 * med_on, 0.50 * min_peak_watts)))
+        if frac_strong_on < 0.65:
             continue
         frac_idle_off = float(np.mean(drops_off < 0.45 * med_on))
         has_off_asymmetry = med_off < 0.45 * med_on and frac_idle_off >= 0.50
@@ -2056,16 +2095,42 @@ def _refine_thermostatic_loads(
 
         duty_vs_peak = max(0.03, min(0.85, duty_vs_peak))
         w_target_ch = peak_ch * duty_vs_peak
-        weight_scale = w_target_ch / max(ch_w_j, 1e-6)
 
-        # Scale phase weights and total weight to match the refined average wattage
+        # Update phase weights and total weight cleanly (safe even when Stage 1 collapsed to 0 W)
         if has_all_phases:
-            for ps in present_phases:
-                p_weights[ps][j + 1] = float(p_weights[ps][j + 1]) * weight_scale
-        w_tot_m[j + 1] = float(w_tot_m[j + 1]) * weight_scale
+            if not stage1_collapsed and w_delta_tot > 1e-6:
+                phase_share = (float(p_weights[use_phase][j + 1]) / w_delta_tot) if use_phase is not None else 1.0
+                scale_to_tot = 1.0 / max(phase_share, 0.5)
+                w_target_tot = w_target_ch * scale_to_tot
+                for ps in present_phases:
+                    share_ps = float(p_weights[ps][j + 1]) / w_delta_tot
+                    p_weights[ps][j + 1] = w_target_tot * share_ps
+            elif use_phase is not None:
+                scale_to_tot = 1.0
+                w_target_tot = w_target_ch
+                for ps in present_phases:
+                    p_weights[ps][j + 1] = w_target_tot if ps == use_phase else 0.0
+            else:
+                scale_to_tot = 1.0
+                w_target_tot = w_target_ch
+                active_on = {
+                    ps: max(0.0, med_on_by_phase.get(ps, 0.0))
+                    for ps in present_phases
+                    if med_on_by_phase.get(ps, 0.0) >= 0.15 * max(pos_on_sum, 1.0)
+                }
+                act_sum = sum(active_on.values())
+                for ps in present_phases:
+                    if act_sum > 1e-6:
+                        p_weights[ps][j + 1] = w_target_tot * (active_on.get(ps, 0.0) / act_sum)
+                    else:
+                        p_weights[ps][j + 1] = w_target_tot / len(present_phases)
+            # Keep direct total weight strictly synchronized with sum of phase weights
+            w_tot_m[j + 1] = sum(float(p_weights[ps][j + 1]) for ps in present_phases)
+        else:
+            scale_to_tot = 1.0
+            w_tot_m[j + 1] = w_target_ch
 
         # Estimate empirical uncertainty across episodes (scaled back to total watts)
-        scale_to_tot = w_delta_tot / max(ch_w_j, 1e-6)
         peak_tot = max(w_delta_tot, peak_ch * scale_to_tot)
         ep_tot = ew_arr * scale_to_tot
         w_norm = ed_arr / max(float(np.sum(ed_arr)), 1e-9)
@@ -3199,13 +3264,25 @@ def apply_incremental_warm_start(
             prev_n = max(1, int(pf.get("transition_count") or 1))
             prev_var = max(25.0, (25.0 ** 2) / prev_n)
 
-        # Process-noise inflation prevents getting stuck if a bulb/appliance is replaced
-        prior_var = max(prev_var * 1.5, (0.10 * prev_w) ** 2, 9.0)
-        obs_var = max(float(grp.watts_var or 400.0), 4.0)
-        p_prior = 1.0 / prior_var
-        p_obs = 1.0 / obs_var
-        w_merged = (p_prior * prev_w + p_obs * float(grp.watts_total)) / (p_prior + p_obs)
-        var_merged = 1.0 / (p_prior + p_obs)
+        # If this load was previously recognized as thermostatic and the new window
+        # had too few toggles (<6 transitions) to re-evaluate cycling, preserve the
+        # previous duty-cycled average instead of letting 1–2 raw peak/0 W steps corrupt it.
+        if bool(pf.get("thermostatic")) and not grp.thermostatic and int(grp.transition_count) < 6:
+            aged_var = min(1e6, prev_var * 1.15)
+            w_merged = prev_w
+            var_merged = aged_var
+            grp.thermostatic = True
+            grp.peak_watts = pf.get("peak_watts")
+            grp.duty_cycle = pf.get("duty_cycle")
+            grp.model_type = "thermostatic"
+        else:
+            # Process-noise inflation prevents getting stuck if a bulb/appliance is replaced
+            prior_var = max(prev_var * 1.5, (0.10 * prev_w) ** 2, 9.0)
+            obs_var = max(float(grp.watts_var or 400.0), 4.0)
+            p_prior = 1.0 / prior_var
+            p_obs = 1.0 / obs_var
+            w_merged = (p_prior * prev_w + p_obs * float(grp.watts_total)) / (p_prior + p_obs)
+            var_merged = 1.0 / (p_prior + p_obs)
 
         if grp.watts_by_phase and grp.watts_total > 1e-6:
             scale = w_merged / float(grp.watts_total)
