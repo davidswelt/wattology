@@ -509,35 +509,31 @@ class TestHAComponent(unittest.TestCase):
             live_ov = coord_boot.compute_live_rooms(force=True)
             self.assertAlmostEqual(live_ov["rooms"]["Unassigned"], 95.0, delta=1.0)
 
-            # 8c. ⋮ -> Reconfigure opens Meter & Model Settings directly; Reset keeps device overrides!
+            # 8c. ⋮ -> Reconfigure re-detects topology fresh, shows confirmation, keeps device overrides,
+            #     and schedules a fresh-start refit on reload!
             reconf_flow = WattologyConfigFlow()
             reconf_flow.hass = hass
             reconf_form = await reconf_flow.async_step_reconfigure()
             self.assertEqual(reconf_form["type"], "form")
             self.assertEqual(reconf_form["step_id"], "reconfigure")
             self.assertIn("3-phase", reconf_form["description_placeholders"]["topology_overview"])
-            # Reset & Re-Detect re-fills detected sensors while preserving existing device_overrides
-            reset_form = await reconf_flow.async_step_reconfigure({"reset_to_detected": True})
-            self.assertEqual(reset_form["type"], "form")
-            self.assertEqual(reset_form["step_id"], "reconfigure")
-            self.assertEqual(reconf_flow._pending_reset_opts["total_sensor"], "sensor.power_clamp_meter_power")
-            self.assertEqual(reconf_flow._pending_reset_opts["device_overrides"]["light.kitchen_main"], 95.0)
-            self.assertEqual(reconf_flow._pending_reset_opts["device_overrides"]["light.living_lamp"], 140.0)
-            # Saving Reconfigure preserves overrides too
+            self.assertEqual(reconf_flow._detected_setup["total"], "sensor.power_clamp_meter_power")
+            # Saving Reconfigure preserves overrides and flags _pending_fresh_refit for reload
             reconf_done = await reconf_flow.async_step_reconfigure(
                 {
                     "total_sensor": "sensor.power_clamp_meter_power",
                     "phase_sensors": ["sensor.power_clamp_meter_power_a"],
+                    "metered_sensors": [],
                     "domains": ["light", "switch"],
-                    "hours": 240.0,
                     "kwh_rate": 0.25,
-                    "reset_to_detected": False,
                 }
             )
             self.assertEqual(reconf_done["type"], "abort")
             self.assertEqual(reconf_done["reason"], "reconfigure_successful")
             self.assertEqual(entry.options["device_overrides"]["light.kitchen_main"], 95.0)
+            self.assertEqual(entry.options["device_overrides"]["light.living_lamp"], 140.0)
             self.assertEqual(entry.options["kwh_rate"], 0.25)
+            self.assertEqual(hass.data["wattology"].pop("_pending_fresh_refit", None), entry.entry_id)
 
             # Clearing one override by leaving it blank removes only that device
             opt_flow2 = WattologyOptionsFlow()
@@ -1478,17 +1474,21 @@ class TestHAComponent(unittest.TestCase):
         prev_ws = sys.modules.get("homeassistant.components.websocket_api")
         sys.modules["homeassistant.components.websocket_api"] = ws_stub
 
-        refit_tasks: list[Any] = []
+        refit_tasks: list[tuple[str, str, Any]] = []
 
         class _StubCoord:
-            model = None
+            model: dict[str, Any] | None = None
             status = "ready"
 
             def create_background_task(self, coro: Any, name: str) -> Any:
-                refit_tasks.append((name, coro))
+                kind = "fresh" if getattr(coro, "__name__", "") == "async_request_fresh_refresh" else "warm"
+                refit_tasks.append((name, kind, coro))
                 return coro
 
             async def async_request_refresh(self) -> None:
+                pass
+
+            async def async_request_fresh_refresh(self) -> None:
                 pass
 
             def _refresh_live_subscription(self) -> None:
@@ -1520,12 +1520,13 @@ class TestHAComponent(unittest.TestCase):
                 data={},
                 options={CONF_DEVICE_OVERRIDES: {"light.a": 42.0}},
             )
+            coord = _StubCoord()
             hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
-            hass.data[DOMAIN] = {entry.entry_id: _StubCoord()}
+            hass.data[DOMAIN] = {entry.entry_id: coord}
             ws_mod.async_register_websocket_commands(hass)
 
             conn = _FakeConn()
-            # 1. Saving a new total_sensor triggers a background refit
+            # 1. Saving a new total_sensor triggers a fresh-start background refit
             asyncio.run(handlers["ws_save_topology"](hass, conn, {
                 "id": 1,
                 "total_sensor": "sensor.new_meter",
@@ -1537,7 +1538,44 @@ class TestHAComponent(unittest.TestCase):
             }))
             self.assertTrue(conn.results[-1]["refit_started"])
             self.assertEqual(len(refit_tasks), 1)
-            refit_tasks[-1][1].close()
+            self.assertEqual(refit_tasks[-1][1], "fresh")
+            refit_tasks[-1][2].close()
+            refit_tasks.clear()
+
+            # 1b. Tweaking metered_sensors/domains while keeping the same total_sensor triggers
+            #     an incremental warm-start refit (preserving rarely-used devices)
+            asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                "id": 11,
+                "total_sensor": "sensor.new_meter",
+                "phase_sensors": [],
+                "circuit_sensors": {},
+                "metered_sensors": ["sensor.fridge_plug"],
+                "domains": ["light", "switch"],
+                "kwh_rate": 0.25,
+            }))
+            self.assertTrue(conn.results[-1]["refit_started"])
+            self.assertEqual(len(refit_tasks), 1)
+            self.assertEqual(refit_tasks[-1][1], "warm")
+            refit_tasks[-1][2].close()
+            refit_tasks.clear()
+
+            # 1c. When existing option is "auto" and model learned sensor.new_meter, saving
+            #     sensor.new_meter with a new metered plug is STILL a warm-start (total didn't change)
+            entry.options[CONF_TOTAL_SENSOR] = "auto"
+            coord.model = {"total_sensor": "sensor.new_meter"}
+            asyncio.run(handlers["ws_save_topology"](hass, conn, {
+                "id": 12,
+                "total_sensor": "sensor.new_meter",
+                "phase_sensors": [],
+                "circuit_sensors": {},
+                "metered_sensors": ["sensor.fridge_plug", "sensor.washer_plug"],
+                "domains": ["light", "switch"],
+                "kwh_rate": 0.25,
+            }))
+            self.assertTrue(conn.results[-1]["refit_started"])
+            self.assertEqual(len(refit_tasks), 1)
+            self.assertEqual(refit_tasks[-1][1], "warm")
+            refit_tasks[-1][2].close()
             refit_tasks.clear()
 
             # 2. Saving tariff-only change does NOT trigger a refit
@@ -1546,8 +1584,8 @@ class TestHAComponent(unittest.TestCase):
                 "total_sensor": "sensor.new_meter",
                 "phase_sensors": [],
                 "circuit_sensors": {},
-                "metered_sensors": [],
-                "domains": ["light"],
+                "metered_sensors": ["sensor.fridge_plug", "sensor.washer_plug"],
+                "domains": ["light", "switch"],
                 "kwh_rate": 0.30,
             }))
             self.assertFalse(conn.results[-1]["refit_started"])
@@ -1558,21 +1596,24 @@ class TestHAComponent(unittest.TestCase):
                 "topology": "single",
                 "total_sensor": "sensor.detected_meter",
                 "phase_sensors": [],
+                "_detected_metered": ["sensor.detected_plug"],
             })
             with patch.object(ws_mod, "_async_detect_topology_with_history", mock_hist_topo):
                 asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 3, "apply": False}))
                 self.assertEqual(mock_hist_topo.await_count, 1)
                 self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "sensor.new_meter")
                 self.assertEqual(conn.results[-1]["detected"]["total_sensor"], "sensor.detected_meter")
+                self.assertEqual(conn.results[-1]["detected"]["metered_sensors"], ["sensor.detected_plug"])
                 self.assertFalse(conn.results[-1]["refit_started"])
 
-                # 4. Reset with apply=True resets options to "auto" (preserving overrides) and triggers refit
+                # 4. Reset with apply=True resets options to "auto" (preserving overrides) and triggers fresh refit
                 asyncio.run(handlers["ws_reset_topology"](hass, conn, {"id": 4, "apply": True}))
                 self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
                 self.assertEqual(entry.options[CONF_DEVICE_OVERRIDES], {"light.a": 42.0})
                 self.assertTrue(conn.results[-1]["refit_started"])
                 self.assertEqual(len(refit_tasks), 1)
-                refit_tasks[-1][1].close()
+                self.assertEqual(refit_tasks[-1][1], "fresh")
+                refit_tasks[-1][2].close()
         finally:
             if prev_ws is None:
                 sys.modules.pop("homeassistant.components.websocket_api", None)
@@ -1664,7 +1705,9 @@ class TestHAComponent(unittest.TestCase):
         opt_res = asyncio.run(opt_flow.async_step_init(None))
         self.assertEqual(opt_res["type"], "form")
 
-        # 3. Reconfigure uses suggested_value (not default) for total_sensor and 0.0001 tariff step
+        # 3. Reconfigure re-detects topology fresh on open, uses suggested_value (not default)
+        #    for total_sensor and 0.0001 tariff step, and preserves device overrides while clearing
+        #    stale circuits/metered on submit.
         flow = cf_mod.WattologyConfigFlow()
         flow.hass = hass
         flow._get_reconfigure_entry = lambda: entry  # type: ignore[attr-defined]
@@ -1675,7 +1718,15 @@ class TestHAComponent(unittest.TestCase):
             opt_calls.append((k, default, description))
             return orig_optional(k, default=default, description=description)
 
-        with patch.object(cf_mod.vol, "Optional", side_effect=_spy_optional):
+        mock_topo_single = AsyncMock(return_value={
+            "topology": "single",
+            "description": "Single whole-house meter",
+            "total_sensor": "sensor.grid_total",
+            "phase_sensors": [],
+            "_detected_metered": [],
+        })
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_topo_single), \
+             patch.object(cf_mod.vol, "Optional", side_effect=_spy_optional):
             form = asyncio.run(flow.async_step_reconfigure(None))
         total_calls = [c for c in opt_calls if c[0] == CONF_TOTAL_SENSOR]
         self.assertEqual(len(total_calls), 1)
@@ -1684,9 +1735,11 @@ class TestHAComponent(unittest.TestCase):
         kwh_selector = form["data_schema"][CONF_KWH_RATE]
         self.assertAlmostEqual(kwh_selector["step"], 0.0001, places=6)
 
-        # 4. Reset to detected uses extract_circuit_phase_map, strips virtual total, and clears stale circuits/metered
-        mock_topo = AsyncMock(return_value={
+        # 4. Hybrid detected topology during Reconfigure extracts circuits via extract_circuit_phase_map,
+        #    strips virtual total, replaces stale metered/circuits, preserves overrides, and flags fresh refit.
+        mock_topo_hybrid = AsyncMock(return_value={
             "topology": "hybrid",
+            "description": "Hybrid phases + circuits",
             "total_sensor": "virtual:sum_of_phases",
             "phase_sensors": ["sensor.circuit_hvac", "virtual:unmonitored_A", "sensor.phase_b"],
             "parent_phase_sensors": ["sensor.phase_a", "sensor.phase_b"],
@@ -1697,23 +1750,29 @@ class TestHAComponent(unittest.TestCase):
                     "subtract": {"sensor.circuit_hvac": 1.0},
                 }
             },
+            "_detected_metered": [],
         })
-        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_topo):
-            asyncio.run(flow.async_step_reconfigure({"reset_to_detected": True}))
-            self.assertEqual(flow._pending_reset_opts[CONF_TOTAL_SENSOR], "auto")
-            self.assertEqual(flow._pending_reset_opts[CONF_PHASE_SENSORS], ["sensor.phase_a", "sensor.phase_b"])
-            self.assertEqual(flow._pending_reset_opts.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
-            self.assertNotIn(CONF_METERED_SENSORS, flow._pending_reset_opts)
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_topo_hybrid):
+            form2 = asyncio.run(flow.async_step_reconfigure(None))
+            self.assertEqual(form2["type"], "form")
+            self.assertEqual(flow._detected_setup["total"], "")
+            self.assertEqual(flow._detected_setup["phases"], ["sensor.phase_a", "sensor.phase_b"])
+            self.assertEqual(flow._detected_setup["circuits"], {"sensor.circuit_hvac": ["sensor.phase_a"]})
+            self.assertEqual(flow._detected_setup["metered"], [])
 
-            # Submitting after reset persists the reset (clears stale metered_sensors & updates circuits)
-            asyncio.run(flow.async_step_reconfigure({
+            # Submitting confirms detected hybrid topology (replaces stale metered_sensors & updates circuits)
+            res = asyncio.run(flow.async_step_reconfigure({
                 CONF_PHASE_SENSORS: ["sensor.phase_a", "sensor.phase_b"],
+                CONF_METERED_SENSORS: [],
                 CONF_DOMAINS: ["light"],
                 CONF_KWH_RATE: 0.25,
             }))
+            self.assertEqual(res["type"], "abort")
             self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
-            self.assertNotIn(CONF_METERED_SENSORS, entry.options)
+            self.assertEqual(entry.options[CONF_METERED_SENSORS], [])
             self.assertEqual(entry.options.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
+            self.assertEqual(entry.options[CONF_DEVICE_OVERRIDES]["light.ok"], 25.0)
+            self.assertEqual(hass.data[cf_mod.DOMAIN].get("_pending_fresh_refit"), entry.entry_id)
 
     def test_non_ascii_area_slugs_unique_and_switch_no_poll(self) -> None:
         _install_ha_stubs()
@@ -1809,8 +1868,12 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(cfg_clamp.dimmer_gamma, float(DEFAULT_DIMMER_GAMMA))
 
         # 2. Reconfigure submission with CONF_KWH_RATE=None or cleared total_sensor
-        #    also preserves existing circuit/metered options when NOT resetting!
-        from custom_components.wattology.const import CONF_CIRCUIT_SENSORS, CONF_METERED_SENSORS
+        #    falls back safely and starts fresh (clears stale circuits/metered, keeps overrides).
+        from custom_components.wattology.const import (
+            CONF_CIRCUIT_SENSORS,
+            CONF_DEVICE_OVERRIDES,
+            CONF_METERED_SENSORS,
+        )
 
         entry_reconf = types.SimpleNamespace(
             entry_id="test_reconf_none_rate",
@@ -1819,6 +1882,7 @@ class TestHAComponent(unittest.TestCase):
                 CONF_TOTAL_SENSOR: "sensor.old_tot",
                 CONF_CIRCUIT_SENSORS: {"sensor.c1": ["sensor.p1"]},
                 CONF_METERED_SENSORS: ["sensor.plug1"],
+                CONF_DEVICE_OVERRIDES: {"light.desk": 18.0},
                 CONF_KWH_RATE: 0.22,
             },
         )
@@ -1828,13 +1892,15 @@ class TestHAComponent(unittest.TestCase):
         asyncio.run(flow.async_step_reconfigure({
             CONF_TOTAL_SENSOR: "",
             CONF_PHASE_SENSORS: [],
+            CONF_METERED_SENSORS: [],
             CONF_DOMAINS: ["light"],
             CONF_KWH_RATE: None,
         }))
         self.assertEqual(entry_reconf.options[CONF_TOTAL_SENSOR], "auto")
         self.assertEqual(entry_reconf.options[CONF_KWH_RATE], 0.0)
-        self.assertEqual(entry_reconf.options[CONF_CIRCUIT_SENSORS], {"sensor.c1": ["sensor.p1"]})
-        self.assertEqual(entry_reconf.options[CONF_METERED_SENSORS], ["sensor.plug1"])
+        self.assertNotIn(CONF_CIRCUIT_SENSORS, entry_reconf.options)
+        self.assertEqual(entry_reconf.options[CONF_METERED_SENSORS], [])
+        self.assertEqual(entry_reconf.options[CONF_DEVICE_OVERRIDES], {"light.desk": 18.0})
 
     def test_coordinator_single_batch_ai_group_naming_cache_and_fallback(self) -> None:
         """Coordinator queries ai_task ONCE for all >=4-member groups, caches results in
@@ -2236,6 +2302,130 @@ class TestHAComponent(unittest.TestCase):
             self.assertIn("title", rr)
             self.assertIn("fix_flow", rr)
             self.assertNotIn("description", rr)
+
+    def test_fresh_start_refit_coordinator_and_setup_entry_reload(self) -> None:
+        """Coordinator.async_request_fresh_refresh sets cfg.fresh_start=True and skips
+        prior model_snapshot (restoring the flag if the fit errors), and async_setup_entry
+        honors `_pending_fresh_refit` even when a saved model already exists."""
+        from unittest.mock import AsyncMock, patch
+
+        _install_ha_stubs()
+        import custom_components.wattology as init_mod
+        import custom_components.wattology.coordinator as coord_mod
+        from custom_components.wattology.const import DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="fresh_entry_1", data={}, options={})
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.old_meter",
+            "baseline_total": 100.0,
+            "features": [{"name": "light.rare", "members": ["light.rare"], "watts_total": 75.0}],
+        }
+
+        seen_calls: list[tuple[bool, Any]] = []
+        fail_next = {"flag": False}
+
+        class _FakeEstimator:
+            def __init__(self, ha: Any, store: Any, log_cb: Any = None) -> None:
+                self._store = store
+
+            def fit(self, cfg: Any) -> dict[str, Any]:
+                seen_calls.append((bool(cfg.fresh_start), self._store.load()))
+                if fail_next["flag"]:
+                    raise RuntimeError("transient recorder error")
+                return {
+                    "total_sensor": "sensor.new_meter",
+                    "baseline_total": 120.0,
+                    "features": [],
+                    "fit": {},
+                    "meter_topology": {"topology": "single"},
+                }
+
+        async def _run_sync_inline(fn: Any, *_args: Any) -> Any:
+            return fn()
+
+        coord._async_run_recorder_job = _run_sync_inline  # type: ignore[method-assign]
+
+        with patch.object(coord_mod, "PowerEstimator", _FakeEstimator):
+            # 1. Failed fresh refresh keeps _next_fit_fresh_start armed for retry
+            fail_next["flag"] = True
+            asyncio.run(coord.async_request_fresh_refresh())
+            self.assertEqual(len(seen_calls), 1)
+            self.assertTrue(seen_calls[-1][0])
+            self.assertIsNone(seen_calls[-1][1])
+            self.assertTrue(coord._next_fit_fresh_start)
+
+            # 2. Retry succeeds with fresh_start=True and clears the one-shot flag
+            fail_next["flag"] = False
+            asyncio.run(coord.async_request_refresh())
+            self.assertEqual(len(seen_calls), 2)
+            self.assertTrue(seen_calls[-1][0])
+            self.assertIsNone(seen_calls[-1][1])
+            self.assertFalse(coord._next_fit_fresh_start)
+
+            # 3. Subsequent normal refresh uses incremental warm-start (fresh_start=False + prior model)
+            asyncio.run(coord.async_request_refresh())
+            self.assertEqual(len(seen_calls), 3)
+            self.assertFalse(seen_calls[-1][0])
+            self.assertIsNotNone(seen_calls[-1][1])
+            self.assertEqual(seen_calls[-1][1]["total_sensor"], "sensor.new_meter")
+
+        # 4. async_setup_entry triggers async_request_fresh_refresh when _pending_fresh_refit
+        #    matches entry_id, even when a persisted model was loaded (has_saved=True).
+        import custom_components.wattology.dashboard as dash_mod
+        import custom_components.wattology.repairs as repairs_mod
+        import custom_components.wattology.websocket_api as ws_mod
+
+        scheduled: list[tuple[str, str]] = []
+
+        class _SetupCoord:
+            def __init__(self, _h: Any, _e: Any) -> None:
+                self.model = {"total_sensor": "sensor.old_meter"}
+
+            async def async_load_persisted(self) -> bool:
+                return True
+
+            async def async_request_refresh(self) -> None:
+                pass
+
+            async def async_request_fresh_refresh(self) -> None:
+                pass
+
+            async def async_shutdown_listeners(self) -> None:
+                pass
+
+            def async_add_listener(self, _cb: Any) -> Any:
+                return lambda: None
+
+            def create_background_task(self, coro: Any, name: str) -> Any:
+                scheduled.append((name, getattr(coro, "__name__", "")))
+                coro.close()
+                return None
+
+        hass2 = _FakeHass([])
+        hass2.is_running = True
+        hass2.data[DOMAIN] = {"_pending_fresh_refit": "reconf_reload_1"}
+        hass2.config_entries = types.SimpleNamespace(
+            async_forward_entry_setups=AsyncMock(return_value=True),
+        )
+        entry2 = types.SimpleNamespace(
+            entry_id="reconf_reload_1",
+            data={},
+            options={},
+            add_update_listener=lambda _cb: (lambda: None),
+            async_on_unload=lambda _cb: None,
+        )
+        with patch.object(coord_mod, "WattologyCoordinator", _SetupCoord), \
+             patch.object(ws_mod, "async_register_websocket_commands", lambda _h: None), \
+             patch.object(dash_mod, "async_register_settings_card_frontend", AsyncMock()), \
+             patch.object(dash_mod, "async_ensure_wattology_dashboard", AsyncMock(return_value=True)), \
+             patch.object(repairs_mod, "async_clear_restart_required_issue", lambda _h: None):
+            ok = asyncio.run(init_mod.async_setup_entry(hass2, entry2))
+        self.assertTrue(ok)
+        self.assertNotIn("_pending_fresh_refit", hass2.data[DOMAIN])
+        self.assertIn((f"{DOMAIN}_reconfigure_fit", "async_request_fresh_refresh"), scheduled)
 
 
 if __name__ == "__main__":

@@ -363,14 +363,28 @@ def async_register_websocket_commands(hass: Any) -> None:
             CONF_DOMAINS,
         )
         topology_changed = any(existing.get(k) != merged.get(k) for k in model_keys)
+        prev_raw_total = str(existing.get(CONF_TOTAL_SENSOR) or "auto").strip()
+        model_total = str(
+            ((getattr(coord, "model", None) or {}).get("total_sensor") if coord is not None else "") or ""
+        ).strip()
+        prev_eff_total = model_total if (prev_raw_total == "auto" and model_total) else prev_raw_total
+        if clean_total == "auto":
+            total_changed = prev_raw_total != "auto"
+        else:
+            total_changed = prev_eff_total != clean_total
         _apply_options_update(hass, entry, coord, merged)
 
         refit_started = False
         if topology_changed and coord is not None:
+            # Use fresh_start=True when total_sensor changed (old priors were fitted on a
+            # different meter), while keeping incremental Kalman warm-start when only phases,
+            # circuits, metered devices, or domains changed so rarely-used loads are preserved.
+            use_fresh = total_changed and hasattr(coord, "async_request_fresh_refresh")
+            coro = coord.async_request_fresh_refresh() if use_fresh else coord.async_request_refresh()
             if hasattr(coord, "create_background_task"):
-                coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_topology_refit")
+                coord.create_background_task(coro, f"{DOMAIN}_topology_refit")
             else:
-                hass.async_create_task(coord.async_request_refresh())
+                hass.async_create_task(coro)
             refit_started = True
 
         payload = build_settings_payload(hass)
@@ -404,12 +418,15 @@ def async_register_websocket_commands(hass: Any) -> None:
             if detected_total.startswith("virtual:"):
                 detected_total = ""
             detected_phases, detected_circuits = extract_circuit_phase_map(topo)
-            detected_metered = discover_metered_power_sensors(
-                snap["states"],
-                detected_total,
-                detected_phases + list(detected_circuits.keys()),
-                device_map=snap["device_map"],
-            )
+            if "_detected_metered" in topo:
+                detected_metered = _parse_sensor_list(topo.get("_detected_metered"))
+            else:
+                detected_metered = discover_metered_power_sensors(
+                    snap["states"],
+                    detected_total,
+                    detected_phases + list(detected_circuits.keys()),
+                    device_map=snap["device_map"],
+                )
         except Exception as exc:
             _LOGGER.debug("History-verified topology detection during reset fell back to auto: %s", exc)
 
@@ -424,10 +441,15 @@ def async_register_websocket_commands(hass: Any) -> None:
             }
             _apply_options_update(hass, entry, coord, merged)
             if coord is not None:
+                coro = (
+                    coord.async_request_fresh_refresh()
+                    if hasattr(coord, "async_request_fresh_refresh")
+                    else coord.async_request_refresh()
+                )
                 if hasattr(coord, "create_background_task"):
-                    coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_reset_refit")
+                    coord.create_background_task(coro, f"{DOMAIN}_reset_refit")
                 else:
-                    hass.async_create_task(coord.async_request_refresh())
+                    hass.async_create_task(coro)
                 refit_started = True
 
         payload = build_settings_payload(hass)

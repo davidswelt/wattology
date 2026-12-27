@@ -115,6 +115,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.show_ac_phases: bool = False
         self._shutdown: bool = False
         self._fit_lock: asyncio.Lock = asyncio.Lock()
+        self._next_fit_fresh_start: bool = False
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -389,6 +390,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if callable(parent_shutdown):
             await parent_shutdown()
 
+    async def async_request_fresh_refresh(self) -> None:
+        """Trigger a background refit from scratch (`fresh_start=True`, skipping Kalman warm-start)."""
+        self._next_fit_fresh_start = True
+        await self.async_request_refresh()
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Run a serialized, non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
         async with self._fit_lock:
@@ -400,7 +406,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             snapshot = snapshot_ha_context(self.hass)
             cfg = self.build_fit_config()
-            model_snapshot = copy.deepcopy(self.model) if isinstance(self.model, dict) else None
+            is_fresh = self._next_fit_fresh_start
+            if is_fresh:
+                cfg.fresh_start = True
+                self._next_fit_fresh_start = False
+            model_snapshot = None if cfg.fresh_start else (
+                copy.deepcopy(self.model) if isinstance(self.model, dict) else None
+            )
 
             def _fit_sync() -> dict[str, Any]:
                 ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
@@ -411,9 +423,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 new_model = await self._async_run_recorder_job(_fit_sync)
             except asyncio.CancelledError:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 self.status = "ready" if self.model is not None else prev_status
                 raise
             except ValueError as exc:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 if self._shutdown:
                     return self._build_payload()
                 # Cold-start or sparse history: keep existing model (if any) and auto-retry later
@@ -424,6 +440,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.info("Wattology waiting for more history: %s", exc)
                 return self._build_payload()
             except Exception as exc:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 if self._shutdown:
                     return self._build_payload()
                 self.last_error = str(exc)
