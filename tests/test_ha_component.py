@@ -1484,8 +1484,16 @@ class TestHAComponent(unittest.TestCase):
         from custom_components.wattology import websocket_api as ws_mod
 
         handlers: dict[str, Any] = {}
+        schemas: dict[str, Any] = {}
         ws_stub = types.ModuleType("homeassistant.components.websocket_api")
-        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+
+        def _capture_ws_cmd(schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                schemas[fn.__name__] = schema
+                return fn
+            return _dec
+
+        ws_stub.websocket_command = _capture_ws_cmd
         ws_stub.require_admin = lambda fn: fn
         ws_stub.async_response = lambda fn: fn
         ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
@@ -2506,8 +2514,16 @@ class TestHAComponent(unittest.TestCase):
         # 2. WebSocket integration: stale warnings suppressed when options differ from model,
         #    and ws_save_topology / ws_validate_topology / ws_reset_topology update immediately
         handlers: dict[str, Any] = {}
+        schemas: dict[str, Any] = {}
         ws_stub = types.ModuleType("homeassistant.components.websocket_api")
-        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+
+        def _capture_ws_cmd(schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                schemas[fn.__name__] = schema
+                return fn
+            return _dec
+
+        ws_stub.websocket_command = _capture_ws_cmd
         ws_stub.require_admin = lambda fn: fn
         ws_stub.async_response = lambda fn: fn
         ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
@@ -2750,8 +2766,16 @@ class TestHAComponent(unittest.TestCase):
 
         # 4. End-to-end Coordinator + virtual BinarySensor + Room discovery + WS CRUD + Live Capture
         handlers: dict[str, Any] = {}
+        schemas: dict[str, Any] = {}
         ws_stub = types.ModuleType("homeassistant.components.websocket_api")
-        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+
+        def _capture_ws_cmd(schema: Any) -> Any:
+            def _dec(fn: Any) -> Any:
+                schemas[fn.__name__] = schema
+                return fn
+            return _dec
+
+        ws_stub.websocket_command = _capture_ws_cmd
         ws_stub.require_admin = lambda fn: fn
         ws_stub.async_response = lambda fn: fn
         ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
@@ -2823,15 +2847,32 @@ class TestHAComponent(unittest.TestCase):
             agg_tot = sensor_mod.AggregatePowerSensor(coord, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power")
             self.assertEqual(len(agg_tot.extra_state_attributes["hypothesized_dark_loads"]), 1)
 
-            # 4c. Save dark load via WS -> creates virtual binary_sensor, attributes room & Top Consumers!
+            # 4c. Save dark load via WS -> schema must NOT collide with HA's integer WS message `id`!
+            save_schema = schemas["ws_save_dark_load"]
+            self.assertFalse(
+                any(getattr(k, "schema", k) == "id" for k in save_schema.keys()),
+                "ws_save_dark_load must use `dark_load_id`, never HA's reserved integer `id`",
+            )
             asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
-                "id": 3,
+                "id": 110,
                 "name": "Dishwasher",
                 "area": "Laundry",
                 "watts_total": 2100.0,
                 "watts_by_phase": {"sensor.pb": 2100.0},
                 "phases": ["sensor.pb"],
                 "dismiss_sig": hyp_sig,
+            }))
+            self.assertEqual(len(entry.options[CONF_DARK_LOADS]), 1)
+            self.assertEqual(entry.options[CONF_DARK_LOADS][0]["id"], "dishwasher")
+            # Editing existing dark load passes `dark_load_id` cleanly
+            asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
+                "id": 111,
+                "dark_load_id": "dishwasher",
+                "name": "Dishwasher",
+                "area": "Laundry",
+                "watts_total": 2100.0,
+                "watts_by_phase": {"sensor.pb": 2100.0},
+                "phases": ["sensor.pb"],
             }))
             self.assertEqual(len(entry.options[CONF_DARK_LOADS]), 1)
             self.assertEqual(len(added_bs), 1)

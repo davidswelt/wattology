@@ -634,7 +634,7 @@ def async_register_websocket_commands(hass: Any) -> None:
     @websocket_api.websocket_command(
         {
             vol.Required("type"): "wattology/save_dark_load",
-            vol.Optional("id"): str,
+            vol.Optional("dark_load_id"): str,
             vol.Required("name"): str,
             vol.Optional("area", default="Unassigned"): str,
             vol.Optional("watts_total", default=0.0): vol.Coerce(float),
@@ -652,7 +652,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
-        edit_id = str(msg.get("id") or "").strip()
+        edit_id = str(msg.get("dark_load_id") or "").strip()
         other_ids = {d["id"] for d in cur_list if d["id"] != edit_id}
         norm = normalize_dark_load(
             {

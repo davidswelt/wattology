@@ -431,7 +431,7 @@ class WattologySettingsCard extends HTMLElement {
         phases: Array.isArray(dr.phases) ? dr.phases : [],
         watts_by_phase: dr.watts_by_phase && Object.keys(dr.watts_by_phase).length ? dr.watts_by_phase : {},
       };
-      if (dr.id) payload.id = dr.id;
+      if (dr.id) payload.dark_load_id = dr.id;
       if (dr.dismiss_sig) payload.dismiss_sig = dr.dismiss_sig;
       const res = await this._hass.callWS(payload);
       this._data = res;
