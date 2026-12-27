@@ -963,6 +963,41 @@ class TestPowerTopology(unittest.TestCase):
         self.assertNotIn("sensor.vue_peak_month", topo["phase_sensors"])
         self.assertNotIn("sensor.battery_net_power", topo["phase_sensors"])
 
+    def test_solcast_and_forecast_power_sensors_excluded_from_discovery(self) -> None:
+        """Solcast and forecast/predicted power sensors (device_class: power) must be excluded
+        from both topology candidates and metered consumers."""
+        states = [
+            {
+                "entity_id": "sensor.solcast_pv_forecast_power_now",
+                "state": "4200",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Power Now"},
+            },
+            {
+                "entity_id": "sensor.predicted_generation_w",
+                "state": "1800",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Predicted Power"},
+            },
+            {
+                "entity_id": "sensor.inverter_house_consumption",
+                "state": "650",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "House Consumption"},
+            },
+            {
+                "entity_id": "sensor.fridge_power",
+                "state": "120",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Fridge Power"},
+            },
+        ]
+        # Topology candidate discovery (total_sensor="")
+        topo_cands = pnf.discover_metered_power_sensors(states, "", [])
+        self.assertNotIn("sensor.solcast_pv_forecast_power_now", topo_cands)
+        self.assertNotIn("sensor.predicted_generation_w", topo_cands)
+        self.assertIn("sensor.inverter_house_consumption", topo_cands)
+
+        # Metered consumer discovery (total_sensor set)
+        metered = pnf.discover_metered_power_sensors(states, "sensor.inverter_house_consumption", [])
+        self.assertEqual(metered, ["sensor.fridge_power"])
+
 
 if __name__ == "__main__":
     unittest.main()

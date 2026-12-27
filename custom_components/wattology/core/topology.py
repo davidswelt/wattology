@@ -1104,6 +1104,10 @@ _NON_INSTANTANEOUS_POWER_SUBSTRINGS: tuple[str, ...] = (
     "power_limit",
     "apparent_power",
     "reactive_power",
+    # Solar / load forecasts & predictions (not live physical consumption)
+    "solcast",
+    "forecast",
+    "predicted",
 )
 
 _SUPPLIER_POWER_SUBSTRINGS: tuple[str, ...] = (
