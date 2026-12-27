@@ -2017,6 +2017,126 @@ class TestHAComponent(unittest.TestCase):
             ["ai_task.openai_gpt", "ai_task.google_gemini", "ai_task.claude_sonnet"],
         )
 
+    def test_initial_setup_topology_confirmation_edit_and_cold_start(self) -> None:
+        """Initial setup detects topology, shows editable pickers pre-populated with
+        detected total/phases/metered sensors, saves confirmed or edited choices into
+        entry.options before learning starts, and handles cold-start cleanly."""
+        from unittest.mock import AsyncMock, patch
+
+        _install_ha_stubs()
+        import custom_components.wattology.config_flow as cf_mod
+        from custom_components.wattology.const import (
+            CONF_CIRCUIT_SENSORS,
+            CONF_METERED_SENSORS,
+            CONF_PHASE_SENSORS,
+            CONF_TOTAL_SENSOR,
+        )
+
+        states = [
+            {"entity_id": "sensor.grid_total", "state": "1200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.real_inverter_load", "state": "800", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phase_a", "state": "600", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phase_b", "state": "600", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.circuit_hvac", "state": "400", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.fridge_plug", "state": "120", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.wattology_estimated_total_power", "state": "800", "attributes": {"device_class": "power", "unit_of_measurement": "W", "wattology_role": "estimated_total_power"}},
+        ]
+        hass = _FakeHass(states)
+
+        mock_hybrid_topo = AsyncMock(return_value={
+            "topology": "hybrid",
+            "description": "Hybrid panel (2 phases, 1 circuit)",
+            "total_sensor": "sensor.grid_total",
+            "phase_sensors": ["sensor.circuit_hvac", "virtual:unmonitored_A", "sensor.phase_b"],
+            "parent_phase_sensors": ["sensor.phase_a", "sensor.phase_b"],
+            "monitored_circuits": ["sensor.circuit_hvac"],
+            "virtual_phase_residuals": {
+                "virtual:unmonitored_A": {
+                    "parent": "sensor.phase_a",
+                    "subtract": {"sensor.circuit_hvac": 1.0},
+                }
+            },
+            "_detected_metered": ["sensor.real_inverter_load", "sensor.fridge_plug"],
+        })
+
+        # 1. Show form pre-populated with detected meters & confirm as-is preserves circuits
+        flow1 = cf_mod.WattologyConfigFlow()
+        flow1.hass = hass
+        opt_calls: list[tuple[Any, Any, Any]] = []
+        orig_opt = cf_mod.vol.Optional
+
+        def _spy_opt(k: Any, default: Any = None, description: Any = None) -> Any:
+            opt_calls.append((k, default, description))
+            return orig_opt(k, default=default, description=description)
+
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_hybrid_topo), patch.object(
+            cf_mod.vol, "Optional", side_effect=_spy_opt
+        ):
+            form1 = asyncio.run(flow1.async_step_user(None))
+            self.assertEqual(form1["type"], "form")
+            self.assertIn("hybrid", form1["description_placeholders"]["detected_summary"])
+            self.assertIn("sensor.circuit_hvac", form1["description_placeholders"]["detected_summary"])
+            tot_call = [c for c in opt_calls if c[0] == CONF_TOTAL_SENSOR][0]
+            self.assertIsNone(tot_call[1])
+            self.assertEqual(tot_call[2], {"suggested_value": "sensor.grid_total"})
+            ph_call = [c for c in opt_calls if c[0] == CONF_PHASE_SENSORS][0]
+            self.assertEqual(ph_call[1], ["sensor.phase_a", "sensor.phase_b"])
+            met_call = [c for c in opt_calls if c[0] == CONF_METERED_SENSORS][0]
+            self.assertEqual(met_call[1], ["sensor.real_inverter_load", "sensor.fridge_plug"])
+            # Own Wattology sensors are excluded from selectors
+            self.assertIn(
+                "sensor.wattology_estimated_total_power",
+                form1["data_schema"][CONF_TOTAL_SENSOR]["exclude_entities"],
+            )
+
+            created1 = asyncio.run(flow1.async_step_user({
+                CONF_TOTAL_SENSOR: "sensor.grid_total",
+                CONF_PHASE_SENSORS: ["sensor.phase_a", "sensor.phase_b"],
+                CONF_METERED_SENSORS: ["sensor.real_inverter_load", "sensor.fridge_plug"],
+            }))
+            self.assertEqual(created1["type"], "create_entry")
+            self.assertEqual(created1["data"], {})
+            self.assertEqual(created1["options"][CONF_TOTAL_SENSOR], "sensor.grid_total")
+            self.assertEqual(created1["options"][CONF_PHASE_SENSORS], ["sensor.phase_a", "sensor.phase_b"])
+            self.assertEqual(
+                created1["options"][CONF_CIRCUIT_SENSORS],
+                {"sensor.circuit_hvac": ["sensor.phase_a"]},
+            )
+            self.assertEqual(
+                created1["options"][CONF_METERED_SENSORS],
+                ["sensor.real_inverter_load", "sensor.fridge_plug"],
+            )
+
+        # 2. User edits total_sensor to sensor.real_inverter_load (and clears phases) before learning:
+        #    saves edited total, deduplicates it from metered_sensors, and drops stale circuit_sensors.
+        flow2 = cf_mod.WattologyConfigFlow()
+        flow2.hass = hass
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_hybrid_topo):
+            asyncio.run(flow2.async_step_user(None))
+            created2 = asyncio.run(flow2.async_step_user({
+                CONF_TOTAL_SENSOR: "sensor.real_inverter_load",
+                CONF_PHASE_SENSORS: [],
+                CONF_METERED_SENSORS: ["sensor.real_inverter_load", "sensor.fridge_plug"],
+            }))
+            self.assertEqual(created2["options"][CONF_TOTAL_SENSOR], "sensor.real_inverter_load")
+            self.assertEqual(created2["options"][CONF_PHASE_SENSORS], [])
+            self.assertEqual(created2["options"][CONF_METERED_SENSORS], ["sensor.fridge_plug"])
+            self.assertNotIn(CONF_CIRCUIT_SENSORS, created2["options"])
+
+        # 3. Cold-start (no meter detected yet) + blank submit keeps options={} (auto-detect mode)
+        flow3 = cf_mod.WattologyConfigFlow()
+        flow3.hass = _FakeHass([])
+        with patch.object(
+            cf_mod, "_async_detect_topology_with_history", AsyncMock(side_effect=ValueError("no meter"))
+        ):
+            form3 = asyncio.run(flow3.async_step_user(None))
+            self.assertIn("No active power meter", form3["description_placeholders"]["detected_summary"])
+            created3 = asyncio.run(flow3.async_step_user({
+                CONF_PHASE_SENSORS: [],
+                CONF_METERED_SENSORS: [],
+            }))
+            self.assertEqual(created3["options"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

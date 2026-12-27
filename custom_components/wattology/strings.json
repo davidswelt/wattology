@@ -2,9 +2,13 @@
   "config": {
     "step": {
       "user": {
-        "title": "Wattology (Zero-Config Setup)",
-        "description": "Wattology automatically detects your whole-house power meter topology (single, 2-phase split-phase, 3-phase, hybrid, or per-circuit) from recorder history and learns each room's power consumption passively.\n\nDetected setup: {detected_summary}\n\nClick Submit to start immediately—no further configuration is needed.",
-        "data": {}
+        "title": "Confirm Power Meter Topology",
+        "description": "Wattology analyzed your power sensors to recognize your meter topology. Review or adjust the meters below, then click Submit to begin learning your home's power consumption.\n\n**Detected setup:**\n{detected_summary}",
+        "data": {
+          "total_sensor": "Whole-house total power sensor",
+          "phase_sensors": "Phase power sensors (leave empty for single meter)",
+          "metered_sensors": "Directly metered consumer devices (smart plugs / appliances)"
+        }
       },
       "reconfigure": {
         "title": "Meter & Model Settings",
