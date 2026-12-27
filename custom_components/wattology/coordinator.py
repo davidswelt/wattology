@@ -50,6 +50,7 @@ from .core.audit import (
 from .core.backends import FitConfig, PowerEstimator
 from .core.dark_loads import (
     MIN_DARK_LOAD_WATTS,
+    build_residual_samples_from_history,
     detect_unidentified_loads,
     format_phase_labels,
     normalize_dark_loads_list,
@@ -1287,6 +1288,57 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._dismissed_hypotheses[key] = time.time() + max(60.0, float(ttl_s))
         self._live_rooms_cache = None
         self._dispatch_live_update()
+
+    async def async_seed_residual_history(self, lookback_minutes: float = 65.0) -> int:
+        """Backfill the last ~60 min of post-HA residuals from Recorder after a restart."""
+        if self._shutdown or not self.model or self.hass is None:
+            return 0
+        tracked = sorted(self.get_tracked_entity_ids())
+        if not tracked:
+            return 0
+        snapshot = snapshot_ha_context(self.hass)
+        model_snap = copy.deepcopy(self.model)
+        overrides = dict(self._get_opt(CONF_DEVICE_OVERRIDES, None) or {})
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        end_dt = dt.datetime.now(dt.timezone.utc)
+        start_dt = end_dt - dt.timedelta(minutes=max(5.0, float(lookback_minutes)))
+
+        def _seed_sync() -> list[tuple[float, dict[str, float], float | None]]:
+            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+            hist = ha.get_history(tracked, start_dt, end_dt)
+            if not hist:
+                return []
+            return build_residual_samples_from_history(
+                model_snap,
+                hist,
+                start_ts=start_dt.timestamp(),
+                end_ts=end_dt.timestamp(),
+                step_s=15.0,
+                device_overrides=overrides,
+                dark_loads=dark_loads,
+            )
+
+        try:
+            seeded = await self._async_run_recorder_job(_seed_sync)
+        except Exception as exc:
+            _LOGGER.debug("Skipping startup dark-load residual backfill: %s", exc)
+            return 0
+        if self._shutdown or not seeded:
+            return 0
+
+        # Prepend historical samples strictly older than any live samples already collected
+        earliest_live = self._residual_history[0][0] if self._residual_history else float("inf")
+        prefix = [s for s in seeded if s[0] < earliest_live]
+        if prefix:
+            combined = prefix + list(self._residual_history)
+            cutoff = time.time() - 3900.0
+            self._residual_history = deque(
+                (s for s in combined if s[0] >= cutoff),
+                maxlen=1200,
+            )
+            self._live_rooms_cache = None
+            self._dispatch_live_update()
+        return len(prefix)
 
     def capture_dark_load_start(self) -> dict[str, Any]:
         """Snapshot current post-HA residuals before the user turns on an unmonitored appliance."""

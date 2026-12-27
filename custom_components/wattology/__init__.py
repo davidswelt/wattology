@@ -87,6 +87,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
             )
+    elif has_saved:
+        # Backfill the last ~60 min of residuals from Recorder so "Unidentified Loads
+        # (Last Hour)" survives Home Assistant restarts immediately.
+        if getattr(hass, "is_running", True):
+            coordinator.create_background_task(
+                coordinator.async_seed_residual_history(), f"{DOMAIN}_seed_residual_history"
+            )
+        else:
+            from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+            from homeassistant.core import callback
+
+            @callback
+            def _on_ha_started_seed(_event: object) -> None:
+                coordinator.create_background_task(
+                    coordinator.async_seed_residual_history(), f"{DOMAIN}_seed_residual_history"
+                )
+
+            entry.async_on_unload(
+                hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started_seed)
+            )
 
     # 3. Auto-create the sidebar Wattology dashboard once entities are registered,
     #    and refresh it automatically if a subsequent refit changes meter topology/total/phases.

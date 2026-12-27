@@ -2903,6 +2903,40 @@ class TestHAComponent(unittest.TestCase):
             asyncio.run(handlers["ws_delete_dark_load"](hass, conn, {"id": 4, "dark_load_id": dl_id}))
             self.assertEqual(entry.options[CONF_DARK_LOADS], [])
             self.assertEqual(conn.results[-1]["dark_loads"], [])
+
+            # 4e. Startup residual backfill recovers an unexplained space heater run from
+            #     20 minutes ago even right after a Home Assistant restart!
+            now_utc = dt.datetime.now(dt.timezone.utc)
+            hist_backfill = {
+                "sensor.tot": [
+                    {"state": "300", "last_changed": (now_utc - dt.timedelta(minutes=60)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                    {"state": "1430", "last_changed": (now_utc - dt.timedelta(minutes=20)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                    {"state": "300", "last_changed": (now_utc - dt.timedelta(minutes=16)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                ],
+                "sensor.pa": [
+                    {"state": "150", "last_changed": (now_utc - dt.timedelta(minutes=60)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                ],
+                "sensor.pb": [
+                    {"state": "150", "last_changed": (now_utc - dt.timedelta(minutes=60)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                    {"state": "1280", "last_changed": (now_utc - dt.timedelta(minutes=20)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                    {"state": "150", "last_changed": (now_utc - dt.timedelta(minutes=16)).isoformat(), "attributes": {"unit_of_measurement": "W"}},
+                ],
+            }
+            coord_restart = WattologyCoordinator(
+                hass,
+                entry,
+                store=_FakeStore(),
+                history_fn=lambda _h, _s, _e, ids: {i: hist_backfill.get(i, []) for i in ids},
+            )
+            coord_restart.model = dict(coord.model)
+            seeded_n = asyncio.run(coord_restart.async_seed_residual_history(lookback_minutes=65.0))
+            self.assertGreater(seeded_n, 100)
+            live_restarted = coord_restart.compute_live_rooms(force=True)
+            hyps_r = live_restarted["hypothesized_dark_loads"]
+            self.assertEqual(len(hyps_r), 1)
+            self.assertAlmostEqual(hyps_r[0]["watts_total"], 1130.0, delta=25.0)
+            self.assertEqual(hyps_r[0]["phases"], ["sensor.pb"])
+            self.assertFalse(hyps_r[0]["active_now"])
         finally:
             if prev_ws is None:
                 sys.modules.pop("homeassistant.components.websocket_api", None)

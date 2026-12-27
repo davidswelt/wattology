@@ -23,7 +23,7 @@ import math
 import re
 from typing import Any
 
-from .model import _channel_short_label
+from .model import CompactSeries, _channel_short_label, _parse_ts, estimate_current_room_power
 
 MIN_DARK_LOAD_WATTS = 300.0
 TURN_ON_RATIO = 0.85
@@ -491,3 +491,89 @@ def detect_unidentified_loads(
 
     out.sort(key=lambda x: (not x["active_now"], -float(x["watts_total"])))
     return out[:max_items]
+
+
+def build_residual_samples_from_history(
+    model: dict[str, Any],
+    history_by_entity: dict[str, Any],
+    *,
+    start_ts: float,
+    end_ts: float,
+    step_s: float = 15.0,
+    device_overrides: dict[str, float] | None = None,
+    dark_loads: list[dict[str, Any]] | None = None,
+) -> list[tuple[float, dict[str, float], float | None]]:
+    """Replay the last ~60 min of recorder history to backfill the dark-load residual buffer.
+
+    Runs in O(total_events + (end_ts - start_ts) / step_s) (~10 ms for 1 hour), so
+    Unidentified Loads (Last Hour) survives Home Assistant restarts immediately.
+    """
+    if not model or not history_by_entity or end_ts <= start_ts or step_s <= 0.0:
+        return []
+
+    timelines: dict[str, list[tuple[float, dict[str, Any]]]] = {}
+    for eid, series in history_by_entity.items():
+        seid = str(eid or "")
+        if not seid:
+            continue
+        pts: list[tuple[float, dict[str, Any]]] = []
+        if isinstance(series, CompactSeries):
+            u = series.unit or "W"
+            for t_v, w_v in zip(series.ts, series.vals):
+                pts.append((
+                    float(t_v),
+                    {"entity_id": seid, "state": str(float(w_v)), "attributes": {"unit_of_measurement": u}},
+                ))
+        elif isinstance(series, list):
+            for row in series:
+                if not isinstance(row, dict):
+                    continue
+                raw_ts = row.get("last_updated") or row.get("last_changed")
+                t_val = _parse_ts(raw_ts) if raw_ts else None
+                if t_val is None:
+                    continue
+                st_dict = {
+                    "entity_id": seid,
+                    "state": str(row.get("state") or ""),
+                    "attributes": dict(row.get("attributes") or {}),
+                }
+                pts.append((float(t_val), st_dict))
+        if pts:
+            pts.sort(key=lambda x: x[0])
+            timelines[seid] = pts
+
+    if not timelines:
+        return []
+
+    pointers: dict[str, int] = {eid: 0 for eid in timelines}
+    cur_states: dict[str, dict[str, Any]] = {}
+    active_dark: set[str] = set()
+    samples: list[tuple[float, dict[str, float], float | None]] = []
+
+    t_cur = float(start_ts)
+    while t_cur <= end_ts + 1e-6:
+        for eid, pts in timelines.items():
+            idx = pointers[eid]
+            n_pts = len(pts)
+            while idx < n_pts and pts[idx][0] <= t_cur:
+                cur_states[eid] = pts[idx][1]
+                idx += 1
+            pointers[eid] = idx
+
+        if cur_states:
+            live = estimate_current_room_power(
+                model,
+                cur_states,
+                device_overrides=device_overrides,
+                dark_loads=dark_loads,
+                prev_active_dark_ids=active_dark,
+            )
+            active_dark = set((live.get("active_dark_loads") or {}).keys())
+            samples.append((
+                t_cur,
+                dict(live.get("post_dark_residual_by_phase") or {}),
+                live.get("post_dark_residual_total"),
+            ))
+        t_cur += step_s
+
+    return samples
