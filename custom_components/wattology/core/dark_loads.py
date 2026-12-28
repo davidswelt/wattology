@@ -30,6 +30,8 @@ TURN_ON_RATIO = 0.85
 STAY_ON_RATIO = 0.72
 OVERALLOC_TOL_MIN_W = 90.0
 OVERALLOC_TOL_FRAC = 0.15
+UNDERALLOC_TOL_MIN_W = 250.0
+UNDERALLOC_TOL_FRAC = 0.25
 HYPOTHESIS_WINDOW_S = 3600.0
 HYPOTHESIS_MIN_DURATION_S = 20.0
 HYPOTHESIS_ACTIVE_MIN_DURATION_S = 10.0
@@ -213,23 +215,30 @@ def match_dark_loads_live(
     def _score_subset(sub: tuple[dict[str, Any], ...]) -> tuple[float, int, float] | None:
         sum_by_p: dict[str, float] = {}
         tol_by_p: dict[str, float] = {}
+        has_prev_by_p: dict[str, bool] = {}
         sum_unphased = 0.0
         tol_unphased = 0.0
+        has_prev_unphased = False
         sum_all = 0.0
         tot_tol = 0.0
         for dl in sub:
             wt = float(dl["watts_total"])
             sum_all += wt
-            frac_tol = (1.0 - STAY_ON_RATIO) if dl["id"] in prev_set else OVERALLOC_TOL_FRAC
+            is_prev = dl["id"] in prev_set
+            frac_tol = (1.0 - STAY_ON_RATIO) if is_prev else OVERALLOC_TOL_FRAC
             tot_tol += frac_tol * wt
             bp = dl.get("watts_by_phase") or {}
             if has_phases and bp and all(ps in resid_by_phase for ps in bp):
                 for ps, w_p in bp.items():
                     sum_by_p[ps] = sum_by_p.get(ps, 0.0) + float(w_p)
                     tol_by_p[ps] = tol_by_p.get(ps, 0.0) + frac_tol * float(w_p)
+                    if is_prev:
+                        has_prev_by_p[ps] = True
             else:
                 sum_unphased += wt
                 tol_unphased += frac_tol * wt
+                if is_prev:
+                    has_prev_unphased = True
 
         # Hard conservation check: cannot over-allocate beyond residual + tolerance
         if sum_all > avail_tot + max(OVERALLOC_TOL_MIN_W, tot_tol):
@@ -243,6 +252,14 @@ def match_dark_loads_live(
                 p_tol = max(OVERALLOC_TOL_MIN_W, tol_by_p.get(ps, 0.0))
                 if assigned_p > r_p + p_tol:
                     return None
+                # Upper-bound closeness check for freshly activating loads:
+                # do not match a small configured load (e.g. 838 W blender) against a
+                # much larger unknown appliance (e.g. 1,760 W microwave) on the same phase;
+                # leave it unmatched so Unidentified Loads proposes the true ~1,760 W device!
+                if not has_prev_by_p.get(ps, False):
+                    max_excess_p = max(UNDERALLOC_TOL_MIN_W, UNDERALLOC_TOL_FRAC * assigned_p)
+                    if (r_p - assigned_p) > max_excess_p:
+                        return None
                 if assigned_p > r_p:
                     overalloc += assigned_p - r_p
                 else:
@@ -253,6 +270,10 @@ def match_dark_loads_live(
                 u_tol = max(OVERALLOC_TOL_MIN_W, tol_unphased)
                 if sum_unphased > rem_tot + u_tol:
                     return None
+                if not has_prev_unphased:
+                    max_excess_u = max(UNDERALLOC_TOL_MIN_W, UNDERALLOC_TOL_FRAC * sum_unphased)
+                    if (rem_tot - sum_unphased) > max_excess_u:
+                        return None
                 overalloc += max(0.0, sum_unphased - rem_tot)
                 unexplained += max(0.0, rem_tot - sum_unphased)
             # Also add unexplained power on phases not touched by this subset so subsets
@@ -261,6 +282,10 @@ def match_dark_loads_live(
                 if ps not in sum_by_p and float(r_v) > 0.0:
                     unexplained += float(r_v)
         else:
+            if not has_prev_unphased:
+                max_excess_tot = max(UNDERALLOC_TOL_MIN_W, UNDERALLOC_TOL_FRAC * sum_all)
+                if (avail_tot - sum_all) > max_excess_tot:
+                    return None
             overalloc = max(0.0, sum_all - avail_tot)
             unexplained = max(0.0, avail_tot - sum_all)
 
@@ -302,7 +327,8 @@ def match_dark_loads_live(
             elif rem_tot >= ratio_req * wt:
                 chosen.append(dl)
                 rem_tot = max(0.0, rem_tot - wt)
-        best_sub = tuple(chosen)
+        cand_sub = tuple(chosen)
+        best_sub = cand_sub if _score_subset(cand_sub) is not None else ()
 
     if not best_sub:
         return {}

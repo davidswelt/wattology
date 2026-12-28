@@ -2728,6 +2728,20 @@ class TestHAComponent(unittest.TestCase):
         m_sm = match_dark_loads_live([oven], {}, 2750.0)
         self.assertIn(oven["id"], m_sm)
 
+        #    Upper-bound closeness guard: an 838 W Blender must NOT falsely match an unknown
+        #    1,760 W Microwave on the same phase (leaves full 1,760 W for Unidentified Loads!),
+        #    while Blender + 180 W background DOES match, and once Microwave IS configured both
+        #    running together (~2,600 W) match simultaneously!
+        blender = normalize_dark_load({"name": "Blender", "area": "Kitchen", "watts_total": 838.0, "phases": ["sensor.pa"]})
+        micro = normalize_dark_load({"name": "Microwave", "area": "Kitchen", "watts_total": 1760.0, "phases": ["sensor.pa"]})
+        self.assertEqual(match_dark_loads_live([blender], {"sensor.pa": 1760.0, "sensor.pb": 10.0}, 1770.0), {})
+        self.assertIn(blender["id"], match_dark_loads_live([blender], {"sensor.pa": 1018.0, "sensor.pb": 10.0}, 1028.0))
+        m_bm = match_dark_loads_live([blender, micro], {"sensor.pa": 2600.0, "sensor.pb": 10.0}, 2610.0)
+        self.assertEqual(set(m_bm.keys()), {blender["id"], micro["id"]})
+        #    If Blender WAS already running and unknown Microwave turns on (840 -> 2600 W), Blender stays ON
+        m_keep_b = match_dark_loads_live([blender], {"sensor.pa": 2600.0, "sensor.pb": 10.0}, 2610.0, prev_active_ids={blender["id"]})
+        self.assertIn(blender["id"], m_keep_b)
+
         # 3. Last-hour unidentified load hypothesis detection & clustering
         now_t = 10000.0
         samples = [
