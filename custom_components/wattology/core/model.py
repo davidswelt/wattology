@@ -1273,6 +1273,15 @@ def estimate_current_room_power(
                 post_dark_resid_total = round(actual_total_w - estimated_total_w, 1)
 
     unaccounted_w = post_dark_resid_total
+    channel_residuals: dict[str, float] = dict(post_dark_resid_by_phase)
+    for c_eid in monitored_circuits:
+        if c_eid in channel_residuals:
+            continue
+        c_live = _safe_float_watts(states_by_id.get(c_eid, {}))
+        if c_live is None:
+            continue
+        b_c = float(b_by_phase.get(c_eid, 0.0) or 0.0)
+        channel_residuals[c_eid] = round(float(c_live) - circuit_smart_sum.get(c_eid, 0.0) - b_c, 1)
     return {
         "rooms": rooms_rounded,
         "baseline_w": baseline_w,
@@ -1283,6 +1292,7 @@ def estimate_current_room_power(
         "active_dark_loads": active_dark_loads,
         "residual_by_phase": residual_by_phase,
         "post_dark_residual_by_phase": post_dark_resid_by_phase,
+        "channel_residuals": channel_residuals,
         "post_dark_residual_total": post_dark_resid_total,
     }
 

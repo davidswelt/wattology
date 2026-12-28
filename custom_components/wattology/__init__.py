@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 from typing import TYPE_CHECKING, Any
@@ -122,6 +123,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     last_sig = _topo_sig()
 
     async def _sync_dashboard(*, force: bool) -> None:
+        # Yield once so any newly added room/channel entities finish registering in entity_registry
+        await asyncio.sleep(0)
         ok = await async_ensure_wattology_dashboard(
             hass, coordinator, entry.entry_id, force_update=force
         )

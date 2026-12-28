@@ -24,7 +24,9 @@ from .const import (
     INTEGRATION_VERSION,
     SETTINGS_CARD_URL,
 )
+from .core.model import slugify_area
 from .ha_native import find_companion_energy_sensor, state_obj_to_dict
+from .sensor import channel_residual_unique_id, short_channel_label
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,6 +44,7 @@ def _resolve_wattology_entities(hass: Any, entry_id: str) -> dict[str, str]:
         "refit_model": ("button", f"{entry_id}_refit_model"),
         "run_audit": ("button", f"{entry_id}_run_energy_audit"),
         "show_phases": ("switch", f"{entry_id}_show_ac_phases"),
+        "show_phase_residuals": ("switch", f"{entry_id}_show_phase_residuals"),
     }
     defaults = {
         "estimated_total": "sensor.wattology_estimated_total_power",
@@ -54,6 +57,7 @@ def _resolve_wattology_entities(hass: Any, entry_id: str) -> dict[str, str]:
         "refit_model": "button.wattology_learn_power_loads",
         "run_audit": "button.wattology_run_ai_audit",
         "show_phases": "switch.wattology_show_ac_phases",
+        "show_phase_residuals": "switch.wattology_show_phase_residuals",
     }
     resolved = dict(defaults)
     try:
@@ -70,25 +74,41 @@ def _resolve_wattology_entities(hass: Any, entry_id: str) -> dict[str, str]:
 
 
 def _short_phase_label(entity_id: str, index: int, is_per_circuit: bool) -> str:
-    low = entity_id.lower()
-    if not is_per_circuit:
-        for suffix, label in (
-            ("_a", "Phase A"),
-            ("_b", "Phase B"),
-            ("_c", "Phase C"),
-            ("_l1", "Phase L1"),
-            ("_l2", "Phase L2"),
-            ("_l3", "Phase L3"),
-        ):
-            if low.endswith(suffix):
-                return label
-        return f"Phase {index + 1}"
-    stem = entity_id.split(".", 1)[-1]
-    for suf in ("_power", "_watts", "_watt"):
-        if stem.endswith(suf):
-            stem = stem[: -len(suf)]
-            break
-    return stem.replace("_", " ").title()
+    return short_channel_label(entity_id, index, is_per_circuit)
+
+
+def _resolve_channel_residual_entities(
+    hass: Any,
+    entry_id: str,
+    model: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Map each real phase/circuit sensor entity_id to its Wattology residual sensor entity_id."""
+    if not model:
+        return {}
+    topo = model.get("meter_topology") or {}
+    is_per_circuit = str(topo.get("topology") or "") in ("per-circuit", "hybrid")
+    channels = [
+        str(p) for p in (model.get("phase_sensors") or []) if p and not str(p).startswith("virtual:")
+    ]
+    ent_reg = None
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        ent_reg = er.async_get(hass)
+    except Exception:
+        ent_reg = None
+    resolved: dict[str, str] = {}
+    for idx, ps in enumerate(channels):
+        lbl = _short_phase_label(ps, idx, is_per_circuit)
+        fallback = f"sensor.{slugify_area(f'{lbl} Residual Power')}"
+        eid = None
+        if ent_reg is not None and hasattr(ent_reg, "async_get_entity_id"):
+            try:
+                eid = ent_reg.async_get_entity_id("sensor", DOMAIN, channel_residual_unique_id(entry_id, ps))
+            except Exception:
+                eid = None
+        resolved[ps] = str(eid or fallback)
+    return resolved
 
 
 def build_wattology_dashboard_config(
@@ -96,6 +116,7 @@ def build_wattology_dashboard_config(
     entities: dict[str, str],
     model: dict[str, Any] | None = None,
     metered_energy_map: dict[str, str] | None = None,
+    channel_residual_entities: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the full Lovelace Sections dashboard config dict for Wattology."""
     model = model or {}
@@ -120,6 +141,8 @@ def build_wattology_dashboard_config(
     refit_btn = entities["refit_model"]
     audit_btn = entities["run_audit"]
     show_phases = entities["show_phases"]
+    show_residuals = entities.get("show_phase_residuals", "switch.wattology_show_phase_residuals")
+    resid_map = channel_residual_entities or {}
 
     sections: list[dict[str, Any]] = []
 
@@ -206,12 +229,36 @@ def build_wattology_dashboard_config(
     if len(phase_sensors) >= 2:
         phase_title = "Circuits" if is_per_circuit else "AC Phases"
         col_w = 4 if len(phase_sensors) == 3 else 6
+        vis_measured = [{"condition": "state", "entity": show_residuals, "state_not": "on"}]
+        vis_residuals = [{"condition": "state", "entity": show_residuals, "state": "on"}]
         phase_cards: list[dict[str, Any]] = [
             {
                 "type": "heading",
                 "heading": phase_title,
                 "heading_style": "title",
                 "badges": [
+                    {
+                        "type": "button",
+                        "text": "Residuals",
+                        "icon": "mdi:delta",
+                        "visibility": vis_measured,
+                        "tap_action": {
+                            "action": "perform-action",
+                            "perform_action": "switch.turn_on",
+                            "target": {"entity_id": show_residuals},
+                        },
+                    },
+                    {
+                        "type": "button",
+                        "text": "Measured",
+                        "icon": "mdi:sine-wave",
+                        "visibility": vis_residuals,
+                        "tap_action": {
+                            "action": "perform-action",
+                            "perform_action": "switch.turn_off",
+                            "target": {"entity_id": show_residuals},
+                        },
+                    },
                     {
                         "type": "button",
                         "text": "Hide",
@@ -221,11 +268,13 @@ def build_wattology_dashboard_config(
                             "perform_action": "switch.turn_off",
                             "target": {"entity_id": show_phases},
                         },
-                    }
+                    },
                 ],
             }
         ]
         phase_graph: list[dict[str, str]] = []
+        resid_graph: list[dict[str, str]] = []
+        resid_tiles: list[dict[str, Any]] = []
         for idx, ps in enumerate(phase_sensors):
             lbl = _short_phase_label(ps, idx, is_per_circuit)
             phase_cards.append({
@@ -233,9 +282,21 @@ def build_wattology_dashboard_config(
                 "entity": ps,
                 "name": lbl,
                 "icon": "mdi:sine-wave",
+                "visibility": vis_measured,
                 "grid_options": {"columns": col_w},
             })
             phase_graph.append({"entity": ps, "name": lbl})
+            res_eid = resid_map.get(ps) or f"sensor.{slugify_area(f'{lbl} Residual Power')}"
+            resid_tiles.append({
+                "type": "tile",
+                "entity": res_eid,
+                "name": f"{lbl} Residual",
+                "icon": "mdi:delta",
+                "visibility": vis_residuals,
+                "grid_options": {"columns": col_w},
+            })
+            resid_graph.append({"entity": res_eid, "name": f"{lbl} Residual"})
+        phase_cards.extend(resid_tiles)
         phase_cards.append({
             "type": "statistics-graph",
             "chart_type": "line",
@@ -244,6 +305,18 @@ def build_wattology_dashboard_config(
             "energy_date_selection": True,
             "collection_key": "energy_wattology",
             "entities": phase_graph,
+            "visibility": vis_measured,
+            "grid_options": {"columns": "full", "rows": 5},
+        })
+        phase_cards.append({
+            "type": "statistics-graph",
+            "chart_type": "line",
+            "period": "5minute",
+            "stat_types": ["mean"],
+            "energy_date_selection": True,
+            "collection_key": "energy_wattology",
+            "entities": resid_graph,
+            "visibility": vis_residuals,
             "grid_options": {"columns": "full", "rows": 5},
         })
         sections.append({
@@ -640,9 +713,11 @@ async def async_ensure_wattology_dashboard(
         return False
 
     entities = _resolve_wattology_entities(hass, entry_id)
+    channel_residuals = _resolve_channel_residual_entities(hass, entry_id, coordinator.model)
     config = build_wattology_dashboard_config(
         entities=entities,
         model=coordinator.model,
+        channel_residual_entities=channel_residuals,
     )
 
     try:

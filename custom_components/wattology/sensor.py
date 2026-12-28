@@ -42,6 +42,49 @@ def _device_info(entry_id: str) -> DeviceInfo:
     )
 
 
+def short_channel_label(entity_id: str, index: int, is_per_circuit: bool) -> str:
+    """Return a short human label for an AC phase or monitored circuit sensor."""
+    low = str(entity_id or "").lower()
+    if not is_per_circuit:
+        for suffix, label in (
+            ("_a", "Phase A"),
+            ("_b", "Phase B"),
+            ("_c", "Phase C"),
+            ("_l1", "Phase L1"),
+            ("_l2", "Phase L2"),
+            ("_l3", "Phase L3"),
+        ):
+            if low.endswith(suffix):
+                return label
+        return f"Phase {index + 1}"
+    stem = str(entity_id or "").split(".", 1)[-1]
+    for suf in ("_power", "_watts", "_watt"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+    return stem.replace("_", " ").title()
+
+
+def channel_residual_unique_id(entry_id: str, channel_entity_id: str) -> str:
+    """Return the deterministic unique_id for a phase/circuit residual power sensor."""
+    obj = str(channel_entity_id or "").split(".", 1)[-1]
+    return f"{entry_id}_channel_{slugify_area(obj)}_residual_power"
+
+
+def _discover_residual_channels(model: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """Return `[(channel_entity_id, short_label), ...]` for multi-channel phase/circuit models."""
+    if not model:
+        return []
+    topo = model.get("meter_topology") or {}
+    is_per_circuit = str(topo.get("topology") or "") in ("per-circuit", "hybrid")
+    channels = [
+        str(p) for p in (model.get("phase_sensors") or []) if p and not str(p).startswith("virtual:")
+    ]
+    if len(channels) < 2:
+        return []
+    return [(ps, short_channel_label(ps, idx, is_per_circuit)) for idx, ps in enumerate(channels)]
+
+
 def _discover_model_areas(
     model: dict[str, Any] | None,
     overrides: dict[str, Any] | None = None,
@@ -81,6 +124,7 @@ async def async_setup_entry(
     coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     known_areas: set[str] = set()
+    known_channels: set[str] = set()
     initial_entities: list[SensorEntity] = [
         WattologyStatusSensor(coordinator, entry.entry_id),
         AggregatePowerSensor(coordinator, entry.entry_id, "baseline_w", "House Baseline Power", "house_baseline_power"),
@@ -95,6 +139,9 @@ async def async_setup_entry(
         known_areas.add(area)
         initial_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
         initial_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
+    for ch_eid, ch_lbl in _discover_residual_channels(coordinator.model):
+        known_channels.add(ch_eid)
+        initial_entities.append(ChannelResidualPowerSensor(coordinator, entry.entry_id, ch_eid, ch_lbl))
 
     async_add_entities(initial_entities)
 
@@ -108,6 +155,10 @@ async def async_setup_entry(
                 known_areas.add(area)
                 new_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
                 new_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
+        for ch_eid, ch_lbl in _discover_residual_channels(coordinator.model):
+            if ch_eid not in known_channels:
+                known_channels.add(ch_eid)
+                new_entities.append(ChannelResidualPowerSensor(coordinator, entry.entry_id, ch_eid, ch_lbl))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -192,6 +243,47 @@ class RoomEstimatedPowerSensor(_LivePowerSensorBase):
             "area_slug": slugify_area(self._area),
             "learned_devices": devices,
         }
+
+
+class ChannelResidualPowerSensor(_LivePowerSensorBase):
+    """Live unexplained residual power (W) for a single AC phase or monitored circuit."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:delta"
+
+    def __init__(
+        self,
+        coordinator: WattologyCoordinator,
+        entry_id: str,
+        channel_entity_id: str,
+        channel_label: str,
+    ) -> None:
+        super().__init__(coordinator, entry_id)
+        self._channel_entity_id = channel_entity_id
+        self._channel_label = channel_label
+        self._attr_unique_id = channel_residual_unique_id(entry_id, channel_entity_id)
+        self._attr_name = f"{channel_label} Residual Power"
+
+    @property
+    def native_value(self) -> float | None:
+        live = self.coordinator.compute_live_rooms()
+        if not live:
+            return None
+        val = (live.get("channel_residuals") or {}).get(self._channel_entity_id)
+        return round(float(val), 1) if val is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        live = self.coordinator.compute_live_rooms() or {}
+        attrs: dict[str, Any] = {
+            "wattology_role": "channel_residual",
+            "channel_entity_id": self._channel_entity_id,
+            "channel_label": self._channel_label,
+        }
+        pre_dark = (live.get("residual_by_phase") or {}).get(self._channel_entity_id)
+        if pre_dark is not None:
+            attrs["pre_dark_residual_w"] = round(float(pre_dark), 1)
+        return attrs
 
 
 class AggregatePowerSensor(_LivePowerSensorBase):

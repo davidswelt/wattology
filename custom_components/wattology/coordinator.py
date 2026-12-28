@@ -122,6 +122,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_live_dispatch: float = 0.0
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
+        self.show_phase_residuals: bool = False
         self._shutdown: bool = False
         self._fit_lock: asyncio.Lock = asyncio.Lock()
         self._next_fit_fresh_start: bool = False

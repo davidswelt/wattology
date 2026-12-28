@@ -3177,6 +3177,128 @@ class TestHAComponent(unittest.TestCase):
             else:
                 sys.modules["homeassistant.components.websocket_api"] = prev_ws
 
+    def test_channel_residuals_sensors_switch_and_dashboard(self) -> None:
+        """AC Phases & Circuits expose per-channel residual sensors and a temporary Residuals toggle."""
+        import custom_components.wattology.dashboard as dash_mod
+        import custom_components.wattology.sensor as sensor_mod
+        import custom_components.wattology.switch as switch_mod
+        from custom_components.wattology.const import DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        # 1. 3-phase model: ChannelResidualPowerSensor computes signed post-load residuals
+        hass = _FakeHass([
+            {"entity_id": "sensor.tot", "state": "1060", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.meter_a", "state": "160", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.meter_b", "state": "90", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.meter_c", "state": "810", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Desk"}},
+        ])
+        entry = types.SimpleNamespace(entry_id="chan_res_1", data={}, options={}, async_on_unload=lambda _cb: None)
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": ["sensor.meter_a", "sensor.meter_b", "sensor.meter_c"],
+            "baseline_total": 300.0,
+            "baseline_by_phase": {"sensor.meter_a": 100.0, "sensor.meter_b": 100.0, "sensor.meter_c": 100.0},
+            "features": [
+                {
+                    "name": "light.desk",
+                    "members": ["light.desk"],
+                    "area": "Office",
+                    "watts_total": 60.0,
+                    "watts_by_phase": {"sensor.meter_a": 60.0, "sensor.meter_b": 0.0, "sensor.meter_c": 0.0},
+                }
+            ],
+            "metered_consumers": [],
+            "meter_topology": {"topology": "3-phase", "description": "3-phase"},
+        }
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+
+        added_sensors: list[Any] = []
+        asyncio.run(sensor_mod.async_setup_entry(hass, entry, lambda ents: added_sensors.extend(ents)))
+        res_sensors = [s for s in added_sensors if isinstance(s, sensor_mod.ChannelResidualPowerSensor)]
+        self.assertEqual(len(res_sensors), 3)
+        by_ch = {s._channel_entity_id: s for s in res_sensors}
+        # Phase A: 160 actual - 60 desk - 100 baseline = 0 W
+        self.assertAlmostEqual(by_ch["sensor.meter_a"].native_value, 0.0, delta=0.5)
+        # Phase B: 90 actual - 100 baseline = -10 W (signed residual!)
+        self.assertAlmostEqual(by_ch["sensor.meter_b"].native_value, -10.0, delta=0.5)
+        # Phase C: 810 actual - 100 baseline = +710 W unexplained load
+        self.assertAlmostEqual(by_ch["sensor.meter_c"].native_value, 710.0, delta=0.5)
+        self.assertEqual(by_ch["sensor.meter_c"]._attr_name, "Phase C Residual Power")
+
+        # 2. Switch behavior: ShowPhaseResidualsSwitch toggles independently and auto-resets on Hide
+        added_sw: list[Any] = []
+        asyncio.run(switch_mod.async_setup_entry(hass, entry, lambda ents: added_sw.extend(ents)))
+        self.assertEqual(len(added_sw), 2)
+        phases_sw = next(s for s in added_sw if isinstance(s, switch_mod.ShowACPhasesSwitch))
+        resid_sw = next(s for s in added_sw if isinstance(s, switch_mod.ShowPhaseResidualsSwitch))
+        self.assertFalse(phases_sw.is_on)
+        self.assertFalse(resid_sw.is_on)
+
+        asyncio.run(phases_sw.async_turn_on())
+        asyncio.run(resid_sw.async_turn_on())
+        self.assertTrue(phases_sw.is_on)
+        self.assertTrue(resid_sw.is_on)
+
+        # Hiding AC Phases resets temporary Residuals mode back to off
+        asyncio.run(phases_sw.async_turn_off())
+        self.assertFalse(phases_sw.is_on)
+        self.assertFalse(resid_sw.is_on)
+
+        # 3. Dashboard section contains Residuals/Measured badges and conditional tiles + graphs
+        entities = dash_mod._resolve_wattology_entities(hass, entry.entry_id)
+        cfg = dash_mod.build_wattology_dashboard_config(entities=entities, model=coord.model)
+        sections = cfg["views"][0]["sections"]
+        phase_sec = next(s for s in sections if s["cards"][0].get("heading") == "AC Phases")
+        badges = phase_sec["cards"][0]["badges"]
+        self.assertEqual([b["text"] for b in badges], ["Residuals", "Measured", "Hide"])
+        tiles = [c for c in phase_sec["cards"] if c.get("type") == "tile"]
+        graphs = [c for c in phase_sec["cards"] if c.get("type") == "statistics-graph"]
+        self.assertEqual(len(tiles), 6)  # 3 measured + 3 residual
+        self.assertEqual(len(graphs), 2)  # 1 measured + 1 residual
+        self.assertEqual([t["name"] for t in tiles[3:]], ["Phase A Residual", "Phase B Residual", "Phase C Residual"])
+        self.assertEqual(graphs[0]["visibility"][0]["state_not"], "on")
+        self.assertEqual(graphs[1]["visibility"][0]["state"], "on")
+
+        # 4. Per-circuit model: also computes circuit residuals (actual - smart loads - circuit baseline)
+        hass_c = _FakeHass([
+            {"entity_id": "sensor.tot", "state": "550", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.kitchen_power", "state": "450", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.office_power", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.kitchen", "state": "on", "attributes": {"friendly_name": "Kitchen"}},
+        ])
+        entry_c = types.SimpleNamespace(entry_id="chan_res_c", data={}, options={}, async_on_unload=lambda _cb: None)
+        coord_c = WattologyCoordinator(hass_c, entry_c, store=_FakeStore())
+        coord_c.model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": ["sensor.kitchen_power", "sensor.office_power"],
+            "monitored_circuits": ["sensor.kitchen_power", "sensor.office_power"],
+            "circuit_areas": {"sensor.kitchen_power": "Kitchen", "sensor.office_power": "Office"},
+            "baseline_total": 100.0,
+            "baseline_by_phase": {"sensor.kitchen_power": 50.0, "sensor.office_power": 50.0},
+            "features": [
+                {
+                    "name": "light.kitchen",
+                    "members": ["light.kitchen"],
+                    "area": "Kitchen",
+                    "watts_total": 40.0,
+                    "watts_by_phase": {"sensor.kitchen_power": 40.0, "sensor.office_power": 0.0},
+                }
+            ],
+            "metered_consumers": [],
+            "meter_topology": {"topology": "per-circuit", "description": "per-circuit"},
+        }
+        live_c = coord_c.compute_live_rooms(force=True)
+        # Kitchen circuit: 450 actual - 40 light - 50 baseline = 360 W unexplained
+        self.assertAlmostEqual(live_c["channel_residuals"]["sensor.kitchen_power"], 360.0, delta=0.5)
+        # Office circuit: 100 actual - 0 smart - 50 baseline = 50 W
+        self.assertAlmostEqual(live_c["channel_residuals"]["sensor.office_power"], 50.0, delta=0.5)
+
+        cfg_c = dash_mod.build_wattology_dashboard_config(entities=entities, model=coord_c.model)
+        circ_sec = next(s for s in cfg_c["views"][0]["sections"] if s["cards"][0].get("heading") == "Circuits")
+        self.assertEqual([b["text"] for b in circ_sec["cards"][0]["badges"]], ["Residuals", "Measured", "Hide"])
+
 
 if __name__ == "__main__":
     unittest.main()
