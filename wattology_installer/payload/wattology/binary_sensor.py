@@ -103,6 +103,17 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
 
     _attr_device_class = BinarySensorDeviceClass.POWER
     _attr_should_poll = False
+    _unrecorded_attributes = frozenset(
+        {
+            "signatures",
+            "watts_signatures",
+            "watts_by_phase",
+            "all_phases",
+            "wattology_role",
+            "dark_load_id",
+            "phase_label",
+        }
+    )
 
     def __init__(
         self,
@@ -150,18 +161,28 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        sigs = list(self._dl.get("signatures") or [])
         return {
             "wattology_role": "dark_load",
             "dark_load_id": self._dl_id,
             "area": str(self._dl.get("area") or "Unassigned"),
             "watts_live": self._live_watts(),
             "watts_signature": float(self._dl.get("watts_total") or 0.0),
+            "watts_signatures": [round(float(s.get("watts_total") or 0.0)) for s in sigs],
+            "signatures": sigs,
             "watts_by_phase": dict(self._dl.get("watts_by_phase") or {}),
             "phase_label": str(self._dl.get("phase_label") or ""),
+            "all_phases": list(self._dl.get("all_phases") or self._dl.get("phases") or []),
         }
 
     def _state_write_key(self) -> Any:
-        return (self.is_on, round(self._live_watts()), self._dl.get("area"), self._dl.get("name"))
+        return (
+            self.is_on,
+            round(self._live_watts()),
+            self._dl.get("area"),
+            self._dl.get("name"),
+            len(self._dl.get("signatures") or []),
+        )
 
     @callback
     def _handle_coordinator_update(self) -> None:

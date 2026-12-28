@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.15
+
+- **Multiple wattages per Unmetered Appliance**:
+  - Each unmetered appliance can now hold a set of wattage signatures (with strict mutual exclusion so at most one wattage matches at a time — e.g., low/high heater settings or multi-stage cycles won't sum together or create duplicate entities).
+  - Clicking **+ Track** under **Unidentified Loads (Last Hour)** on the main dashboard now lets you either create a **New appliance** or **Add to** an existing unmetered appliance in one click; **Settings → Device Power → Unmetered Appliances** lets you add, live-capture, or remove individual wattages.
+- **More accurate live detection & one-click rejection**:
+  - Tightened per-phase closeness guards (`max(250 W, 25%)`) and switched to symmetric closest-signature matching so a smaller appliance (e.g., an 800 W blender) won't falsely match a much larger unknown load (e.g., a 1,700 W microwave) on the same phase.
+  - Added a **👎** button next to `Detected` appliances in **Top Consumers** to immediately reject a wrong match (suppressing it until the phase drops back to idle or 10 min elapses) and re-surface the unexplained load under **Unidentified Loads (Last Hour)**.
+  - Filtered brief, low-energy completed surges (`< 30 s` or `< 5 Wh`, such as short shutdown rinses) out of **Unidentified Loads (Last Hour)** while keeping active loads responsive after 10 s.
+  - Included configured unmetered appliances in post-fit held-out test `R²` and `MAE` evaluation without altering learned Home Assistant device weights or baseline.
+- **Temporary per-channel Residuals view under Mains / Circuits**:
+  - Renamed the expandable **AC Phases** dashboard button and section heading to **Mains** (keeping **Circuits** for per-circuit/hybrid panels).
+  - Added a temporary **Residuals / Measured** toggle button next to **Hide** inside **Mains / Circuits** backed by diagnostic per-phase/per-circuit residual power sensors, showing both live signed residuals and a 1-day 5-minute residual graph synced to the date picker (auto-resetting to **Measured** when hidden).
+- **Much leaner Home Assistant Recorder footprint**:
+  - Marked large/UI-only entity attributes (`top_consumers`, `hypothesized_dark_loads`, `learned_devices`, `pre_dark_residual_w`, `audit_ai_report`, `signatures`, `months`, etc.) with `_unrecorded_attributes` so they stay live in `hass.states` without bloating Recorder's `state_attributes` table.
+  - Rounded live power & residual sensors to whole Watts with write deadbands (`2 W` for room/aggregate power, `5 W` for unaccounted & per-channel residuals, preserving immediate `0 W ↔ non-zero` transitions and a 5-minute statistics heartbeat).
+  - Quantized cumulative room & baseline energy sensor updates to **10 Wh** (`0.01 kWh`) while keeping full floating-point accumulation internally.
+- **Brand assets & CI**: Added Home Assistant `brand/icon.png` (256×256) and `brand/icon@2x.png` (512×512) icons plus GitHub Actions workflows (`hassfest`, `hacs/action`, and unit tests).
+
 ## 0.1.14
 
 - **Unmetered Appliances (loads not controlled by Home Assistant, ≥ 300 W)**:

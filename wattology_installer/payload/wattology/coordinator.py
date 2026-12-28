@@ -122,6 +122,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_live_dispatch: float = 0.0
         self._tracked_ids: set[str] = set()
         self.show_ac_phases: bool = False
+        self.show_phase_residuals: bool = False
         self._shutdown: bool = False
         self._fit_lock: asyncio.Lock = asyncio.Lock()
         self._next_fit_fresh_start: bool = False
@@ -130,6 +131,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._active_dark_ids: set[str] = set()
         self._residual_history: deque[tuple[float, dict[str, float], float | None]] = deque(maxlen=1200)
         self._dismissed_hypotheses: dict[str, float] = {}
+        self._rejected_dark_loads: dict[str, tuple[float, list[str]]] = {}
         self._dark_capture_baseline: tuple[float, dict[str, float], float | None] | None = None
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
@@ -238,6 +240,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             metered_str = str(raw_metered).strip() or "none"
 
+        dark_loads_cfg = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+
         return FitConfig(
             total_sensor=tot_str,
             phase_sensors=phase_str,
@@ -249,6 +253,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dimmer_gamma=dimmer_gamma_val,
             regression="delta",
             device_overrides=clean_ov or None,
+            dark_loads=dark_loads_cfg or None,
         )
 
     async def async_load_persisted(self) -> bool:
@@ -1289,6 +1294,45 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._live_rooms_cache = None
         self._dispatch_live_update()
 
+    def reject_dark_load(
+        self, dl_id: str, *, ttl_s: float = 600.0, now_ts: float | None = None
+    ) -> dict[str, Any] | None:
+        """Mark an active dark-load detection as wrong for the current run.
+
+        Suppresses `dl_id` until its target phase residual drops back to idle (<200 W)
+        or `ttl_s` expires, and seeds the current unexplained residual so it appears
+        immediately under Unidentified Loads (Last Hour) for one-click tracking.
+        """
+        key = str(dl_id or "").strip()
+        if not key:
+            return None
+        cur_ts = float(now_ts) if now_ts is not None else time.time()
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        dl = next((d for d in dark_loads if d["id"] == key), None)
+        phases = list(dl.get("all_phases") or dl.get("phases") or []) if dl else []
+        self._rejected_dark_loads[key] = (cur_ts + max(30.0, float(ttl_s)), phases)
+        self._active_dark_ids.discard(key)
+        self._live_rooms_cache = None
+        live = self.compute_live_rooms(force=True, now_ts=cur_ts)
+        if live:
+            post_bp = dict(live.get("post_dark_residual_by_phase") or {})
+            post_tot = live.get("post_dark_residual_total")
+            elev = (
+                sum(max(0.0, float(v)) for v in post_bp.values())
+                if post_bp
+                else (max(0.0, float(post_tot)) if post_tot is not None else 0.0)
+            )
+            if elev >= MIN_DARK_LOAD_WATTS:
+                # Replace the last 15 s of pre-rejection samples (which had the falsely
+                # matched load subtracted) so the true load surfaces immediately.
+                while self._residual_history and self._residual_history[-1][0] >= (cur_ts - 16.0):
+                    self._residual_history.pop()
+                self._residual_history.append((cur_ts - 15.0, post_bp, post_tot))
+                self._residual_history.append((cur_ts, post_bp, post_tot))
+        self._live_rooms_cache = None
+        self._dispatch_live_update()
+        return self._live_rooms_cache
+
     async def async_seed_residual_history(self, lookback_minutes: float = 65.0) -> int:
         """Backfill the last ~60 min of post-HA residuals from Recorder after a restart."""
         if self._shutdown or not self.model or self.hass is None:
@@ -1421,6 +1465,14 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not tracked or eid in tracked:
                     states_by_id[eid] = state_obj_to_dict(s)
 
+        cur_ts = float(now_ts) if now_ts is not None else time.time()
+        # Prune expired dark-load rejections before matching
+        if self._rejected_dark_loads:
+            self._rejected_dark_loads = {
+                k: v for k, v in self._rejected_dark_loads.items() if v[0] > cur_ts
+            }
+        active_rejected_ids = set(self._rejected_dark_loads.keys())
+
         overrides = self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}
         dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
         dark_eids = self.get_dark_load_entity_ids() if dark_loads else {}
@@ -1431,11 +1483,23 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dark_loads=dark_loads,
             prev_active_dark_ids=self._active_dark_ids,
             dark_entity_ids=dark_eids,
+            excluded_dark_ids=active_rejected_ids,
         )
         self._active_dark_ids = set((live.get("active_dark_loads") or {}).keys())
 
+        # Auto-reset a rejected dark load as soon as its phase residual returns to idle (<200 W)
+        if self._rejected_dark_loads:
+            pre_bp = live.get("residual_by_phase") or {}
+            pre_tot = live.get("unaccounted_w")
+            for rj_id, (_exp, rj_phases) in list(self._rejected_dark_loads.items()):
+                if rj_phases and all(ps in pre_bp for ps in rj_phases):
+                    if sum(max(0.0, float(pre_bp[ps])) for ps in rj_phases) < 200.0:
+                        self._rejected_dark_loads.pop(rj_id, None)
+                elif not rj_phases and pre_tot is not None and float(pre_tot) < 200.0 and not self._active_dark_ids:
+                    self._rejected_dark_loads.pop(rj_id, None)
+            active_rejected_ids = set(self._rejected_dark_loads.keys())
+
         # Record post-dark residual in rolling 65-minute ring buffer for unidentified-load hypotheses
-        cur_ts = float(now_ts) if now_ts is not None else time.time()
         post_bp = dict(live.get("post_dark_residual_by_phase") or {})
         post_tot = live.get("post_dark_residual_total")
         should_append = True
@@ -1455,12 +1519,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         active_dismissed = {k for k, exp in list(self._dismissed_hypotheses.items()) if exp > cur_ts}
         if len(active_dismissed) != len(self._dismissed_hypotheses):
             self._dismissed_hypotheses = {k: self._dismissed_hypotheses[k] for k in active_dismissed}
+        non_rejected_dark = [d for d in dark_loads if d["id"] not in active_rejected_ids]
         live["hypothesized_dark_loads"] = detect_unidentified_loads(
             list(self._residual_history),
             now_ts=cur_ts,
             min_watts=MIN_DARK_LOAD_WATTS,
             dismissed_sigs=active_dismissed,
-            configured_dark_loads=dark_loads,
+            configured_dark_loads=non_rejected_dark,
         )
         self._live_rooms_cache = live
         return self._live_rooms_cache

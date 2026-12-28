@@ -939,6 +939,7 @@ def estimate_current_room_power(
     dark_loads: list[dict[str, Any]] | None = None,
     prev_active_dark_ids: set[str] | None = None,
     dark_entity_ids: dict[str, str] | None = None,
+    excluded_dark_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -1218,13 +1219,14 @@ def estimate_current_room_power(
     post_dark_resid_by_phase = dict(residual_by_phase)
     post_dark_resid_total = unaccounted_pre_dark
     if dark_loads:
-        from .dark_loads import match_dark_loads_live
+        from .dark_loads import best_signature_for_watts, match_dark_loads_live
 
         active_dark_loads = match_dark_loads_live(
             dark_loads,
             residual_by_phase,
             unaccounted_pre_dark,
             prev_active_ids=prev_active_dark_ids,
+            excluded_ids=excluded_dark_ids,
         )
         if active_dark_loads:
             dl_by_id = {str(d.get("id") or ""): d for d in dark_loads if isinstance(d, dict)}
@@ -1243,10 +1245,11 @@ def estimate_current_room_power(
                     "area_slug": slugify_area(area),
                     "watts": round(w_live, 1),
                     "kind": "dark_load",
+                    "dark_load_id": dl_id,
                     "entity_id": str(dark_eids.get(dl_id) or ""),
                     "group_details": "",
                 })
-                bp = dl.get("watts_by_phase") or {}
+                bp = best_signature_for_watts(dl, w_live).get("watts_by_phase") or {}
                 bp_sum = sum(float(v) for v in bp.values()) if bp else 0.0
                 if bp and bp_sum > 1e-6:
                     for ps, w_p in bp.items():
@@ -1270,6 +1273,15 @@ def estimate_current_room_power(
                 post_dark_resid_total = round(actual_total_w - estimated_total_w, 1)
 
     unaccounted_w = post_dark_resid_total
+    channel_residuals: dict[str, float] = dict(post_dark_resid_by_phase)
+    for c_eid in monitored_circuits:
+        if c_eid in channel_residuals:
+            continue
+        c_live = _safe_float_watts(states_by_id.get(c_eid, {}))
+        if c_live is None:
+            continue
+        b_c = float(b_by_phase.get(c_eid, 0.0) or 0.0)
+        channel_residuals[c_eid] = round(float(c_live) - circuit_smart_sum.get(c_eid, 0.0) - b_c, 1)
     return {
         "rooms": rooms_rounded,
         "baseline_w": baseline_w,
@@ -1280,6 +1292,7 @@ def estimate_current_room_power(
         "active_dark_loads": active_dark_loads,
         "residual_by_phase": residual_by_phase,
         "post_dark_residual_by_phase": post_dark_resid_by_phase,
+        "channel_residuals": channel_residuals,
         "post_dark_residual_total": post_dark_resid_total,
     }
 
@@ -2283,6 +2296,8 @@ def fit_nnls_model(
     skip_full_refit: bool = False,
     return_predictions: bool = False,
     dimmer_upper_sigma: float = 1.0,
+    dark_loads: list[dict[str, Any]] | None = None,
+    virtual_phase_residuals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fit per-phase + total NNLS models with chronological block train/test split.
 
@@ -2798,6 +2813,43 @@ def fit_nnls_model(
     else:
         sum_metrics = tot_metrics
 
+    # Post-fit test evaluation of configured Unmetered Appliances (dark loads):
+    # strictly evaluated on held-out post-HA residuals without modifying any HA device
+    # weights, baseline intercepts, or warm-start priors (zero target leakage).
+    dark_loads_evaluated = 0
+    dark_test_active_fraction = 0.0
+    if dark_loads and has_test:
+        from .dark_loads import evaluate_dark_loads_on_residuals, normalize_dark_loads_list
+
+        norm_dls = normalize_dark_loads_list(dark_loads)
+        if norm_dls:
+            v_res_eval = virtual_phase_residuals if isinstance(virtual_phase_residuals, dict) else {}
+            resid_by_p_te: dict[str, np.ndarray] = {}
+            for ps, pred_te_p in test_pred_by_phase.items():
+                target_ps = ps
+                if ps.startswith("virtual:"):
+                    rec = v_res_eval.get(ps)
+                    if isinstance(rec, dict) and rec.get("parent"):
+                        target_ps = str(rec["parent"])
+                    else:
+                        continue
+                resid_by_p_te[target_ps] = y_phases[ps][test_mask] - pred_te_p
+
+            use_sum_base = len(tr_phase_weights) == len(phase_sensors) and bool(phase_sensors)
+            base_te_pred = sum_pred_te if use_sum_base else tot_pred_te
+            resid_tot_te = y_total[test_mask] - base_te_pred
+            _dark_by_p_te, dark_tot_te, dark_active_n = evaluate_dark_loads_on_residuals(
+                norm_dls, resid_by_p_te, resid_tot_te
+            )
+            dark_loads_evaluated = len(norm_dls)
+            dark_test_active_fraction = round(dark_active_n / max(1, len(resid_tot_te)), 4)
+
+            tot_metrics["test_ha_only"] = dict(tot_metrics["test"])
+            tot_metrics["test"] = regression_metrics(y_total[test_mask], tot_pred_te + dark_tot_te)
+            if sum_metrics is not tot_metrics:
+                sum_metrics["test_ha_only"] = dict(sum_metrics["test"])
+                sum_metrics["test"] = regression_metrics(y_total[test_mask], base_te_pred + dark_tot_te)
+
     # Record honest train-only device wattages (before 100% refit) for fair benchmarking
     train_device_watts: list[float] = []
     for j in range(n_feat):
@@ -3073,6 +3125,8 @@ def fit_nnls_model(
         "train_metered_phase_splits": tr_meter_weights,
         "train_device_watts": train_device_watts,
         "skipped_low_var_metered": skipped_low_var_metered,
+        "dark_loads_evaluated": dark_loads_evaluated,
+        "dark_test_active_fraction": dark_test_active_fraction,
         "total_metrics_direct": tot_metrics,
         "total_metrics_sum_of_phases": sum_metrics,
         "phase_metrics": phase_metrics,

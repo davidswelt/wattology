@@ -32,6 +32,14 @@ from .coordinator import WattologyCoordinator
 from .core.dark_loads import normalize_dark_loads_list
 from .core.model import slugify_area
 
+# Recorder write deadbands: suppress sub-watt / small meter jitter between ticks
+# while preserving immediate 0 <-> non-zero transitions and a 5-minute heartbeat
+# for accurate long-term statistics.
+LIVE_POWER_DEADBAND_W = 2.0
+RESIDUAL_POWER_DEADBAND_W = 5.0
+LIVE_HEARTBEAT_S = 300.0
+ENERGY_PRECISION_DECIMALS = 2  # 0.01 kWh = 10 Wh step
+
 
 def _device_info(entry_id: str) -> DeviceInfo:
     return DeviceInfo(
@@ -40,6 +48,49 @@ def _device_info(entry_id: str) -> DeviceInfo:
         manufacturer="Wattology",
         model="Passive NNLS Disaggregator",
     )
+
+
+def short_channel_label(entity_id: str, index: int, is_per_circuit: bool) -> str:
+    """Return a short human label for an AC phase or monitored circuit sensor."""
+    low = str(entity_id or "").lower()
+    if not is_per_circuit:
+        for suffix, label in (
+            ("_a", "Phase A"),
+            ("_b", "Phase B"),
+            ("_c", "Phase C"),
+            ("_l1", "Phase L1"),
+            ("_l2", "Phase L2"),
+            ("_l3", "Phase L3"),
+        ):
+            if low.endswith(suffix):
+                return label
+        return f"Phase {index + 1}"
+    stem = str(entity_id or "").split(".", 1)[-1]
+    for suf in ("_power", "_watts", "_watt"):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+    return stem.replace("_", " ").title()
+
+
+def channel_residual_unique_id(entry_id: str, channel_entity_id: str) -> str:
+    """Return the deterministic unique_id for a phase/circuit residual power sensor."""
+    obj = str(channel_entity_id or "").split(".", 1)[-1]
+    return f"{entry_id}_channel_{slugify_area(obj)}_residual_power"
+
+
+def _discover_residual_channels(model: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """Return `[(channel_entity_id, short_label), ...]` for multi-channel phase/circuit models."""
+    if not model:
+        return []
+    topo = model.get("meter_topology") or {}
+    is_per_circuit = str(topo.get("topology") or "") in ("per-circuit", "hybrid")
+    channels = [
+        str(p) for p in (model.get("phase_sensors") or []) if p and not str(p).startswith("virtual:")
+    ]
+    if len(channels) < 2:
+        return []
+    return [(ps, short_channel_label(ps, idx, is_per_circuit)) for idx, ps in enumerate(channels)]
 
 
 def _discover_model_areas(
@@ -81,6 +132,7 @@ async def async_setup_entry(
     coordinator: WattologyCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     known_areas: set[str] = set()
+    known_channels: set[str] = set()
     initial_entities: list[SensorEntity] = [
         WattologyStatusSensor(coordinator, entry.entry_id),
         AggregatePowerSensor(coordinator, entry.entry_id, "baseline_w", "House Baseline Power", "house_baseline_power"),
@@ -95,6 +147,9 @@ async def async_setup_entry(
         known_areas.add(area)
         initial_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
         initial_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
+    for ch_eid, ch_lbl in _discover_residual_channels(coordinator.model):
+        known_channels.add(ch_eid)
+        initial_entities.append(ChannelResidualPowerSensor(coordinator, entry.entry_id, ch_eid, ch_lbl))
 
     async_add_entities(initial_entities)
 
@@ -108,6 +163,10 @@ async def async_setup_entry(
                 known_areas.add(area)
                 new_entities.append(RoomEstimatedPowerSensor(coordinator, entry.entry_id, area))
                 new_entities.append(CumulativeEnergySensor(coordinator, entry.entry_id, area=area))
+        for ch_eid, ch_lbl in _discover_residual_channels(coordinator.model):
+            if ch_eid not in known_channels:
+                known_channels.add(ch_eid)
+                new_entities.append(ChannelResidualPowerSensor(coordinator, entry.entry_id, ch_eid, ch_lbl))
         if new_entities:
             async_add_entities(new_entities)
 
@@ -121,13 +180,16 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = UnitOfPower.WATT
     _attr_suggested_display_precision = 0
+    _write_deadband_w: float = LIVE_POWER_DEADBAND_W
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         super().__init__(coordinator)
         self._entry_id = entry_id
         self._attr_device_info = _device_info(entry_id)
         self._unsub_live: Any = None
-        self._last_written_key: Any = None
+        self._last_written_value: float | None = None
+        self._last_written_extra: Any = None
+        self._last_written_ts: float = 0.0
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -139,25 +201,49 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
             self._unsub_live = None
         await super().async_will_remove_from_hass()
 
-    def _state_write_key(self) -> Any:
-        return self.native_value
+    def _extra_live_key(self) -> Any:
+        return None
+
+    def _should_write_live(self, val: float | None, extra: Any, now_mono: float) -> bool:
+        if self._last_written_ts <= 0.0:
+            return True
+        if extra != self._last_written_extra:
+            return True
+        if val is None or self._last_written_value is None:
+            return val != self._last_written_value
+        diff = abs(float(val) - float(self._last_written_value))
+        if diff < 0.5:
+            return False
+        if (abs(float(val)) < 1.0) != (abs(float(self._last_written_value)) < 1.0):
+            return True
+        if diff >= self._write_deadband_w:
+            return True
+        return (now_mono - self._last_written_ts) >= LIVE_HEARTBEAT_S
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._last_written_key = self._state_write_key()
+        self._last_written_value = self.native_value
+        self._last_written_extra = self._extra_live_key()
+        self._last_written_ts = time.monotonic()
         self.async_write_ha_state()
 
     @callback
     def _on_live_update(self, _live: dict[str, Any] | None) -> None:
-        key = self._state_write_key()
-        if key == self._last_written_key:
+        val = self.native_value
+        extra = self._extra_live_key()
+        now = time.monotonic()
+        if not self._should_write_live(val, extra, now):
             return
-        self._last_written_key = key
+        self._last_written_value = val
+        self._last_written_extra = extra
+        self._last_written_ts = now
         self.async_write_ha_state()
 
 
 class RoomEstimatedPowerSensor(_LivePowerSensorBase):
     """Live estimated power (W) for a single Home Assistant area/room."""
+
+    _unrecorded_attributes = frozenset({"learned_devices", "wattology_role", "area_slug"})
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str, area: str) -> None:
         super().__init__(coordinator, entry_id)
@@ -167,11 +253,11 @@ class RoomEstimatedPowerSensor(_LivePowerSensorBase):
         self._attr_name = f"{area} Estimated Power"
 
     @property
-    def native_value(self) -> float | None:
+    def native_value(self) -> int | None:
         live = self.coordinator.compute_live_rooms()
         if not live:
             return None
-        return round(float(live["rooms"].get(self._area, 0.0)), 1)
+        return round(float(live["rooms"].get(self._area, 0.0)))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -194,8 +280,57 @@ class RoomEstimatedPowerSensor(_LivePowerSensorBase):
         }
 
 
+class ChannelResidualPowerSensor(_LivePowerSensorBase):
+    """Live unexplained residual power (W) for a single AC phase or monitored circuit."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:delta"
+    _write_deadband_w = RESIDUAL_POWER_DEADBAND_W
+    _unrecorded_attributes = frozenset(
+        {"pre_dark_residual_w", "wattology_role", "channel_entity_id", "channel_label"}
+    )
+
+    def __init__(
+        self,
+        coordinator: WattologyCoordinator,
+        entry_id: str,
+        channel_entity_id: str,
+        channel_label: str,
+    ) -> None:
+        super().__init__(coordinator, entry_id)
+        self._channel_entity_id = channel_entity_id
+        self._channel_label = channel_label
+        self._attr_unique_id = channel_residual_unique_id(entry_id, channel_entity_id)
+        self._attr_name = f"{channel_label} Residual Power"
+
+    @property
+    def native_value(self) -> int | None:
+        live = self.coordinator.compute_live_rooms()
+        if not live:
+            return None
+        val = (live.get("channel_residuals") or {}).get(self._channel_entity_id)
+        return round(float(val)) if val is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        live = self.coordinator.compute_live_rooms() or {}
+        attrs: dict[str, Any] = {
+            "wattology_role": "channel_residual",
+            "channel_entity_id": self._channel_entity_id,
+            "channel_label": self._channel_label,
+        }
+        pre_dark = (live.get("residual_by_phase") or {}).get(self._channel_entity_id)
+        if pre_dark is not None:
+            attrs["pre_dark_residual_w"] = round(float(pre_dark))
+        return attrs
+
+
 class AggregatePowerSensor(_LivePowerSensorBase):
     """Live aggregate sensor for House Baseline, Estimated Total, or Unaccounted Power."""
+
+    _unrecorded_attributes = frozenset(
+        {"top_consumers", "hypothesized_dark_loads", "wattology_role"}
+    )
 
     def __init__(
         self,
@@ -210,30 +345,33 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         self._uid_suffix = uid_suffix
         self._attr_unique_id = f"{entry_id}_{uid_suffix}"
         self._attr_name = name
+        if uid_suffix == "unaccounted_power":
+            self._write_deadband_w = RESIDUAL_POWER_DEADBAND_W
 
     @property
-    def native_value(self) -> float | None:
+    def native_value(self) -> int | None:
         live = self.coordinator.compute_live_rooms()
         if not live:
             return None
         val = live.get(self._field_key)
-        return round(float(val), 1) if val is not None else None
+        return round(float(val)) if val is not None else None
 
-    def _state_write_key(self) -> Any:
-        val = self.native_value
-        if self._uid_suffix == "estimated_total_power":
-            live = self.coordinator.compute_live_rooms()
-            top = tuple(
-                (str(c.get("name") or ""), round(float(c.get("watts") or 0.0)), str(c.get("kind") or ""))
-                for c in (live.get("active_consumers") or [])
-                if float(c.get("watts") or 0.0) >= 5.0
-            )[:12] if live else ()
-            hyps = tuple(
-                (str(h.get("sig") or ""), bool(h.get("active_now")), round(float(h.get("watts_total") or 0.0) / 25.0))
-                for h in (live.get("hypothesized_dark_loads") or [])
-            ) if live else ()
-            return (val, top, hyps)
-        return val
+    def _extra_live_key(self) -> Any:
+        if self._uid_suffix != "estimated_total_power":
+            return None
+        live = self.coordinator.compute_live_rooms()
+        if not live:
+            return None
+        top = tuple(
+            (str(c.get("name") or ""), round(float(c.get("watts") or 0.0) / 2.0), str(c.get("kind") or ""))
+            for c in (live.get("active_consumers") or [])
+            if float(c.get("watts") or 0.0) >= 5.0
+        )[:12]
+        hyps = tuple(
+            (str(h.get("sig") or ""), bool(h.get("active_now")), round(float(h.get("watts_total") or 0.0) / 25.0))
+            for h in (live.get("hypothesized_dark_loads") or [])
+        )
+        return (top, hyps)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -259,7 +397,8 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
-    _attr_suggested_display_precision = 3
+    _attr_suggested_display_precision = ENERGY_PRECISION_DECIMALS
+    _unrecorded_attributes = frozenset({"wattology_role", "area_slug"})
 
     def __init__(
         self,
@@ -307,7 +446,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         if power_w is None:
             self._last_power_w = None
             self._last_ts = None
-            return round(self._energy_kwh, 3)
+            return round(self._energy_kwh, ENERGY_PRECISION_DECIMALS)
         w = max(0.0, float(power_w))
         if self._last_ts is not None and self._last_power_w is not None:
             dt_s = now - self._last_ts
@@ -316,7 +455,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
                 self._energy_kwh += self._last_power_w * dt_s / 3_600_000.0
         self._last_power_w = w
         self._last_ts = now
-        return round(self._energy_kwh, 3)
+        return round(self._energy_kwh, ENERGY_PRECISION_DECIMALS)
 
     @callback
     def reset_energy(self) -> None:
@@ -367,7 +506,7 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
 
     @property
     def native_value(self) -> float:
-        return round(self._energy_kwh, 3)
+        return round(self._energy_kwh, ENERGY_PRECISION_DECIMALS)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -386,6 +525,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
     """Diagnostic status sensor reporting detected meter topology, fit quality, and cold-start state."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _unrecorded_attributes = frozenset({"audit_ai_report", "audit_top_findings", "wattology_role"})
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         super().__init__(coordinator)

@@ -283,6 +283,7 @@ class FitConfig:
     use_ai_task: bool = False
     ai_task_entity: str = ""
     device_overrides: dict[str, float] | None = None
+    dark_loads: list[dict[str, Any]] | None = None
     fresh_start: bool = False
 
 
@@ -738,6 +739,8 @@ class PowerEstimator:
             min_multiphase_watts=cfg.min_multiphase_watts,
             half_life_hours=cfg.half_life_hours,
             dimmer_upper_sigma=cfg.dimmer_upper_sigma,
+            dark_loads=cfg.dark_loads,
+            virtual_phase_residuals=virtual_phase_residuals,
         )
 
         # Restore clamped groups with their pinned wattage & routed phase split,
