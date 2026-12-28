@@ -939,6 +939,7 @@ def estimate_current_room_power(
     dark_loads: list[dict[str, Any]] | None = None,
     prev_active_dark_ids: set[str] | None = None,
     dark_entity_ids: dict[str, str] | None = None,
+    excluded_dark_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -1225,6 +1226,7 @@ def estimate_current_room_power(
             residual_by_phase,
             unaccounted_pre_dark,
             prev_active_ids=prev_active_dark_ids,
+            excluded_ids=excluded_dark_ids,
         )
         if active_dark_loads:
             dl_by_id = {str(d.get("id") or ""): d for d in dark_loads if isinstance(d, dict)}
@@ -1243,6 +1245,7 @@ def estimate_current_room_power(
                     "area_slug": slugify_area(area),
                     "watts": round(w_live, 1),
                     "kind": "dark_load",
+                    "dark_load_id": dl_id,
                     "entity_id": str(dark_eids.get(dl_id) or ""),
                     "group_details": "",
                 })

@@ -689,6 +689,8 @@ def async_register_websocket_commands(hass: Any) -> None:
         if coord is not None:
             if msg.get("dismiss_sig") and hasattr(coord, "_dismissed_hypotheses"):
                 coord._dismissed_hypotheses.pop(str(msg["dismiss_sig"]), None)
+            if hasattr(coord, "_rejected_dark_loads"):
+                coord._rejected_dark_loads.pop(norm["id"], None)
             if hasattr(coord, "_dispatch_live_update"):
                 coord._dispatch_live_update()
         connection.send_result(msg["id"], build_settings_payload(hass))
@@ -729,6 +731,20 @@ def async_register_websocket_commands(hass: Any) -> None:
         _entry, coord = _find_entry_and_coordinator(hass)
         if coord is not None and hasattr(coord, "dismiss_dark_hypothesis"):
             coord.dismiss_dark_hypothesis(str(msg.get("sig") or ""))
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/reject_dark_load",
+            vol.Required("dark_load_id"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_reject_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is not None and hasattr(coord, "reject_dark_load"):
+            coord.reject_dark_load(str(msg.get("dark_load_id") or ""))
         connection.send_result(msg["id"], build_settings_payload(hass))
 
     @websocket_api.websocket_command(
@@ -822,6 +838,7 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_save_dark_load)
     websocket_api.async_register_command(hass, ws_delete_dark_load)
     websocket_api.async_register_command(hass, ws_dismiss_dark_hypothesis)
+    websocket_api.async_register_command(hass, ws_reject_dark_load)
     websocket_api.async_register_command(hass, ws_capture_dark_load)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
     hass.data[f"{DOMAIN}_ws_registered"] = True

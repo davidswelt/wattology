@@ -175,14 +175,18 @@ def match_dark_loads_live(
     resid_by_phase: dict[str, float],
     resid_total: float | None,
     prev_active_ids: set[str] | None = None,
+    excluded_ids: set[str] | None = None,
 ) -> dict[str, float]:
     """Match configured dark loads against live post-HA residuals with hysteresis & conservation.
 
+    Ranks valid subsets within lower/upper guards by closest symmetric L1 power match
+    (plus a small parsimony penalty favoring single-device explanations and mild hysteresis).
     Returns `{dark_load_id: attributed_watts}` for currently active dark loads.
     """
     if not dark_loads:
         return {}
     prev_set = prev_active_ids or set()
+    excl_set = excluded_ids or set()
     has_phases = bool(resid_by_phase)
     avail_tot = max(0.0, float(resid_total)) if resid_total is not None else (
         sum(max(0.0, float(v)) for v in resid_by_phase.values()) if has_phases else 0.0
@@ -195,7 +199,7 @@ def match_dark_loads_live(
     for dl in dark_loads:
         dl_id = str(dl.get("id") or "")
         wt = float(dl.get("watts_total") or 0.0)
-        if not dl_id or wt < MIN_DARK_LOAD_WATTS:
+        if not dl_id or dl_id in excl_set or wt < MIN_DARK_LOAD_WATTS:
             continue
         ratio_req = STAY_ON_RATIO if dl_id in prev_set else TURN_ON_RATIO
         bp: dict[str, float] = dl.get("watts_by_phase") or {}
@@ -289,11 +293,13 @@ def match_dark_loads_live(
             overalloc = max(0.0, sum_all - avail_tot)
             unexplained = max(0.0, avail_tot - sum_all)
 
-        # Hysteresis bonus: slightly favor keeping previously active loads steady
+        # Rank valid subsets by symmetric L1 closeness |r_p - assigned_p|, with a small
+        # parsimony penalty (35 W per extra simultaneous device) and mild hysteresis (40 W)
+        # so the closest matching single appliance always wins.
         kept_prev = sum(1 for dl in sub if dl["id"] in prev_set)
-        # Cost = unexplained + 2.5 * overallocation - tiny hysteresis preference (40 W)
-        cost = unexplained + 2.5 * overalloc - 40.0 * kept_prev
-        return (cost, -kept_prev, -sum_all)
+        l1_err = unexplained + overalloc
+        cost = l1_err + 35.0 * (len(sub) - 1) - 40.0 * kept_prev
+        return (cost, l1_err, -kept_prev)
 
     best_sub: tuple[dict[str, Any], ...] = ()
     best_score: tuple[float, int, float] | None = None

@@ -2741,6 +2741,13 @@ class TestHAComponent(unittest.TestCase):
         #    If Blender WAS already running and unknown Microwave turns on (840 -> 2600 W), Blender stays ON
         m_keep_b = match_dark_loads_live([blender], {"sensor.pa": 2600.0, "sensor.pb": 10.0}, 2610.0, prev_active_ids={blender["id"]})
         self.assertIn(blender["id"], m_keep_b)
+        #    Symmetric L1 closest-signature ranking: at 915 W on Phase A, Toaster (980 W, |err|=65 W)
+        #    beats Blender (838 W, |err|=77 W); single 1800 W load beats a 2-load sum (850+950 W).
+        toaster_980 = normalize_dark_load({"name": "Toaster", "area": "Kitchen", "watts_total": 980.0, "phases": ["sensor.pa"]})
+        m_closest = match_dark_loads_live([blender, toaster_980], {"sensor.pa": 915.0, "sensor.pb": 0.0}, 915.0)
+        self.assertEqual(list(m_closest.keys()), [toaster_980["id"]])
+        m_single = match_dark_loads_live([blender, toaster_980, micro], {"sensor.pa": 1790.0, "sensor.pb": 0.0}, 1790.0)
+        self.assertEqual(list(m_single.keys()), [micro["id"]])
 
         # 3. Last-hour unidentified load hypothesis detection & clustering
         now_t = 10000.0
@@ -2898,18 +2905,38 @@ class TestHAComponent(unittest.TestCase):
             # Room discovery includes dark-load-only area ("Laundry")
             self.assertIn("Laundry", sensor_mod._discover_model_areas(coord.model, None, entry.options[CONF_DARK_LOADS]))
 
-            # Live rooms & Top Consumers now include Dishwasher in Laundry, unaccounted drops to 0 W,
-            # and the previously hypothesized ~2100 W Phase B load disappears immediately!
+            # Live rooms & Top Consumers now include Dishwasher in Laundry (with dark_load_id for 👎),
+            # unaccounted drops to 0 W, and previously hypothesized ~2100 W Phase B load disappears!
             live_after = coord.compute_live_rooms(force=True, now_ts=t_live + 30.0)
             self.assertAlmostEqual(live_after["rooms"]["Laundry"], 2100.0, delta=5.0)
             self.assertAlmostEqual(live_after["unaccounted_w"], 0.0, delta=5.0)
             self.assertEqual(live_after["hypothesized_dark_loads"], [])
-            self.assertTrue(any(c["name"] == "Dishwasher" and c["kind"] == "dark_load" for c in live_after["active_consumers"]))
+            self.assertTrue(
+                any(c["name"] == "Dishwasher" and c["kind"] == "dark_load" and c["dark_load_id"] == "dishwasher"
+                    for c in live_after["active_consumers"])
+            )
 
-            # Turning power back down switches the virtual binary_sensor OFF immediately!
+            # 4c2. Clicking 👎 (wattology/reject_dark_load) turns Dishwasher OFF immediately and
+            #      surfaces ~2100 W right back under Unidentified Loads so user can name a new load!
+            asyncio.run(handlers["ws_reject_dark_load"](hass, conn, {"id": 112, "dark_load_id": "dishwasher"}))
+            self.assertFalse(dl_ent.is_on)
+            live_rej = coord.compute_live_rooms()
+            self.assertEqual(len(live_rej["hypothesized_dark_loads"]), 1)
+            self.assertAlmostEqual(live_rej["hypothesized_dark_loads"][0]["watts_total"], 2100.0, delta=25.0)
+
+            # Turning power back down to idle (<200 W) auto-clears the rejection so next run matches!
             hass._states[0]["state"] = "300"
             hass._states[2]["state"] = "150"
             coord.compute_live_rooms(force=True, now_ts=t_live + 40.0)
+            self.assertFalse(dl_ent.is_on)
+            self.assertNotIn("dishwasher", coord._rejected_dark_loads)
+            hass._states[0]["state"] = "2400"
+            hass._states[2]["state"] = "2250"
+            coord.compute_live_rooms(force=True, now_ts=t_live + 50.0)
+            self.assertTrue(dl_ent.is_on)
+            hass._states[0]["state"] = "300"
+            hass._states[2]["state"] = "150"
+            coord.compute_live_rooms(force=True, now_ts=t_live + 60.0)
             self.assertFalse(dl_ent.is_on)
 
             # 4d. Delete dark load removes it cleanly

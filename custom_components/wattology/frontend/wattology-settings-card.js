@@ -2220,6 +2220,17 @@ class WattologyTopConsumersCard extends HTMLElement {
     }
   }
 
+  async _rejectDarkLoad(dlId) {
+    if (!this._hass || !dlId) return;
+    try {
+      await this._hass.callWS({ type: "wattology/reject_dark_load", dark_load_id: dlId });
+      this._lastSig = null;
+      this._render();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
   _render(itemsArg, hypsArg) {
     const eid = this._config.entity;
     const st = eid && this._hass && this._hass.states ? this._hass.states[eid] : null;
@@ -2256,8 +2267,13 @@ class WattologyTopConsumersCard extends HTMLElement {
         ? `${watts}&nbsp;W&nbsp;<a class="ext" href="/history?entity_id=${encodeURIComponent(cEid)}" title="View history">↗</a>`
         : `${watts}&nbsp;W`;
 
+      const dlId = String(c.dark_load_id || "");
       const darkTag = c.kind === "dark_load"
-        ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmetered appliance detected from power residual">Detected</span>`
+        ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmetered appliance detected from power residual">Detected</span>${
+            dlId
+              ? `<button type="button" data-reject-dark="${_wattologyEsc(dlId)}" title="Wrong device — mark as unidentified so you can track a new appliance" style="border:none;background:transparent;cursor:pointer;padding:0 4px;margin-left:2px;font-size:12px;opacity:0.65;vertical-align:middle">👎</button>`
+              : ""
+          }`
         : "";
       const isExpandable = _wattologyDetailsAddInfo(name, details);
       const nameCell = isExpandable
@@ -2355,6 +2371,9 @@ class WattologyTopConsumersCard extends HTMLElement {
     });
     this.shadowRoot.querySelectorAll("[data-hyp-dismiss]").forEach((btn) => {
       btn.addEventListener("click", () => this._dismissHypothesized(btn.dataset.hypDismiss));
+    });
+    this.shadowRoot.querySelectorAll("[data-reject-dark]").forEach((btn) => {
+      btn.addEventListener("click", () => this._rejectDarkLoad(btn.dataset.rejectDark));
     });
     this.shadowRoot.getElementById("hyp-name-inp")?.addEventListener("input", (e) => {
       this._namingName = e.target.value;
