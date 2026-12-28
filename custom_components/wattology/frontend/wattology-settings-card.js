@@ -256,7 +256,7 @@ class WattologySettingsCard extends HTMLElement {
             this._overrides = { ...(res.options.device_overrides || {}) };
           }
           if (curUpdated && curUpdated !== prevUpdated) {
-            this._showToast("Re-learning complete — inferred wattages updated.");
+            this._showToast("Re-learning complete — modeled wattages updated.");
           } else if (res?.status === "error") {
             this._error = "Re-learning failed — check Home Assistant logs for details.";
             this._render();
@@ -410,7 +410,7 @@ class WattologySettingsCard extends HTMLElement {
     const wt = Number(dr.watts_total || 0);
     const minW = Number(this._data?.min_dark_load_watts || 300);
     if (!name) {
-      this._error = "Enter a name for the unmonitored appliance.";
+      this._error = "Enter a name for the unmetered appliance.";
       this._render();
       return;
     }
@@ -439,7 +439,7 @@ class WattologySettingsCard extends HTMLElement {
       this._darkCapturing = false;
       this._darkCaptureMsg = null;
       this._saving = false;
-      this._showToast(`Saved unmonitored appliance "${name}" (${Math.round(wt)} W · ${area}).`);
+      this._showToast(`Saved unmetered appliance "${name}" (${Math.round(wt)} W · ${area}).`);
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -462,7 +462,7 @@ class WattologySettingsCard extends HTMLElement {
         this._darkDraft = null;
       }
       this._saving = false;
-      this._showToast(`Removed unmonitored appliance "${name || dlId}".`);
+      this._showToast(`Removed unmetered appliance "${name || dlId}".`);
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -1019,9 +1019,9 @@ class WattologySettingsCard extends HTMLElement {
                                   item.inferred > 0
                                     ? item.ci95 != null && item.ci95 > 0
                                       ? item.inferred < item.ci95
-                                        ? `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
-                                        : `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
-                                      : `${item.thermostatic ? "Avg" : "Inferred"}: ${Math.round(item.inferred)} W`
+                                        ? `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
+                                        : `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
+                                      : `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} W`
                                     : "Not yet observed"
                                 }
                                 ${
@@ -1033,7 +1033,7 @@ class WattologySettingsCard extends HTMLElement {
                               </div>
                             </div>
                             <div class="dev-ctrl">
-                              <div class="input-box w-input ${isClamped ? "clamped" : ""}" title="${item.thermostatic ? "Override effective average wattage used for energy and live estimates (leave blank for auto)" : "Override inferred wattage (leave blank for auto)"}">
+                              <div class="input-box w-input ${isClamped ? "clamped" : ""}" title="${item.thermostatic ? "Override effective average wattage used for energy and live estimates (leave blank for auto)" : "Override modeled wattage (leave blank for auto)"}">
                                 <input type="number" min="0" max="20000" step="1"
                                   placeholder="Auto"
                                   value="${isClamped ? ov : ""}"
@@ -1042,7 +1042,7 @@ class WattologySettingsCard extends HTMLElement {
                               </div>
                               ${
                                 isClamped
-                                  ? `<button type="button" class="clear-btn" data-clear="${this._esc(item.key)}" title="Revert to inferred">✕</button>`
+                                  ? `<button type="button" class="clear-btn" data-clear="${this._esc(item.key)}" title="Revert to modeled">✕</button>`
                                   : `<span style="width:26px"></span>`
                               }
                             </div>
@@ -1111,158 +1111,11 @@ class WattologySettingsCard extends HTMLElement {
               </div>
               ${warningsHtml}
 
-              ${(() => {
-                const darkLoads = Array.isArray(d.dark_loads) ? d.dark_loads : [];
-                const collisions = Array.isArray(d.dark_load_collisions) ? d.dark_load_collisions : [];
-                const hyps = Array.isArray(d.hypothesized_dark_loads) ? d.hypothesized_dark_loads : [];
-                const availAreas = Array.isArray(d.available_areas) && d.available_areas.length ? d.available_areas : ["Unassigned"];
-                const mainPhases = (opts.phase_sensors || []).filter((p) => p && !String(p).startsWith("virtual:"));
-                const minW = Number(d.min_dark_load_watts || 300);
-                const dr = this._darkDraft;
-
-                const collHtml = collisions.length
-                  ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:8px;padding:8px 12px;font-size:12.5px;line-height:1.4">
-                      ${collisions.map((c) => `<div>⚠️ ${this._esc(c.message)}</div>`).join("")}
-                    </div>`
-                  : "";
-
-                const listHtml = darkLoads.length
-                  ? darkLoads
-                      .map((dl) => {
-                        const dotColor = dl.active ? "var(--success-color, #16a34a)" : "var(--secondary-text-color, #9e9e9e)";
-                        const statusTxt = dl.active ? `Active · ${Math.round(dl.watts_live)} W` : "Idle";
-                        const sigTxt = `${Math.round(dl.watts_total)} W${dl.phase_label ? ` · ${dl.phase_label}` : ""}`;
-                        return `
-                          <div class="dev-row" style="border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:10px;padding:10px 12px">
-                            <div style="min-width:0;flex:1">
-                              <div class="dev-name" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                                <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotColor}" title="${this._esc(statusTxt)}"></span>
-                                <span>${this._esc(dl.name)}</span>
-                                <span class="muted" style="font-size:12px;font-weight:400">· ${this._esc(dl.area)}</span>
-                              </div>
-                              <div class="dev-sub" style="margin-top:2px">
-                                ${this._esc(sigTxt)} · ${this._esc(statusTxt)}${dl.entity_id ? ` · <code>${this._esc(dl.entity_id)}</code>` : ""}
-                              </div>
-                            </div>
-                            <div class="btn-row">
-                              <button type="button" class="btn-secondary" style="padding:5px 10px;font-size:12px" data-edit-dark="${this._esc(dl.id)}">Edit</button>
-                              <button type="button" class="clear-btn" data-del-dark="${this._esc(dl.id)}" data-del-dark-name="${this._esc(dl.name)}" title="Delete unmonitored appliance">✕</button>
-                            </div>
-                          </div>
-                        `;
-                      })
-                      .join("")
-                  : `<div class="muted" style="font-size:13px">No unmonitored appliances configured yet. Add hardwired loads (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
-
-                const hypHtml = hyps.length
-                  ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--divider-color,rgba(127,127,127,0.26))">
-                      <div style="font-size:12.5px;font-weight:600;color:var(--secondary-text-color)">🔍 Hypothesized in the last hour</div>
-                      ${hyps
-                        .map((h) => {
-                          const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
-                          const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
-                          const whenTxt = h.active_now ? `Active now (${durM} min)` : `${agoM} min ago · ${durM} min`;
-                          const occTxt = h.occurrences > 1 ? ` · ${h.occurrences} pulses` : "";
-                          return `
-                            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:6px 10px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.07)">
-                              <div>
-                                <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${this._esc(h.phase_label)}` : ""}
-                                <span class="muted" style="margin-left:6px">${this._esc(whenTxt)}${this._esc(occTxt)}</span>
-                              </div>
-                              <div class="btn-row">
-                                <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Name &amp; Track</button>
-                                <button type="button" class="clear-btn" data-dismiss-hyp="${this._esc(h.sig)}" title="Dismiss for 24 h">✕</button>
-                              </div>
-                            </div>
-                          `;
-                        })
-                        .join("")}
-                    </div>`
-                  : "";
-
-                const editorHtml = dr
-                  ? `<div style="border:1px solid var(--primary-color,#03a9f4);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:rgba(var(--rgb-primary-color,3,169,244),0.04)">
-                      <div style="font-weight:600;font-size:13.5px">${dr.id ? "Edit Unmonitored Appliance" : "Add Unmonitored Appliance"}</div>
-                      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
-                        <div class="field">
-                          <label>Name</label>
-                          <div class="input-box"><input id="dark-inp-name" type="text" placeholder="e.g. Dishwasher, Oven" value="${this._esc(dr.name || "")}" /></div>
-                        </div>
-                        <div class="field">
-                          <label>Room / Area</label>
-                          <div class="input-box">
-                            <input id="dark-inp-area" list="wattology-areas-list" type="text" placeholder="Kitchen" value="${this._esc(dr.area || "Unassigned")}" />
-                            <datalist id="wattology-areas-list">
-                              ${availAreas.map((a) => `<option value="${this._esc(a)}"></option>`).join("")}
-                            </datalist>
-                          </div>
-                        </div>
-                      </div>
-                      <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
-                        <div class="field" style="flex:0 0 160px">
-                          <label>Power (min ${minW} W)</label>
-                          <div class="input-box">
-                            <input id="dark-inp-watts" type="number" min="${minW}" max="50000" step="10" value="${dr.watts_total ? Math.round(dr.watts_total) : ""}" placeholder="2000" />
-                            <span class="unit">W</span>
-                          </div>
-                        </div>
-                        ${
-                          mainPhases.length
-                            ? `<div class="field" style="flex:1;min-width:180px">
-                                <label>AC Phase(s) (optional — improves accuracy)</label>
-                                <div class="chips">
-                                  ${mainPhases
-                                    .map((pid, idx) => {
-                                      const on = (dr.phases || []).includes(pid);
-                                      return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-dark-phase="${this._esc(pid)}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
-                                    })
-                                    .join("")}
-                                </div>
-                              </div>`
-                            : ""
-                        }
-                        <div>
-                          ${
-                            this._darkCapturing
-                              ? `<button type="button" id="dark-capture-measure" class="btn-accent" style="padding:7px 12px;font-size:12.5px">📏 Measure ΔW</button>`
-                              : `<button type="button" id="dark-capture-start" class="btn-secondary" style="padding:7px 12px;font-size:12.5px" title="Snapshot current power, turn the appliance ON, and auto-measure its exact wattage and phase">🎯 Capture Live</button>`
-                          }
-                        </div>
-                      </div>
-                      ${this._darkCaptureMsg ? `<div style="font-size:12.5px;color:var(--primary-color)">${this._esc(this._darkCaptureMsg)}</div>` : ""}
-                      <div class="btn-row" style="justify-content:flex-end">
-                        <button type="button" id="dark-cancel" class="btn-ghost">Cancel</button>
-                        <button type="button" id="dark-save" class="btn-primary" ${this._saving ? "disabled" : ""}>${this._saving ? "Saving…" : "Save Appliance"}</button>
-                      </div>
-                    </div>`
-                  : "";
-
-                return `
-                  <div style="display:flex;flex-direction:column;gap:10px;padding:12px 14px;border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:12px">
-                    <div class="sec-header">
-                      <div>
-                        <div class="sec-title">Unmonitored Appliances (Dark Loads)</div>
-                        <div class="sec-sub">Hardwired or unswitched loads (≥ ${minW} W) tracked live from unexplained power as virtual HA sensors.</div>
-                      </div>
-                      ${
-                        !dr
-                          ? `<button type="button" id="add-dark-btn" class="btn-secondary">+ Add Appliance</button>`
-                          : ""
-                      }
-                    </div>
-                    ${collHtml}
-                    ${editorHtml}
-                    <div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>
-                    ${hypHtml}
-                  </div>
-                `;
-              })()}
-
               <div style="display:flex;flex-direction:column;gap:12px">
                 <div class="sec-header">
                   <div>
-                    <div class="sec-title">Device Wattage Overrides</div>
-                    <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the inferred value.</div>
+                    <div class="sec-title">Device Power</div>
+                    <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the modeled value.</div>
                     ${
                       (d.uncertain_devices || []).length
                         ? `<div class="sec-sub" style="margin-top:4px;color:var(--primary-color)">More data needed from: ${this._esc(
@@ -1285,6 +1138,153 @@ class WattologySettingsCard extends HTMLElement {
                 <div style="display:flex;flex-direction:column;gap:10px">
                   ${roomsHtml || `<div class="muted" style="text-align:center;padding:24px 0">No matching devices found.</div>`}
                 </div>
+
+                ${(() => {
+                  const darkLoads = Array.isArray(d.dark_loads) ? d.dark_loads : [];
+                  const collisions = Array.isArray(d.dark_load_collisions) ? d.dark_load_collisions : [];
+                  const hyps = Array.isArray(d.hypothesized_dark_loads) ? d.hypothesized_dark_loads : [];
+                  const availAreas = Array.isArray(d.available_areas) && d.available_areas.length ? d.available_areas : ["Unassigned"];
+                  const mainPhases = (opts.phase_sensors || []).filter((p) => p && !String(p).startsWith("virtual:"));
+                  const minW = Number(d.min_dark_load_watts || 300);
+                  const dr = this._darkDraft;
+
+                  const collHtml = collisions.length
+                    ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:8px;padding:8px 12px;font-size:12.5px;line-height:1.4">
+                        ${collisions.map((c) => `<div>⚠️ ${this._esc(c.message)}</div>`).join("")}
+                      </div>`
+                    : "";
+
+                  const listHtml = darkLoads.length
+                    ? darkLoads
+                        .map((dl) => {
+                          const dotColor = dl.active ? "var(--success-color, #16a34a)" : "var(--secondary-text-color, #9e9e9e)";
+                          const statusTxt = dl.active ? `Active · ${Math.round(dl.watts_live)} W` : "Idle";
+                          const sigTxt = `${Math.round(dl.watts_total)} W${dl.phase_label ? ` · ${dl.phase_label}` : ""}`;
+                          return `
+                            <div class="dev-row" style="border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:10px;padding:10px 12px">
+                              <div style="min-width:0;flex:1">
+                                <div class="dev-name" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                                  <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotColor}" title="${this._esc(statusTxt)}"></span>
+                                  <span>${this._esc(dl.name)}</span>
+                                  <span class="muted" style="font-size:12px;font-weight:400">· ${this._esc(dl.area)}</span>
+                                </div>
+                                <div class="dev-sub" style="margin-top:2px">
+                                  ${this._esc(sigTxt)} · ${this._esc(statusTxt)}${dl.entity_id ? ` · <code>${this._esc(dl.entity_id)}</code>` : ""}
+                                </div>
+                              </div>
+                              <div class="btn-row">
+                                <button type="button" class="btn-secondary" style="padding:5px 10px;font-size:12px" data-edit-dark="${this._esc(dl.id)}">Edit</button>
+                                <button type="button" class="clear-btn" data-del-dark="${this._esc(dl.id)}" data-del-dark-name="${this._esc(dl.name)}" title="Delete unmetered appliance">✕</button>
+                              </div>
+                            </div>
+                          `;
+                        })
+                        .join("")
+                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add hardwired or unswitched loads (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
+
+                  const hypHtml = hyps.length
+                    ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--divider-color,rgba(127,127,127,0.26))">
+                        <div style="font-size:12.5px;font-weight:600;color:var(--secondary-text-color)">🔍 Hypothesized in the last hour</div>
+                        ${hyps
+                          .map((h) => {
+                            const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
+                            const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
+                            const whenTxt = h.active_now ? `Active now (${durM} min)` : `${agoM} min ago · ${durM} min`;
+                            const occTxt = h.occurrences > 1 ? ` · ${h.occurrences} pulses` : "";
+                            return `
+                              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:6px 10px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.07)">
+                                <div>
+                                  <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${this._esc(h.phase_label)}` : ""}
+                                  <span class="muted" style="margin-left:6px">${this._esc(whenTxt)}${this._esc(occTxt)}</span>
+                                </div>
+                                <div class="btn-row">
+                                  <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Name &amp; Track</button>
+                                  <button type="button" class="clear-btn" data-dismiss-hyp="${this._esc(h.sig)}" title="Dismiss for 24 h">✕</button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join("")}
+                      </div>`
+                    : "";
+
+                  const editorHtml = dr
+                    ? `<div style="border:1px solid var(--primary-color,#03a9f4);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:rgba(var(--rgb-primary-color,3,169,244),0.04)">
+                        <div style="font-weight:600;font-size:13.5px">${dr.id ? "Edit Unmetered Appliance" : "Add Unmetered Appliance"}</div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                          <div class="field">
+                            <label>Name</label>
+                            <div class="input-box"><input id="dark-inp-name" type="text" placeholder="e.g. Dishwasher, Oven" value="${this._esc(dr.name || "")}" /></div>
+                          </div>
+                          <div class="field">
+                            <label>Room / Area</label>
+                            <div class="input-box">
+                              <input id="dark-inp-area" list="wattology-areas-list" type="text" placeholder="Kitchen" value="${this._esc(dr.area || "Unassigned")}" />
+                              <datalist id="wattology-areas-list">
+                                ${availAreas.map((a) => `<option value="${this._esc(a)}"></option>`).join("")}
+                              </datalist>
+                            </div>
+                          </div>
+                        </div>
+                        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
+                          <div class="field" style="flex:0 0 160px">
+                            <label>Power (min ${minW} W)</label>
+                            <div class="input-box">
+                              <input id="dark-inp-watts" type="number" min="${minW}" max="50000" step="10" value="${dr.watts_total ? Math.round(dr.watts_total) : ""}" placeholder="2000" />
+                              <span class="unit">W</span>
+                            </div>
+                          </div>
+                          ${
+                            mainPhases.length
+                              ? `<div class="field" style="flex:1;min-width:180px">
+                                  <label>AC Phase(s) (optional — improves accuracy)</label>
+                                  <div class="chips">
+                                    ${mainPhases
+                                      .map((pid, idx) => {
+                                        const on = (dr.phases || []).includes(pid);
+                                        return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-dark-phase="${this._esc(pid)}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
+                                      })
+                                      .join("")}
+                                  </div>
+                                </div>`
+                              : ""
+                          }
+                          <div>
+                            ${
+                              this._darkCapturing
+                                ? `<button type="button" id="dark-capture-measure" class="btn-accent" style="padding:7px 12px;font-size:12.5px">📏 Measure ΔW</button>`
+                                : `<button type="button" id="dark-capture-start" class="btn-secondary" style="padding:7px 12px;font-size:12.5px" title="Snapshot current power, turn the appliance ON, and auto-measure its exact wattage and phase">🎯 Capture Live</button>`
+                            }
+                          </div>
+                        </div>
+                        ${this._darkCaptureMsg ? `<div style="font-size:12.5px;color:var(--primary-color)">${this._esc(this._darkCaptureMsg)}</div>` : ""}
+                        <div class="btn-row" style="justify-content:flex-end">
+                          <button type="button" id="dark-cancel" class="btn-ghost">Cancel</button>
+                          <button type="button" id="dark-save" class="btn-primary" ${this._saving ? "disabled" : ""}>${this._saving ? "Saving…" : "Save Appliance"}</button>
+                        </div>
+                      </div>`
+                    : "";
+
+                  return `
+                    <div style="display:flex;flex-direction:column;gap:10px;margin-top:6px;padding:12px 14px;border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:12px">
+                      <div class="sec-header">
+                        <div>
+                          <div class="sec-title">Unmetered Appliances</div>
+                          <div class="sec-sub">Hardwired or unswitched loads (≥ ${minW} W) tracked live from unexplained power as virtual HA sensors.</div>
+                        </div>
+                        ${
+                          !dr
+                            ? `<button type="button" id="add-dark-btn" class="btn-secondary">+ Add Appliance</button>`
+                            : ""
+                        }
+                      </div>
+                      ${collHtml}
+                      ${editorHtml}
+                      <div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>
+                      ${hypHtml}
+                    </div>
+                  `;
+                })()}
               </div>
             </div>
 
@@ -2257,7 +2257,7 @@ class WattologyTopConsumersCard extends HTMLElement {
         : `${watts}&nbsp;W`;
 
       const darkTag = c.kind === "dark_load"
-        ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmonitored appliance detected from power residual">Detected</span>`
+        ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmetered appliance detected from power residual">Detected</span>`
         : "";
       const isExpandable = _wattologyDetailsAddInfo(name, details);
       const nameCell = isExpandable
