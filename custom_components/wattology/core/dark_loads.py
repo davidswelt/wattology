@@ -61,16 +61,10 @@ def format_phase_labels(phases: list[str]) -> str:
     return " + ".join(labels)
 
 
-def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> dict[str, Any] | None:
-    """Validate and normalize a dark-load definition dict."""
+def _normalize_signature(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize a single `(watts_total, watts_by_phase, phases)` signature."""
     if not isinstance(raw, dict):
         return None
-    name = str(raw.get("name") or "").strip()
-    if not name:
-        return None
-    area = str(raw.get("area") or "Unassigned").strip() or "Unassigned"
-
-    # Parse per-phase watts map (optional; empty means single-meter / any-phase matching)
     raw_bp = raw.get("watts_by_phase")
     clean_bp: dict[str, float] = {}
     if isinstance(raw_bp, dict):
@@ -92,7 +86,6 @@ def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> di
     if not math.isfinite(wt):
         wt = 0.0
 
-    # If phases list was provided with watts_total (e.g. manual UI entry), split evenly
     raw_phases = raw.get("phases")
     if not clean_bp and isinstance(raw_phases, list) and wt >= MIN_DARK_LOAD_WATTS:
         valid_p = [str(p).strip() for p in raw_phases if str(p).strip() and not str(p).strip().startswith("virtual:")]
@@ -100,13 +93,70 @@ def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> di
             per_p = round(wt / len(valid_p), 1)
             clean_bp = {p: per_p for p in dict.fromkeys(valid_p)}
 
-    if clean_bp:
-        wt = round(sum(clean_bp.values()), 1)
-    else:
-        wt = round(wt, 1)
-
+    wt = round(sum(clean_bp.values()), 1) if clean_bp else round(wt, 1)
     if wt < MIN_DARK_LOAD_WATTS or wt > 50000.0:
         return None
+    phases = sorted(clean_bp.keys())
+    return {
+        "watts_total": wt,
+        "watts_by_phase": clean_bp,
+        "phases": phases,
+        "phase_label": format_phase_labels(phases),
+    }
+
+
+def dark_load_signatures(dl: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return normalized list of power signatures for a dark load (backwards-compatible)."""
+    raw_sigs = dl.get("signatures")
+    if isinstance(raw_sigs, list) and raw_sigs:
+        out = [s for s in (_normalize_signature(x) for x in raw_sigs) if s is not None]
+        if out:
+            return out
+    single = _normalize_signature(dl)
+    return [single] if single is not None else []
+
+
+def best_signature_for_watts(dl: dict[str, Any], watts_live: float) -> dict[str, Any]:
+    """Return the signature of `dl` whose `watts_total` is closest to `watts_live`."""
+    sigs = dark_load_signatures(dl)
+    if not sigs:
+        return {"watts_total": float(dl.get("watts_total") or 0.0), "watts_by_phase": dict(dl.get("watts_by_phase") or {}), "phases": list(dl.get("phases") or []), "phase_label": str(dl.get("phase_label") or "")}
+    return min(sigs, key=lambda s: abs(float(s["watts_total"]) - float(watts_live)))
+
+
+def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> dict[str, Any] | None:
+    """Validate and normalize a dark-load definition dict (1 or more wattage signatures)."""
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        return None
+    area = str(raw.get("area") or "Unassigned").strip() or "Unassigned"
+
+    sigs: list[dict[str, Any]] = []
+    raw_sigs = raw.get("signatures")
+    if isinstance(raw_sigs, list) and raw_sigs:
+        for item in raw_sigs:
+            ns = _normalize_signature(item)
+            if ns is None:
+                continue
+            # Deduplicate near-identical signatures on the same appliance
+            if any(
+                s["phases"] == ns["phases"] and abs(s["watts_total"] - ns["watts_total"]) <= 25.0
+                for s in sigs
+            ):
+                continue
+            sigs.append(ns)
+    if not sigs:
+        single = _normalize_signature(raw)
+        if single is not None:
+            sigs.append(single)
+    if not sigs:
+        return None
+
+    # Sort highest wattage first so primary `watts_total` is deterministic
+    sigs.sort(key=lambda s: -float(s["watts_total"]))
+    primary = sigs[0]
 
     dl_id = str(raw.get("id") or "").strip()
     if not dl_id:
@@ -118,15 +168,17 @@ def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> di
             dl_id = f"{base}_{idx}"
             idx += 1
 
-    phases = sorted(clean_bp.keys())
+    all_phases = sorted({p for s in sigs for p in s["phases"]})
     return {
         "id": dl_id,
         "name": name[:60],
         "area": area[:60],
-        "watts_total": wt,
-        "watts_by_phase": clean_bp,
-        "phases": phases,
-        "phase_label": format_phase_labels(phases),
+        "watts_total": primary["watts_total"],
+        "watts_by_phase": dict(primary["watts_by_phase"]),
+        "phases": list(primary["phases"]),
+        "phase_label": primary["phase_label"],
+        "all_phases": all_phases,
+        "signatures": sigs,
     }
 
 
@@ -146,28 +198,38 @@ def normalize_dark_loads_list(raw_list: Any) -> list[dict[str, Any]]:
 
 
 def find_dark_load_collisions(dark_loads: list[dict[str, Any]], *, rel_tol: float = 0.15) -> list[dict[str, Any]]:
-    """Return warning dicts for pairs of dark loads with overlapping `(phase, watts)` signatures."""
+    """Return warning dicts for pairs of dark loads with any overlapping `(phase, watts)` signature."""
     collisions: list[dict[str, Any]] = []
     for i in range(len(dark_loads)):
         a = dark_loads[i]
-        pa = set(a.get("phases") or [])
-        wa = float(a.get("watts_total") or 0.0)
+        sigs_a = dark_load_signatures(a)
         for j in range(i + 1, len(dark_loads)):
             b = dark_loads[j]
-            pb = set(b.get("phases") or [])
-            wb = float(b.get("watts_total") or 0.0)
-            # Same phase set (or either is single-meter/unassigned-phase)
-            same_scope = (not pa) or (not pb) or (pa == pb)
-            if not same_scope:
-                continue
-            hi = max(wa, wb, 1.0)
-            if abs(wa - wb) <= max(100.0, rel_tol * hi):
-                scope_lbl = a.get("phase_label") or b.get("phase_label") or "whole-house total"
+            sigs_b = dark_load_signatures(b)
+            matched_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+            for sa in sigs_a:
+                pa = set(sa.get("phases") or [])
+                wa = float(sa.get("watts_total") or 0.0)
+                for sb in sigs_b:
+                    pb = set(sb.get("phases") or [])
+                    wb = float(sb.get("watts_total") or 0.0)
+                    same_scope = (not pa) or (not pb) or (pa == pb)
+                    if not same_scope:
+                        continue
+                    hi = max(wa, wb, 1.0)
+                    if abs(wa - wb) <= max(100.0, rel_tol * hi):
+                        matched_pair = (sa, sb)
+                        break
+                if matched_pair is not None:
+                    break
+            if matched_pair is not None:
+                sa, sb = matched_pair
+                scope_lbl = sa.get("phase_label") or sb.get("phase_label") or "whole-house total"
                 collisions.append({
                     "ids": [a["id"], b["id"]],
                     "names": [a["name"], b["name"]],
                     "message": (
-                        f"{a['name']} ({wa:.0f} W) and {b['name']} ({wb:.0f} W) share {scope_lbl} "
+                        f"{a['name']} ({sa['watts_total']:.0f} W) and {b['name']} ({sb['watts_total']:.0f} W) share {scope_lbl} "
                         "with similar wattage and may be ambiguous when running."
                     ),
                 })
@@ -198,27 +260,35 @@ def match_dark_loads_live(
     if avail_tot < MIN_DARK_LOAD_WATTS * STAY_ON_RATIO:
         return {}
 
-    # Filter to individually feasible candidates (must be physically supported by current residual)
+    # Expand each appliance's power signatures into feasible candidates (mutually exclusive per appliance ID)
     candidates: list[dict[str, Any]] = []
     for dl in dark_loads:
         dl_id = str(dl.get("id") or "")
-        wt = float(dl.get("watts_total") or 0.0)
-        if not dl_id or dl_id in excl_set or wt < MIN_DARK_LOAD_WATTS:
+        if not dl_id or dl_id in excl_set:
             continue
         ratio_req = STAY_ON_RATIO if dl_id in prev_set else TURN_ON_RATIO
-        bp: dict[str, float] = dl.get("watts_by_phase") or {}
-        if has_phases and bp and all(ps in resid_by_phase for ps in bp):
-            if all(float(resid_by_phase[ps]) >= ratio_req * w_p for ps, w_p in bp.items()):
-                candidates.append(dl)
-        else:
-            if avail_tot >= ratio_req * wt:
-                candidates.append(dl)
+        for sig in dark_load_signatures(dl):
+            wt = float(sig.get("watts_total") or 0.0)
+            if wt < MIN_DARK_LOAD_WATTS:
+                continue
+            bp: dict[str, float] = sig.get("watts_by_phase") or {}
+            feasible = (
+                all(float(resid_by_phase[ps]) >= ratio_req * w_p for ps, w_p in bp.items())
+                if (has_phases and bp and all(ps in resid_by_phase for ps in bp))
+                else (avail_tot >= ratio_req * wt)
+            )
+            if feasible:
+                candidates.append({
+                    "id": dl_id,
+                    "watts_total": wt,
+                    "watts_by_phase": bp,
+                })
 
     if not candidates:
         return {}
 
-    # Exact subset search (up to 3 simultaneous dark loads when <= 12 candidates; greedy otherwise)
-    max_k = min(3, len(candidates))
+    # Exact subset search (up to 3 simultaneous distinct appliances when <= 12 candidates; greedy otherwise)
+    max_k = min(3, len({c["id"] for c in candidates}))
 
     def _score_subset(sub: tuple[dict[str, Any], ...]) -> tuple[float, int, float] | None:
         sum_by_p: dict[str, float] = {}
@@ -311,6 +381,9 @@ def match_dark_loads_live(
     if len(candidates) <= 12:
         for k in range(1, max_k + 1):
             for sub in combinations(candidates, k):
+                # Mutual exclusion: at most one power signature per appliance may be active at once
+                if k > 1 and len({c["id"] for c in sub}) < k:
+                    continue
                 sc = _score_subset(sub)
                 if sc is not None and (best_score is None or sc < best_score):
                     best_score = sc
@@ -320,22 +393,27 @@ def match_dark_loads_live(
         rem_p = {ps: max(0.0, float(v)) for ps, v in resid_by_phase.items()}
         rem_tot = avail_tot
         chosen: list[dict[str, Any]] = []
+        chosen_ids: set[str] = set()
         ordered = sorted(
             candidates,
             key=lambda d: (d["id"] not in prev_set, -float(d["watts_total"])),
         )
         for dl in ordered:
+            if dl["id"] in chosen_ids:
+                continue
             wt = float(dl["watts_total"])
             bp = dl.get("watts_by_phase") or {}
             ratio_req = STAY_ON_RATIO if dl["id"] in prev_set else TURN_ON_RATIO
             if has_phases and bp and all(ps in rem_p for ps in bp):
                 if all(rem_p[ps] >= ratio_req * w_p for ps, w_p in bp.items()):
                     chosen.append(dl)
+                    chosen_ids.add(dl["id"])
                     for ps, w_p in bp.items():
                         rem_p[ps] = max(0.0, rem_p[ps] - w_p)
                     rem_tot = max(0.0, rem_tot - wt)
             elif rem_tot >= ratio_req * wt:
                 chosen.append(dl)
+                chosen_ids.add(dl["id"])
                 rem_tot = max(0.0, rem_tot - wt)
         cand_sub = tuple(chosen)
         best_sub = cand_sub if _score_subset(cand_sub) is not None else ()
@@ -403,7 +481,7 @@ def evaluate_dark_loads_on_residuals(
             dl = dl_by_id.get(dl_id)
             if not dl or not phase_keys:
                 continue
-            bp = dl.get("watts_by_phase") or {}
+            bp = best_signature_for_watts(dl, w_live).get("watts_by_phase") or {}
             bp_sum = sum(float(v) for v in bp.values()) if bp else 0.0
             if bp and bp_sum > 1e-6:
                 for ps, w_p in bp.items():
@@ -565,11 +643,14 @@ def detect_unidentified_loads(
         if configured_dark_loads:
             already_tracked = False
             for dl in configured_dark_loads:
-                dl_p = sorted(dl.get("phases") or [])
-                dl_w = float(dl.get("watts_total") or 0.0)
-                same_ph = (not dl_p) or (dl_p == phases)
-                if same_ph and abs(dl_w - w_tot) <= max(120.0, 0.20 * max(dl_w, w_tot, 1.0)):
-                    already_tracked = True
+                for dl_sig in dark_load_signatures(dl):
+                    dl_p = sorted(dl_sig.get("phases") or [])
+                    dl_w = float(dl_sig.get("watts_total") or 0.0)
+                    same_ph = (not dl_p) or (dl_p == phases)
+                    if same_ph and abs(dl_w - w_tot) <= max(120.0, 0.20 * max(dl_w, w_tot, 1.0)):
+                        already_tracked = True
+                        break
+                if already_tracked:
                     break
             if already_tracked:
                 continue

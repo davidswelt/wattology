@@ -1308,7 +1308,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cur_ts = float(now_ts) if now_ts is not None else time.time()
         dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
         dl = next((d for d in dark_loads if d["id"] == key), None)
-        phases = list(dl.get("phases") or []) if dl else []
+        phases = list(dl.get("all_phases") or dl.get("phases") or []) if dl else []
         self._rejected_dark_loads[key] = (cur_ts + max(30.0, float(ttl_s)), phases)
         self._active_dark_ids.discard(key)
         self._live_rooms_cache = None

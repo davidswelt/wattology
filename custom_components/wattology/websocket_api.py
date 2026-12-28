@@ -36,6 +36,7 @@ from .const import (
 from .core.backends import TOPOLOGY_PREFETCH_HOURS
 from .core.dark_loads import (
     MIN_DARK_LOAD_WATTS,
+    dark_load_signatures,
     find_dark_load_collisions,
     normalize_dark_load,
     normalize_dark_loads_list,
@@ -635,11 +636,13 @@ def async_register_websocket_commands(hass: Any) -> None:
         {
             vol.Required("type"): "wattology/save_dark_load",
             vol.Optional("dark_load_id"): str,
-            vol.Required("name"): str,
+            vol.Optional("append_to_id"): str,
+            vol.Optional("name", default=""): str,
             vol.Optional("area", default="Unassigned"): str,
             vol.Optional("watts_total", default=0.0): vol.Coerce(float),
             vol.Optional("watts_by_phase", default={}): {str: vol.Coerce(float)},
             vol.Optional("phases", default=[]): [str],
+            vol.Optional("signatures"): [dict],
             vol.Optional("dismiss_sig"): str,
         }
     )
@@ -652,19 +655,52 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
-        edit_id = str(msg.get("dark_load_id") or "").strip()
-        other_ids = {d["id"] for d in cur_list if d["id"] != edit_id}
-        norm = normalize_dark_load(
-            {
-                "id": edit_id,
-                "name": msg.get("name"),
-                "area": msg.get("area"),
-                "watts_total": msg.get("watts_total"),
-                "watts_by_phase": msg.get("watts_by_phase"),
-                "phases": msg.get("phases"),
-            },
-            existing_ids=other_ids,
-        )
+        append_to_id = str(msg.get("append_to_id") or "").strip()
+        if append_to_id:
+            target = next((d for d in cur_list if d["id"] == append_to_id), None)
+            if target is None:
+                connection.send_error(msg["id"], "not_found", "Target unmetered appliance not found")
+                return
+            incoming_sigs = dark_load_signatures(
+                {
+                    "watts_total": msg.get("watts_total"),
+                    "watts_by_phase": msg.get("watts_by_phase"),
+                    "phases": msg.get("phases"),
+                    "signatures": msg.get("signatures"),
+                }
+            )
+            if not incoming_sigs:
+                connection.send_error(
+                    msg["id"],
+                    "invalid_dark_load",
+                    f"Provide a wattage of at least {MIN_DARK_LOAD_WATTS:.0f} W.",
+                )
+                return
+            other_ids = {d["id"] for d in cur_list if d["id"] != append_to_id}
+            norm = normalize_dark_load(
+                {
+                    "id": target["id"],
+                    "name": target["name"],
+                    "area": target["area"],
+                    "signatures": list(dark_load_signatures(target)) + incoming_sigs,
+                },
+                existing_ids=other_ids,
+            )
+        else:
+            edit_id = str(msg.get("dark_load_id") or "").strip()
+            other_ids = {d["id"] for d in cur_list if d["id"] != edit_id}
+            norm = normalize_dark_load(
+                {
+                    "id": edit_id,
+                    "name": msg.get("name"),
+                    "area": msg.get("area"),
+                    "watts_total": msg.get("watts_total"),
+                    "watts_by_phase": msg.get("watts_by_phase"),
+                    "phases": msg.get("phases"),
+                    "signatures": msg.get("signatures"),
+                },
+                existing_ids=other_ids,
+            )
         if norm is None:
             connection.send_error(
                 msg["id"],

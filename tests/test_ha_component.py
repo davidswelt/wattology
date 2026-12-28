@@ -2987,6 +2987,196 @@ class TestHAComponent(unittest.TestCase):
             else:
                 sys.modules["homeassistant.components.websocket_api"] = prev_ws
 
+    def test_dark_load_multi_wattage_signatures(self) -> None:
+        """Unmetered appliances support multiple wattages with mutual exclusion and append_to_id."""
+        import numpy as np
+        import custom_components.wattology.binary_sensor as bs_mod
+        import custom_components.wattology.websocket_api as ws_mod
+        from custom_components.wattology.const import CONF_DARK_LOADS, DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.core.dark_loads import (
+            detect_unidentified_loads,
+            evaluate_dark_loads_on_residuals,
+            find_dark_load_collisions,
+            match_dark_loads_live,
+            normalize_dark_load,
+        )
+
+        # 1. Normalization: legacy single-wattage + multi-wattage deduplication & sorting
+        legacy = normalize_dark_load(
+            {"name": "Kettle", "area": "Kitchen", "watts_total": 1800, "phases": ["sensor.pa"]}
+        )
+        self.assertIsNotNone(legacy)
+        self.assertEqual(len(legacy["signatures"]), 1)
+        self.assertEqual(legacy["all_phases"], ["sensor.pa"])
+
+        heater = normalize_dark_load(
+            {
+                "name": "Space Heater",
+                "area": "Bedroom",
+                "signatures": [
+                    {"watts_total": 750, "phases": ["sensor.pc"]},
+                    {"watts_total": 765, "phases": ["sensor.pc"]},  # within 25 W -> deduped
+                    {"watts_total": 1500, "phases": ["sensor.pc"]},
+                ],
+            }
+        )
+        self.assertIsNotNone(heater)
+        self.assertEqual([s["watts_total"] for s in heater["signatures"]], [1500.0, 750.0])
+        self.assertEqual(heater["watts_total"], 1500.0)
+        self.assertEqual(heater["all_phases"], ["sensor.pc"])
+
+        # 2. Mutually exclusive matching across low, high, transitions, and 2250 W non-sum
+        blender = normalize_dark_load(
+            {"name": "Blender", "area": "Kitchen", "watts_total": 800, "phases": ["sensor.pa"]}
+        )
+        loads = [heater, blender]
+
+        # Low setting (750 W)
+        m_low = match_dark_loads_live(loads, resid_by_phase={"sensor.pa": 0.0, "sensor.pc": 760.0}, resid_total=760.0)
+        self.assertEqual(set(m_low.keys()), {"space_heater"})
+        self.assertAlmostEqual(m_low["space_heater"], 750.0, delta=5.0)
+
+        # Transition low -> high (1500 W) while previously active
+        m_high = match_dark_loads_live(
+            loads,
+            resid_by_phase={"sensor.pa": 0.0, "sensor.pc": 1480.0},
+            resid_total=1480.0,
+            prev_active_ids={"space_heater"},
+        )
+        self.assertEqual(set(m_high.keys()), {"space_heater"})
+        self.assertAlmostEqual(m_high["space_heater"], 1480.0, delta=5.0)
+
+        # Mutual exclusion: 2250 W (= 750 + 1500) on Phase C must NOT sum two signatures of Space Heater!
+        m_no_sum = match_dark_loads_live(loads, resid_by_phase={"sensor.pa": 0.0, "sensor.pc": 2250.0}, resid_total=2250.0)
+        self.assertEqual(m_no_sum, {})
+
+        # Co-occurring distinct appliances across phases still match together
+        m_both = match_dark_loads_live(loads, resid_by_phase={"sensor.pa": 810.0, "sensor.pc": 755.0}, resid_total=1565.0)
+        self.assertEqual(set(m_both.keys()), {"space_heater", "blender"})
+        self.assertAlmostEqual(m_both["space_heater"], 750.0, delta=5.0)
+        self.assertAlmostEqual(m_both["blender"], 800.0, delta=5.0)
+
+        # 3. Collision detection catches secondary-signature overlap on same phase
+        toaster = normalize_dark_load(
+            {"name": "Toaster", "area": "Kitchen", "watts_total": 780, "phases": ["sensor.pc"]}
+        )
+        colls = find_dark_load_collisions([heater, toaster])
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["ids"], ["space_heater", "toaster"])
+
+        # 4. Hypothesis suppression checks secondary signatures
+        t0 = 1_700_000_000.0
+        samples = [(t0 + i * 15.0, {"sensor.pc": 755.0}, 755.0) for i in range(10)]
+        hyps = detect_unidentified_loads(samples, now_ts=t0 + 150.0, configured_dark_loads=[heater])
+        self.assertEqual(hyps, [])
+
+        # 5. Post-fit test R²/MAE evaluation credits both 750 W and 1500 W intervals accurately
+        n = 30
+        resid_tot = np.zeros(n, dtype=float)
+        resid_tot[5:12] = 750.0
+        resid_tot[15:24] = 1500.0
+        dark_by_p, dark_tot, active_rows = evaluate_dark_loads_on_residuals(
+            [heater], {"sensor.pc": resid_tot.copy()}, resid_tot
+        )
+        self.assertEqual(active_rows, 16)
+        self.assertLess(float(np.max(np.abs(resid_tot - dark_tot))), 1.0)
+        self.assertLess(float(np.max(np.abs(resid_tot - dark_by_p["sensor.pc"]))), 1.0)
+
+        # 6. End-to-end WS: append_to_id adds a wattage without creating a second binary_sensor
+        handlers: dict[str, Any] = {}
+        ws_stub = types.ModuleType("homeassistant.components.websocket_api")
+        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+        ws_stub.require_admin = lambda fn: fn
+        ws_stub.async_response = lambda fn: fn
+        ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
+        prev_ws = sys.modules.get("homeassistant.components.websocket_api")
+        sys.modules["homeassistant.components.websocket_api"] = ws_stub
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.results: list[dict[str, Any]] = []
+
+            def send_result(self, _id: int, payload: dict[str, Any]) -> None:
+                self.results.append(payload)
+
+            def send_error(self, _id: int, code: str, msg: str) -> None:
+                raise AssertionError(f"Unexpected WS error {code}: {msg}")
+
+        try:
+            hass = _FakeHass([
+                {"entity_id": "sensor.tot", "state": "1050", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+                {"entity_id": "sensor.pa", "state": "150", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+                {"entity_id": "sensor.pb", "state": "900", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            ])
+            entry = types.SimpleNamespace(
+                entry_id="dark_multi_1",
+                data={},
+                options={},
+                async_on_unload=lambda _cb: None,
+            )
+            coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+            coord.model = {
+                "total_sensor": "sensor.tot",
+                "phase_sensors": ["sensor.pa", "sensor.pb"],
+                "baseline_total": 300.0,
+                "baseline_by_phase": {"sensor.pa": 150.0, "sensor.pb": 150.0},
+                "features": [],
+                "metered_consumers": [],
+                "meter_topology": {"topology": "2-phase", "description": "2-phase"},
+            }
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+            hass.data[DOMAIN] = {entry.entry_id: coord}
+            ws_mod.async_register_websocket_commands(hass)
+            conn = _FakeConn()
+
+            added_bs: list[Any] = []
+            asyncio.run(bs_mod.async_setup_entry(hass, entry, lambda ents: added_bs.extend(ents)))
+
+            # Create Space Heater with 1500 W first
+            asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
+                "id": 1,
+                "name": "Space Heater",
+                "area": "Bedroom",
+                "watts_total": 1500.0,
+                "watts_by_phase": {"sensor.pb": 1500.0},
+                "phases": ["sensor.pb"],
+            }))
+            self.assertEqual(len(added_bs), 1)
+            dl_ent = added_bs[0]
+            # Currently Phase B residual is 750 W -> 1500 W alone does not match
+            self.assertFalse(dl_ent.is_on)
+
+            # Append 750 W via append_to_id -> still ONE binary_sensor, now matches 750 W live!
+            asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
+                "id": 2,
+                "append_to_id": "space_heater",
+                "watts_total": 750.0,
+                "watts_by_phase": {"sensor.pb": 750.0},
+                "phases": ["sensor.pb"],
+            }))
+            self.assertEqual(len(entry.options[CONF_DARK_LOADS]), 1)
+            self.assertEqual(len(added_bs), 1)
+            self.assertEqual(dl_ent.extra_state_attributes["watts_signatures"], [1500, 750])
+            self.assertTrue(dl_ent.is_on)
+            self.assertAlmostEqual(dl_ent.extra_state_attributes["watts_live"], 750.0, delta=5.0)
+
+            # Full signatures edit can remove the 750 W signature cleanly
+            asyncio.run(handlers["ws_save_dark_load"](hass, conn, {
+                "id": 3,
+                "dark_load_id": "space_heater",
+                "name": "Space Heater",
+                "area": "Bedroom",
+                "signatures": [{"watts_total": 1500.0, "phases": ["sensor.pb"]}],
+            }))
+            self.assertEqual(dl_ent.extra_state_attributes["watts_signatures"], [1500])
+            self.assertFalse(dl_ent.is_on)
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("homeassistant.components.websocket_api", None)
+            else:
+                sys.modules["homeassistant.components.websocket_api"] = prev_ws
+
 
 if __name__ == "__main__":
     unittest.main()

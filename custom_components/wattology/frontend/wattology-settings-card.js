@@ -27,8 +27,8 @@ class WattologySettingsCard extends HTMLElement {
     this._validatingTopo = false;
     this._validateSeq = 0;
     this._validateTimer = null;
-    this._darkDraft = null; // {id, name, area, watts_total, phases, watts_by_phase, dismiss_sig}
-    this._darkCapturing = false;
+    this._darkDraft = null; // {id, name, area, signatures: [{watts_total, phases, watts_by_phase}], dismiss_sig}
+    this._darkCaptureIdx = null;
     this._darkCaptureMsg = null;
     this._onDocKeyDown = (e) => {
       if (e.key === "Escape" && (this._openDropdown || this._confirmExport)) {
@@ -402,20 +402,54 @@ class WattologySettingsCard extends HTMLElement {
     }, immediate ? 0 : 250);
   }
 
+  _formatDarkLoadSigs(dl) {
+    const rawSigs = Array.isArray(dl?.signatures) && dl.signatures.length
+      ? dl.signatures
+      : [{ watts_total: dl?.watts_total, phase_label: dl?.phase_label }];
+    const labels = rawSigs.map((s) => String(s.phase_label || "").trim());
+    const uniqLabels = Array.from(new Set(labels));
+    if (uniqLabels.length <= 1) {
+      const wStr = rawSigs.map((s) => `${Math.round(Number(s.watts_total || 0))} W`).join(", ");
+      const ph = uniqLabels[0] || "";
+      return ph ? `${wStr} · ${ph}` : wStr;
+    }
+    return rawSigs
+      .map((s) => {
+        const w = `${Math.round(Number(s.watts_total || 0))} W`;
+        const ph = String(s.phase_label || "").trim();
+        return ph ? `${w} (${ph})` : w;
+      })
+      .join(", ");
+  }
+
   async _saveDarkLoad() {
     if (!this._hass || this._saving || !this._darkDraft) return;
     const dr = this._darkDraft;
     const name = String(dr.name || "").trim();
     const area = String(dr.area || "Unassigned").trim() || "Unassigned";
-    const wt = Number(dr.watts_total || 0);
     const minW = Number(this._data?.min_dark_load_watts || 300);
     if (!name) {
       this._error = "Enter a name for the unmetered appliance.";
       this._render();
       return;
     }
-    if (!Number.isFinite(wt) || wt < minW) {
-      this._error = `Power must be at least ${minW} W.`;
+    const rawSigs = Array.isArray(dr.signatures) ? dr.signatures : [];
+    const cleanSigs = [];
+    for (const s of rawSigs) {
+      const wt = Number(s?.watts_total || 0);
+      if (!Number.isFinite(wt) || wt < minW) {
+        this._error = `Each wattage must be at least ${minW} W.`;
+        this._render();
+        return;
+      }
+      cleanSigs.push({
+        watts_total: wt,
+        phases: Array.isArray(s.phases) ? s.phases : [],
+        watts_by_phase: s.watts_by_phase && Object.keys(s.watts_by_phase).length ? s.watts_by_phase : {},
+      });
+    }
+    if (!cleanSigs.length) {
+      this._error = `Add at least one wattage of ${minW} W or more.`;
       this._render();
       return;
     }
@@ -423,23 +457,26 @@ class WattologySettingsCard extends HTMLElement {
     this._error = null;
     this._render();
     try {
+      const primary = cleanSigs[0];
       const payload = {
         type: "wattology/save_dark_load",
         name,
         area,
-        watts_total: wt,
-        phases: Array.isArray(dr.phases) ? dr.phases : [],
-        watts_by_phase: dr.watts_by_phase && Object.keys(dr.watts_by_phase).length ? dr.watts_by_phase : {},
+        watts_total: primary.watts_total,
+        phases: primary.phases,
+        watts_by_phase: primary.watts_by_phase,
+        signatures: cleanSigs,
       };
       if (dr.id) payload.dark_load_id = dr.id;
       if (dr.dismiss_sig) payload.dismiss_sig = dr.dismiss_sig;
       const res = await this._hass.callWS(payload);
       this._data = res;
       this._darkDraft = null;
-      this._darkCapturing = false;
+      this._darkCaptureIdx = null;
       this._darkCaptureMsg = null;
       this._saving = false;
-      this._showToast(`Saved unmetered appliance "${name}" (${Math.round(wt)} W · ${area}).`);
+      const wSummary = cleanSigs.map((s) => `${Math.round(s.watts_total)} W`).join(", ");
+      this._showToast(`Saved unmetered appliance "${name}" (${wSummary} · ${area}).`);
     } catch (err) {
       this._saving = false;
       this._error = (err && err.message) || String(err);
@@ -485,8 +522,11 @@ class WattologySettingsCard extends HTMLElement {
     }
   }
 
-  async _captureDarkLoad(action) {
+  async _captureDarkLoad(action, idx = 0) {
     if (!this._hass || !this._darkDraft) return;
+    const sigs = this._darkDraft.signatures || [];
+    const targetIdx = action === "measure" && this._darkCaptureIdx !== null ? this._darkCaptureIdx : idx;
+    if (!sigs[targetIdx]) return;
     this._error = null;
     try {
       const res = await this._hass.callWS({
@@ -494,15 +534,15 @@ class WattologySettingsCard extends HTMLElement {
         action,
       });
       if (action === "start") {
-        this._darkCapturing = true;
+        this._darkCaptureIdx = targetIdx;
         this._darkCaptureMsg = "Baseline captured. Turn the appliance ON now, wait ~10 s, then click Measure ΔW.";
       } else {
-        this._darkCapturing = false;
+        this._darkCaptureIdx = null;
         if (res && res.ok) {
-          this._darkDraft.watts_total = Math.round(Number(res.watts_total || 0));
-          this._darkDraft.phases = Array.isArray(res.phases) ? [...res.phases] : [];
-          this._darkDraft.watts_by_phase = res.watts_by_phase ? { ...res.watts_by_phase } : {};
-          this._darkCaptureMsg = `Captured ${this._darkDraft.watts_total} W${res.phase_label ? ` (${res.phase_label})` : ""}.`;
+          sigs[targetIdx].watts_total = Math.round(Number(res.watts_total || 0));
+          sigs[targetIdx].phases = Array.isArray(res.phases) ? [...res.phases] : [];
+          sigs[targetIdx].watts_by_phase = res.watts_by_phase ? { ...res.watts_by_phase } : {};
+          this._darkCaptureMsg = `Captured ${sigs[targetIdx].watts_total} W${res.phase_label ? ` (${res.phase_label})` : ""}.`;
         } else {
           this._darkCaptureMsg = null;
           this._error = (res && res.error) || "Could not measure power jump.";
@@ -510,7 +550,7 @@ class WattologySettingsCard extends HTMLElement {
       }
       this._render();
     } catch (err) {
-      this._darkCapturing = false;
+      this._darkCaptureIdx = null;
       this._error = (err && err.message) || String(err);
       this._render();
     }
@@ -1159,7 +1199,7 @@ class WattologySettingsCard extends HTMLElement {
                         .map((dl) => {
                           const dotColor = dl.active ? "var(--success-color, #16a34a)" : "var(--secondary-text-color, #9e9e9e)";
                           const statusTxt = dl.active ? `Active · ${Math.round(dl.watts_live)} W` : "Idle";
-                          const sigTxt = `${Math.round(dl.watts_total)} W${dl.phase_label ? ` · ${dl.phase_label}` : ""}`;
+                          const sigTxt = this._formatDarkLoadSigs(dl);
                           return `
                             <div class="dev-row" style="border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:10px;padding:10px 12px">
                               <div style="min-width:0;flex:1">
@@ -1211,6 +1251,24 @@ class WattologySettingsCard extends HTMLElement {
                   const editorHtml = dr
                     ? `<div style="border:1px solid var(--primary-color,#03a9f4);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:rgba(var(--rgb-primary-color,3,169,244),0.04)">
                         <div style="font-weight:600;font-size:13.5px">${dr.id ? "Edit Unmetered Appliance" : "Add Unmetered Appliance"}</div>
+                        ${
+                          dr.dismiss_sig && darkLoads.length
+                            ? `<div class="field">
+                                <label>Track as</label>
+                                <div class="input-box">
+                                  <select id="dark-append-sel" style="width:100%;border:none;background:transparent;color:var(--primary-text-color);font-size:13px;outline:none">
+                                    <option value="" ${!dr.id ? "selected" : ""}>New appliance</option>
+                                    ${darkLoads
+                                      .map(
+                                        (dl) =>
+                                          `<option value="${this._esc(dl.id)}" ${dr.id === dl.id ? "selected" : ""}>Add wattage to ${this._esc(dl.name)} (${this._esc(dl.area)})</option>`
+                                      )
+                                      .join("")}
+                                  </select>
+                                </div>
+                              </div>`
+                            : ""
+                        }
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                           <div class="field">
                             <label>Name</label>
@@ -1226,35 +1284,47 @@ class WattologySettingsCard extends HTMLElement {
                             </div>
                           </div>
                         </div>
-                        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
-                          <div class="field" style="flex:0 0 160px">
-                            <label>Power (min ${minW} W)</label>
-                            <div class="input-box">
-                              <input id="dark-inp-watts" type="number" min="${minW}" max="50000" step="10" value="${dr.watts_total ? Math.round(dr.watts_total) : ""}" placeholder="2000" />
-                              <span class="unit">W</span>
-                            </div>
-                          </div>
-                          ${
-                            mainPhases.length
-                              ? `<div class="field" style="flex:1;min-width:180px">
-                                  <label>AC Phase(s) (optional — improves accuracy)</label>
-                                  <div class="chips">
-                                    ${mainPhases
-                                      .map((pid, idx) => {
-                                        const on = (dr.phases || []).includes(pid);
-                                        return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-dark-phase="${this._esc(pid)}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
-                                      })
-                                      .join("")}
+                        <div style="display:flex;flex-direction:column;gap:8px">
+                          <label style="font-size:12px;font-weight:500;color:var(--secondary-text-color)">${(dr.signatures || []).length > 1 ? `Wattages (min ${minW} W each)` : `Power (min ${minW} W)`}</label>
+                          ${(dr.signatures || [])
+                            .map((sig, sIdx) => {
+                              const isCap = this._darkCaptureIdx === sIdx;
+                              return `
+                                <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+                                  <div class="input-box" style="flex:0 0 140px">
+                                    <input data-dark-watts="${sIdx}" type="number" min="${minW}" max="50000" step="10" value="${sig.watts_total ? Math.round(sig.watts_total) : ""}" placeholder="2000" />
+                                    <span class="unit">W</span>
                                   </div>
-                                </div>`
-                              : ""
-                          }
+                                  ${
+                                    mainPhases.length
+                                      ? `<div class="chips" style="flex:1;min-width:140px">
+                                          ${mainPhases
+                                            .map((pid, idx) => {
+                                              const on = (sig.phases || []).includes(pid);
+                                              return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-dark-phase="${this._esc(pid)}" data-dark-sig-idx="${sIdx}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
+                                            })
+                                            .join("")}
+                                        </div>`
+                                      : ""
+                                  }
+                                  <div style="display:flex;align-items:center;gap:6px">
+                                    ${
+                                      isCap
+                                        ? `<button type="button" data-dark-cap-measure="${sIdx}" class="btn-accent" style="padding:6px 10px;font-size:12px">📏 Measure ΔW</button>`
+                                        : `<button type="button" data-dark-cap-start="${sIdx}" class="btn-secondary" style="padding:6px 10px;font-size:12px" title="Snapshot current power, turn the appliance ON, and auto-measure its exact wattage and phase">🎯 Capture Live</button>`
+                                    }
+                                    ${
+                                      (dr.signatures || []).length > 1
+                                        ? `<button type="button" class="clear-btn" data-dark-rm-sig="${sIdx}" title="Remove wattage">✕</button>`
+                                        : ""
+                                    }
+                                  </div>
+                                </div>
+                              `;
+                            })
+                            .join("")}
                           <div>
-                            ${
-                              this._darkCapturing
-                                ? `<button type="button" id="dark-capture-measure" class="btn-accent" style="padding:7px 12px;font-size:12.5px">📏 Measure ΔW</button>`
-                                : `<button type="button" id="dark-capture-start" class="btn-secondary" style="padding:7px 12px;font-size:12.5px" title="Snapshot current power, turn the appliance ON, and auto-measure its exact wattage and phase">🎯 Capture Live</button>`
-                            }
+                            <button type="button" id="dark-add-sig" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px;font-size:12.5px">+ Add wattage</button>
                           </div>
                         </div>
                         ${this._darkCaptureMsg ? `<div style="font-size:12.5px;color:var(--primary-color)">${this._esc(this._darkCaptureMsg)}</div>` : ""}
@@ -1697,8 +1767,13 @@ class WattologySettingsCard extends HTMLElement {
 
     // Dark-load CRUD, live capture, and hypothesis actions
     root.getElementById("add-dark-btn")?.addEventListener("click", () => {
-      this._darkDraft = { id: "", name: "", area: "Kitchen", watts_total: "", phases: [], watts_by_phase: {} };
-      this._darkCapturing = false;
+      this._darkDraft = {
+        id: "",
+        name: "",
+        area: "Kitchen",
+        signatures: [{ watts_total: "", phases: [], watts_by_phase: {} }],
+      };
+      this._darkCaptureIdx = null;
       this._darkCaptureMsg = null;
       this._render();
       this.shadowRoot.getElementById("dark-inp-name")?.focus();
@@ -1707,15 +1782,20 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         const dl = (this._data?.dark_loads || []).find((x) => x.id === btn.dataset.editDark);
         if (!dl) return;
+        const srcSigs = Array.isArray(dl.signatures) && dl.signatures.length
+          ? dl.signatures
+          : [{ watts_total: dl.watts_total, phases: dl.phases || [], watts_by_phase: dl.watts_by_phase || {} }];
         this._darkDraft = {
           id: dl.id,
           name: dl.name,
           area: dl.area || "Unassigned",
-          watts_total: dl.watts_total,
-          phases: [...(dl.phases || [])],
-          watts_by_phase: { ...(dl.watts_by_phase || {}) },
+          signatures: srcSigs.map((s) => ({
+            watts_total: s.watts_total,
+            phases: [...(s.phases || [])],
+            watts_by_phase: { ...(s.watts_by_phase || {}) },
+          })),
         };
-        this._darkCapturing = false;
+        this._darkCaptureIdx = null;
         this._darkCaptureMsg = null;
         this._render();
         this.shadowRoot.getElementById("dark-inp-name")?.focus();
@@ -1730,20 +1810,57 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         const h = (this._data?.hypothesized_dark_loads || []).find((x) => x.sig === btn.dataset.trackHyp);
         if (!h) return;
+        const hypSig = {
+          watts_total: Math.round(Number(h.watts_total || 0)),
+          phases: [...(h.phases || [])],
+          watts_by_phase: { ...(h.watts_by_phase || {}) },
+        };
         this._darkDraft = {
           id: "",
           name: "",
           area: "Kitchen",
-          watts_total: Math.round(Number(h.watts_total || 0)),
-          phases: [...(h.phases || [])],
-          watts_by_phase: { ...(h.watts_by_phase || {}) },
+          signatures: [hypSig],
+          _hyp_sig_item: { ...hypSig, phases: [...hypSig.phases], watts_by_phase: { ...hypSig.watts_by_phase } },
           dismiss_sig: h.sig,
         };
-        this._darkCapturing = false;
+        this._darkCaptureIdx = null;
         this._darkCaptureMsg = null;
         this._render();
         this.shadowRoot.getElementById("dark-inp-name")?.focus();
       });
+    });
+    root.getElementById("dark-append-sel")?.addEventListener("change", (e) => {
+      if (!this._darkDraft) return;
+      const targetId = e.target.value;
+      const hypItem = this._darkDraft._hyp_sig_item || (this._darkDraft.signatures && this._darkDraft.signatures[0]) || { watts_total: "", phases: [], watts_by_phase: {} };
+      const hypCopy = {
+        watts_total: hypItem.watts_total,
+        phases: [...(hypItem.phases || [])],
+        watts_by_phase: { ...(hypItem.watts_by_phase || {}) },
+      };
+      if (!targetId) {
+        this._darkDraft.id = "";
+        this._darkDraft.name = "";
+        this._darkDraft.area = "Kitchen";
+        this._darkDraft.signatures = [hypCopy];
+      } else {
+        const dl = (this._data?.dark_loads || []).find((x) => x.id === targetId);
+        if (dl) {
+          const existingSigs = (Array.isArray(dl.signatures) && dl.signatures.length
+            ? dl.signatures
+            : [{ watts_total: dl.watts_total, phases: dl.phases || [], watts_by_phase: dl.watts_by_phase || {} }]
+          ).map((s) => ({
+            watts_total: s.watts_total,
+            phases: [...(s.phases || [])],
+            watts_by_phase: { ...(s.watts_by_phase || {}) },
+          }));
+          this._darkDraft.id = dl.id;
+          this._darkDraft.name = dl.name;
+          this._darkDraft.area = dl.area || "Unassigned";
+          this._darkDraft.signatures = [...existingSigs, hypCopy];
+        }
+      }
+      this._render();
     });
     root.querySelectorAll("[data-dismiss-hyp]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1756,28 +1873,57 @@ class WattologySettingsCard extends HTMLElement {
     root.getElementById("dark-inp-area")?.addEventListener("input", (e) => {
       if (this._darkDraft) this._darkDraft.area = e.target.value;
     });
-    root.getElementById("dark-inp-watts")?.addEventListener("input", (e) => {
-      if (this._darkDraft) {
-        this._darkDraft.watts_total = Number(e.target.value);
-        // Clear captured per-phase split when user manually edits total watts so phases re-split evenly
-        this._darkDraft.watts_by_phase = {};
-      }
+    root.querySelectorAll("[data-dark-watts]").forEach((inp) => {
+      inp.addEventListener("input", (e) => {
+        const idx = Number(inp.dataset.darkWatts);
+        const sig = this._darkDraft?.signatures?.[idx];
+        if (sig) {
+          sig.watts_total = Number(e.target.value);
+          sig.watts_by_phase = {};
+        }
+      });
     });
     root.querySelectorAll("[data-dark-phase]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (!this._darkDraft) return;
+        const idx = Number(btn.dataset.darkSigIdx || 0);
+        const sig = this._darkDraft?.signatures?.[idx];
+        if (!sig) return;
         const pid = btn.dataset.darkPhase;
-        const cur = this._darkDraft.phases || [];
-        this._darkDraft.phases = cur.includes(pid) ? cur.filter((x) => x !== pid) : [...cur, pid];
-        this._darkDraft.watts_by_phase = {};
+        const cur = sig.phases || [];
+        sig.phases = cur.includes(pid) ? cur.filter((x) => x !== pid) : [...cur, pid];
+        sig.watts_by_phase = {};
         this._render();
       });
     });
-    root.getElementById("dark-capture-start")?.addEventListener("click", () => this._captureDarkLoad("start"));
-    root.getElementById("dark-capture-measure")?.addEventListener("click", () => this._captureDarkLoad("measure"));
+    root.querySelectorAll("[data-dark-cap-start]").forEach((btn) => {
+      btn.addEventListener("click", () => this._captureDarkLoad("start", Number(btn.dataset.darkCapStart || 0)));
+    });
+    root.querySelectorAll("[data-dark-cap-measure]").forEach((btn) => {
+      btn.addEventListener("click", () => this._captureDarkLoad("measure", Number(btn.dataset.darkCapMeasure || 0)));
+    });
+    root.querySelectorAll("[data-dark-rm-sig]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!this._darkDraft || !Array.isArray(this._darkDraft.signatures)) return;
+        const idx = Number(btn.dataset.darkRmSig);
+        if (this._darkDraft.signatures.length <= 1) return;
+        this._darkDraft.signatures.splice(idx, 1);
+        if (this._darkCaptureIdx === idx) this._darkCaptureIdx = null;
+        this._render();
+      });
+    });
+    root.getElementById("dark-add-sig")?.addEventListener("click", () => {
+      if (!this._darkDraft) return;
+      const sigs = this._darkDraft.signatures || [];
+      const lastPhases = sigs.length ? [...(sigs[sigs.length - 1].phases || [])] : [];
+      sigs.push({ watts_total: "", phases: lastPhases, watts_by_phase: {} });
+      this._darkDraft.signatures = sigs;
+      this._render();
+      const newInp = this.shadowRoot.querySelector(`[data-dark-watts="${sigs.length - 1}"]`);
+      newInp?.focus();
+    });
     root.getElementById("dark-cancel")?.addEventListener("click", () => {
       this._darkDraft = null;
-      this._darkCapturing = false;
+      this._darkCaptureIdx = null;
       this._darkCaptureMsg = null;
       this._render();
     });
@@ -2128,6 +2274,7 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._config = {};
     this._expanded = new Set();
     this._namingSig = null;
+    this._namingTargetId = "";
     this._namingName = "";
     this._namingArea = "Kitchen";
     this._namingBusy = false;
@@ -2174,29 +2321,60 @@ class WattologyTopConsumersCard extends HTMLElement {
     return 4;
   }
 
+  _existingDarkLoads(hypPhases) {
+    const out = [];
+    const states = (this._hass && this._hass.states) ? this._hass.states : {};
+    const hSet = new Set(Array.isArray(hypPhases) ? hypPhases : []);
+    for (const [seid, sst] of Object.entries(states)) {
+      if (!seid.startsWith("binary_sensor.") || !sst || !sst.attributes) continue;
+      if (sst.attributes.wattology_role !== "dark_load") continue;
+      const dlId = String(sst.attributes.dark_load_id || "").trim();
+      if (!dlId) continue;
+      const allP = Array.isArray(sst.attributes.all_phases) ? sst.attributes.all_phases : [];
+      const samePhase = hSet.size > 0 && allP.some((p) => hSet.has(p));
+      out.push({
+        id: dlId,
+        name: String(sst.attributes.friendly_name || dlId),
+        area: String(sst.attributes.area || "Unassigned"),
+        samePhase,
+      });
+    }
+    return out.sort((a, b) => {
+      if (a.samePhase !== b.samePhase) return a.samePhase ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
   async _saveHypothesized(h) {
     if (!this._hass || this._namingBusy || !h) return;
-    const name = String(this._namingName || "").trim();
-    const area = String(this._namingArea || "Unassigned").trim() || "Unassigned";
-    if (!name) {
-      this._namingErr = "Enter a name.";
-      this._render();
-      return;
+    const targetId = String(this._namingTargetId || "").trim();
+    const payload = {
+      type: "wattology/save_dark_load",
+      watts_total: Math.round(Number(h.watts_total || 0)),
+      watts_by_phase: h.watts_by_phase || {},
+      phases: h.phases || [],
+      dismiss_sig: h.sig,
+    };
+    if (targetId) {
+      payload.append_to_id = targetId;
+    } else {
+      const name = String(this._namingName || "").trim();
+      const area = String(this._namingArea || "Unassigned").trim() || "Unassigned";
+      if (!name) {
+        this._namingErr = "Enter a name.";
+        this._render();
+        return;
+      }
+      payload.name = name;
+      payload.area = area;
     }
     this._namingBusy = true;
     this._namingErr = null;
     this._render();
     try {
-      await this._hass.callWS({
-        type: "wattology/save_dark_load",
-        name,
-        area,
-        watts_total: Math.round(Number(h.watts_total || 0)),
-        watts_by_phase: h.watts_by_phase || {},
-        phases: h.phases || [],
-        dismiss_sig: h.sig,
-      });
+      await this._hass.callWS(payload);
       this._namingSig = null;
+      this._namingTargetId = "";
       this._namingName = "";
       this._namingBusy = false;
       this._lastSig = null;
@@ -2312,15 +2490,36 @@ class WattologyTopConsumersCard extends HTMLElement {
                   </div>
                   ${
                     isNaming
-                      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
-                          <input id="hyp-name-inp" type="text" placeholder="Appliance name (e.g. Oven)" value="${_wattologyEsc(this._namingName)}" style="flex:1;min-width:120px;padding:4px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px" />
-                          <select id="hyp-area-sel" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px">
-                            ${areaNames.map((a) => `<option value="${_wattologyEsc(a)}" ${a === this._namingArea ? "selected" : ""}>${_wattologyEsc(a)}</option>`).join("")}
-                          </select>
-                          <button type="button" id="hyp-save-btn" ${this._namingBusy ? "disabled" : ""} style="border:none;background:var(--primary-color,#03a9f4);color:#fff;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer">${this._namingBusy ? "…" : "Save"}</button>
-                          <button type="button" id="hyp-cancel-btn" style="border:none;background:transparent;color:var(--secondary-text-color);font-size:12px;cursor:pointer;padding:4px 6px">Cancel</button>
-                          ${this._namingErr ? `<div style="width:100%;color:var(--error-color,#db4437);font-size:12px">${_wattologyEsc(this._namingErr)}</div>` : ""}
-                        </div>`
+                      ? (() => {
+                          const existingDark = this._existingDarkLoads(h.phases);
+                          const addingToExisting = Boolean(this._namingTargetId);
+                          return `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                            ${
+                              existingDark.length
+                                ? `<select id="hyp-target-sel" style="width:100%;padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px">
+                                    <option value="" ${!addingToExisting ? "selected" : ""}>New appliance</option>
+                                    ${existingDark
+                                      .map(
+                                        (d) =>
+                                          `<option value="${_wattologyEsc(d.id)}" ${d.id === this._namingTargetId ? "selected" : ""}>Add to ${_wattologyEsc(d.name)}${d.area && d.area !== "Unassigned" ? ` (${_wattologyEsc(d.area)})` : ""}</option>`
+                                      )
+                                      .join("")}
+                                  </select>`
+                                : ""
+                            }
+                            ${
+                              !addingToExisting
+                                ? `<input id="hyp-name-inp" type="text" placeholder="Appliance name (e.g. Oven)" value="${_wattologyEsc(this._namingName)}" style="flex:1;min-width:120px;padding:4px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px" />
+                                   <select id="hyp-area-sel" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px">
+                                     ${areaNames.map((a) => `<option value="${_wattologyEsc(a)}" ${a === this._namingArea ? "selected" : ""}>${_wattologyEsc(a)}</option>`).join("")}
+                                   </select>`
+                                : ""
+                            }
+                            <button type="button" id="hyp-save-btn" ${this._namingBusy ? "disabled" : ""} style="border:none;background:var(--primary-color,#03a9f4);color:#fff;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer">${this._namingBusy ? "…" : addingToExisting ? "Add wattage" : "Save"}</button>
+                            <button type="button" id="hyp-cancel-btn" style="border:none;background:transparent;color:var(--secondary-text-color);font-size:12px;cursor:pointer;padding:4px 6px">Cancel</button>
+                            ${this._namingErr ? `<div style="width:100%;color:var(--error-color,#db4437);font-size:12px">${_wattologyEsc(this._namingErr)}</div>` : ""}
+                          </div>`;
+                        })()
                       : ""
                   }
                 </div>
@@ -2362,6 +2561,7 @@ class WattologyTopConsumersCard extends HTMLElement {
       btn.addEventListener("click", () => {
         const sig = btn.dataset.hypOpen;
         this._namingSig = this._namingSig === sig ? null : sig;
+        this._namingTargetId = "";
         this._namingName = "";
         this._namingArea = areaNames.includes("Kitchen") ? "Kitchen" : (areaNames[0] || "Unassigned");
         this._namingErr = null;
@@ -2375,6 +2575,14 @@ class WattologyTopConsumersCard extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-reject-dark]").forEach((btn) => {
       btn.addEventListener("click", () => this._rejectDarkLoad(btn.dataset.rejectDark));
     });
+    this.shadowRoot.getElementById("hyp-target-sel")?.addEventListener("change", (e) => {
+      this._namingTargetId = e.target.value;
+      this._namingErr = null;
+      this._render(items, hyps);
+      if (!this._namingTargetId) {
+        this.shadowRoot.getElementById("hyp-name-inp")?.focus();
+      }
+    });
     this.shadowRoot.getElementById("hyp-name-inp")?.addEventListener("input", (e) => {
       this._namingName = e.target.value;
     });
@@ -2383,6 +2591,7 @@ class WattologyTopConsumersCard extends HTMLElement {
     });
     this.shadowRoot.getElementById("hyp-cancel-btn")?.addEventListener("click", () => {
       this._namingSig = null;
+      this._namingTargetId = "";
       this._namingErr = null;
       this._lastSig = null;
       this._render();

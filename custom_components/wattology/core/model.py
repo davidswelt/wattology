@@ -1219,7 +1219,7 @@ def estimate_current_room_power(
     post_dark_resid_by_phase = dict(residual_by_phase)
     post_dark_resid_total = unaccounted_pre_dark
     if dark_loads:
-        from .dark_loads import match_dark_loads_live
+        from .dark_loads import best_signature_for_watts, match_dark_loads_live
 
         active_dark_loads = match_dark_loads_live(
             dark_loads,
@@ -1249,7 +1249,7 @@ def estimate_current_room_power(
                     "entity_id": str(dark_eids.get(dl_id) or ""),
                     "group_details": "",
                 })
-                bp = dl.get("watts_by_phase") or {}
+                bp = best_signature_for_watts(dl, w_live).get("watts_by_phase") or {}
                 bp_sum = sum(float(v) for v in bp.values()) if bp else 0.0
                 if bp and bp_sum > 1e-6:
                     for ps, w_p in bp.items():
