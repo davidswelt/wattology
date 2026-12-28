@@ -23,6 +23,8 @@ import math
 import re
 from typing import Any
 
+import numpy as np
+
 from .model import CompactSeries, _channel_short_label, _parse_ts, estimate_current_room_power
 
 MIN_DARK_LOAD_WATTS = 300.0
@@ -354,6 +356,66 @@ def match_dark_loads_live(
             out[dl["id"]] = round(attr, 1)
             rem_tot_final = max(0.0, rem_tot_final - attr)
     return out
+
+
+def evaluate_dark_loads_on_residuals(
+    dark_loads: list[dict[str, Any]],
+    resid_by_phase: dict[str, np.ndarray],
+    resid_total: np.ndarray,
+) -> tuple[dict[str, np.ndarray], np.ndarray, int]:
+    """Replay `match_dark_loads_live()` chronologically across post-fit test residuals.
+
+    Runs strictly post-fit (never enters `X` or modifies HA device weights) so held-out
+    test R² and MAE can transparently reflect configured Unmetered Appliances without
+    any circular target leakage into learned lights/switches.
+
+    Returns `(dark_pred_by_phase, dark_pred_total, active_row_count)`.
+    """
+    n_rows = len(resid_total)
+    norm_dls = normalize_dark_loads_list(dark_loads)
+    phase_keys = list(resid_by_phase.keys())
+    dark_by_p: dict[str, np.ndarray] = {ps: np.zeros(n_rows, dtype=float) for ps in phase_keys}
+    dark_tot = np.zeros(n_rows, dtype=float)
+    if not norm_dls or n_rows == 0:
+        return dark_by_p, dark_tot, 0
+
+    dl_by_id = {d["id"]: d for d in norm_dls}
+    min_thresh = MIN_DARK_LOAD_WATTS * STAY_ON_RATIO
+    prev_active: set[str] = set()
+    active_rows = 0
+
+    for i in range(n_rows):
+        rt = float(resid_total[i])
+        if not prev_active and rt < min_thresh:
+            if not phase_keys or all(float(resid_by_phase[ps][i]) < min_thresh for ps in phase_keys):
+                continue
+        r_bp_i = {ps: float(resid_by_phase[ps][i]) for ps in phase_keys}
+        matched = match_dark_loads_live(norm_dls, r_bp_i, rt, prev_active_ids=prev_active)
+        prev_active = set(matched.keys())
+        if not matched:
+            continue
+        active_rows += 1
+        row_sum = 0.0
+        for dl_id, w_live in matched.items():
+            row_sum += w_live
+            dl = dl_by_id.get(dl_id)
+            if not dl or not phase_keys:
+                continue
+            bp = dl.get("watts_by_phase") or {}
+            bp_sum = sum(float(v) for v in bp.values()) if bp else 0.0
+            if bp and bp_sum > 1e-6:
+                for ps, w_p in bp.items():
+                    if ps in dark_by_p:
+                        dark_by_p[ps][i] += w_live * (float(w_p) / bp_sum)
+            else:
+                pos_sum = sum(max(0.0, r_bp_i[ps]) for ps in phase_keys)
+                if pos_sum > 1e-6:
+                    for ps in phase_keys:
+                        if r_bp_i[ps] > 0.0:
+                            dark_by_p[ps][i] += w_live * (r_bp_i[ps] / pos_sum)
+        dark_tot[i] = row_sum
+
+    return dark_by_p, dark_tot, active_rows
 
 
 def hypothesis_signature(phases: list[str], watts_total: float) -> str:

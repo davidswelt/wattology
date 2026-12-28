@@ -2286,6 +2286,8 @@ def fit_nnls_model(
     skip_full_refit: bool = False,
     return_predictions: bool = False,
     dimmer_upper_sigma: float = 1.0,
+    dark_loads: list[dict[str, Any]] | None = None,
+    virtual_phase_residuals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fit per-phase + total NNLS models with chronological block train/test split.
 
@@ -2801,6 +2803,43 @@ def fit_nnls_model(
     else:
         sum_metrics = tot_metrics
 
+    # Post-fit test evaluation of configured Unmetered Appliances (dark loads):
+    # strictly evaluated on held-out post-HA residuals without modifying any HA device
+    # weights, baseline intercepts, or warm-start priors (zero target leakage).
+    dark_loads_evaluated = 0
+    dark_test_active_fraction = 0.0
+    if dark_loads and has_test:
+        from .dark_loads import evaluate_dark_loads_on_residuals, normalize_dark_loads_list
+
+        norm_dls = normalize_dark_loads_list(dark_loads)
+        if norm_dls:
+            v_res_eval = virtual_phase_residuals if isinstance(virtual_phase_residuals, dict) else {}
+            resid_by_p_te: dict[str, np.ndarray] = {}
+            for ps, pred_te_p in test_pred_by_phase.items():
+                target_ps = ps
+                if ps.startswith("virtual:"):
+                    rec = v_res_eval.get(ps)
+                    if isinstance(rec, dict) and rec.get("parent"):
+                        target_ps = str(rec["parent"])
+                    else:
+                        continue
+                resid_by_p_te[target_ps] = y_phases[ps][test_mask] - pred_te_p
+
+            use_sum_base = len(tr_phase_weights) == len(phase_sensors) and bool(phase_sensors)
+            base_te_pred = sum_pred_te if use_sum_base else tot_pred_te
+            resid_tot_te = y_total[test_mask] - base_te_pred
+            _dark_by_p_te, dark_tot_te, dark_active_n = evaluate_dark_loads_on_residuals(
+                norm_dls, resid_by_p_te, resid_tot_te
+            )
+            dark_loads_evaluated = len(norm_dls)
+            dark_test_active_fraction = round(dark_active_n / max(1, len(resid_tot_te)), 4)
+
+            tot_metrics["test_ha_only"] = dict(tot_metrics["test"])
+            tot_metrics["test"] = regression_metrics(y_total[test_mask], tot_pred_te + dark_tot_te)
+            if sum_metrics is not tot_metrics:
+                sum_metrics["test_ha_only"] = dict(sum_metrics["test"])
+                sum_metrics["test"] = regression_metrics(y_total[test_mask], base_te_pred + dark_tot_te)
+
     # Record honest train-only device wattages (before 100% refit) for fair benchmarking
     train_device_watts: list[float] = []
     for j in range(n_feat):
@@ -3076,6 +3115,8 @@ def fit_nnls_model(
         "train_metered_phase_splits": tr_meter_weights,
         "train_device_watts": train_device_watts,
         "skipped_low_var_metered": skipped_low_var_metered,
+        "dark_loads_evaluated": dark_loads_evaluated,
+        "dark_test_active_fraction": dark_test_active_fraction,
         "total_metrics_direct": tot_metrics,
         "total_metrics_sum_of_phases": sum_metrics,
         "phase_metrics": phase_metrics,

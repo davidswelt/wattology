@@ -239,6 +239,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             metered_str = str(raw_metered).strip() or "none"
 
+        dark_loads_cfg = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+
         return FitConfig(
             total_sensor=tot_str,
             phase_sensors=phase_str,
@@ -250,6 +252,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             dimmer_gamma=dimmer_gamma_val,
             regression="delta",
             device_overrides=clean_ov or None,
+            dark_loads=dark_loads_cfg or None,
         )
 
     async def async_load_persisted(self) -> bool:

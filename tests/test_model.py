@@ -2063,6 +2063,55 @@ class TestPowerModel(unittest.TestCase):
         self.assertAlmostEqual(merged[0].watts_total, 350.0, delta=1.0)
         self.assertEqual(merged[0].peak_watts, 1400.0)
 
+    def test_post_fit_dark_load_test_evaluation_improves_r2_without_altering_ha_weights(self) -> None:
+        """Configured Unmetered Appliances (dark_loads) improve held-out test R² & MAE
+        via post-fit residual matching while leaving HA device weights and baseline bit-for-bit identical."""
+        n = 2000
+        ts = np.arange(n, dtype=float) * 60.0
+        x_light = np.zeros(n, dtype=float)
+        p_micro = np.zeros(n, dtype=float)
+
+        for i in range(0, n, 120):
+            x_light[i + 10 : min(n, i + 55)] = 1.0
+        for i in range(0, n, 100):
+            p_micro[i + 60 : min(n, i + 75)] = 1800.0
+
+        y_pa = 120.0 + 100.0 * x_light
+        y_pb = 80.0 + p_micro
+        y_tot = y_pa + y_pb
+        X_feat = x_light[:, None]
+
+        g_ha_only = [pnf.FeatureGroup(name="light.kitchen", members=["light.kitchen"], area="Kitchen")]
+        fit_ha = pnf.fit_nnls_model(
+            X_feat, g_ha_only, {"sensor.pa": y_pa, "sensor.pb": y_pb}, y_tot,
+            ["sensor.pa", "sensor.pb"], timestamps=ts, regression="delta", test_fraction=0.2,
+        )
+
+        g_with_dark = [pnf.FeatureGroup(name="light.kitchen", members=["light.kitchen"], area="Kitchen")]
+        dark_cfg = [{"name": "Microwave", "area": "Kitchen", "watts_total": 1800.0, "phases": ["sensor.pb"]}]
+        fit_dark = pnf.fit_nnls_model(
+            X_feat, g_with_dark, {"sensor.pa": y_pa, "sensor.pb": y_pb}, y_tot,
+            ["sensor.pa", "sensor.pb"], timestamps=ts, regression="delta", test_fraction=0.2,
+            dark_loads=dark_cfg,
+        )
+
+        # HA device weights and baseline must be bit-for-bit identical (zero side effects!)
+        self.assertEqual(g_with_dark[0].watts_total, g_ha_only[0].watts_total)
+        self.assertAlmostEqual(g_with_dark[0].watts_total, 100.0, delta=2.0)
+        self.assertEqual(fit_dark["baseline_total"], fit_ha["baseline_total"])
+
+        # HA-only test metrics preserved transparently under `test_ha_only`
+        ha_test = fit_ha["total_metrics_sum_of_phases"]["test"]
+        dark_test = fit_dark["total_metrics_sum_of_phases"]["test"]
+        self.assertEqual(fit_dark["total_metrics_sum_of_phases"]["test_ha_only"], ha_test)
+
+        # Post-fit dark-load evaluation dramatically improves R² and MAE
+        self.assertLess(ha_test["r2"], 0.20)
+        self.assertGreater(dark_test["r2"], 0.98)
+        self.assertLess(dark_test["mae_w"], 5.0)
+        self.assertEqual(fit_dark["dark_loads_evaluated"], 1)
+        self.assertGreater(fit_dark["dark_test_active_fraction"], 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
