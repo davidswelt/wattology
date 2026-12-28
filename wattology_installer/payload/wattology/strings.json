@@ -11,14 +11,14 @@
         }
       },
       "reconfigure": {
-        "title": "Meter & Model Settings",
-        "description": "{topology_overview}",
+        "title": "Reconfigure Power Meter Topology",
+        "description": "Wattology re-analyzed your power sensors to recognize your meter topology. Review or adjust the meters below, then click Submit to re-learn your home's power consumption from scratch (your manual device wattage overrides are preserved).\n\n**Detected setup:**\n{topology_overview}",
         "data": {
           "total_sensor": "Whole-house total power sensor",
-          "phase_sensors": "Phase or circuit power sensors",
+          "phase_sensors": "Phase power sensors (leave empty for single meter)",
+          "metered_sensors": "Directly metered consumer devices (smart plugs / appliances)",
           "domains": "Tracked controllable domains",
-          "kwh_rate": "Electricity tariff (per kWh)",
-          "reset_to_detected": "Reset & re-detect topology (re-populates detected meters; keeps device overrides)"
+          "kwh_rate": "Electricity tariff (per kWh)"
         }
       }
     },

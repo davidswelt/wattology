@@ -63,26 +63,49 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # 2. Only auto-fit on initial install (when no persisted model exists yet).
-    #    Run in the background so `async_setup_entry` returns immediately and is
-    #    never cancelled by Home Assistant's setup timeout on slower hardware.
-    if not has_saved:
+    # 2. Auto-fit in the background on initial install (no persisted model yet) OR right
+    #    after Reconfigure (fresh_start=True so stale priors from an old meter don't carry over).
+    #    Running in the background ensures `async_setup_entry` never hits HA's setup timeout.
+    pending_fresh = hass.data.get(DOMAIN, {}).pop("_pending_fresh_refit", None) == entry.entry_id
+    if not has_saved or pending_fresh:
+        fit_coro_fn = (
+            coordinator.async_request_fresh_refresh
+            if pending_fresh
+            else coordinator.async_request_refresh
+        )
+        task_name = f"{DOMAIN}_reconfigure_fit" if pending_fresh else f"{DOMAIN}_initial_fit"
         if getattr(hass, "is_running", True):
-            coordinator.create_background_task(
-                coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
-            )
+            coordinator.create_background_task(fit_coro_fn(), task_name)
         else:
             from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
             from homeassistant.core import callback
 
             @callback
             def _on_ha_started(_event: object) -> None:
-                coordinator.create_background_task(
-                    coordinator.async_request_refresh(), f"{DOMAIN}_initial_fit"
-                )
+                coordinator.create_background_task(fit_coro_fn(), task_name)
 
             entry.async_on_unload(
                 hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started)
+            )
+    elif has_saved:
+        # Backfill the last ~60 min of residuals from Recorder so "Unidentified Loads
+        # (Last Hour)" survives Home Assistant restarts immediately.
+        if getattr(hass, "is_running", True):
+            coordinator.create_background_task(
+                coordinator.async_seed_residual_history(), f"{DOMAIN}_seed_residual_history"
+            )
+        else:
+            from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+            from homeassistant.core import callback
+
+            @callback
+            def _on_ha_started_seed(_event: object) -> None:
+                coordinator.create_background_task(
+                    coordinator.async_seed_residual_history(), f"{DOMAIN}_seed_residual_history"
+                )
+
+            entry.async_on_unload(
+                hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_ha_started_seed)
             )
 
     # 3. Auto-create the sidebar Wattology dashboard once entities are registered,

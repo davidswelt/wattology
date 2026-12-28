@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.14
+
+- **Unmetered Appliances (loads not controlled by Home Assistant, ≥ 300 W)**:
+  - **Unidentified Loads (Last Hour)** now appear directly on the main dashboard below Top Consumers with inline **+ Track** (name + room) and **✕** (24 h dismiss) actions, automatically backfilling the last 60 minutes from Home Assistant's Recorder on startup so recent runs survive restarts.
+  - Added an **Unmetered Appliances** section at the bottom of **Settings → Device Power** to add, edit, or remove unmetered loads, assign rooms and AC phase(s), spot overlapping `(phase, watts)` collisions, or measure exact ΔW live via **🎯 Capture Live**.
+  - Each configured unmetered appliance creates a native Home Assistant virtual `binary_sensor` switched on/off live via phase-aware, conservation-clamped residual matching (with turn-ON/stay-ON hysteresis), feeding directly into **Rooms**, **Top Consumers** (`Detected`), and cumulative room **kWh**.
+- **Thermostatic / duty-cycled switch modeling**:
+  - Automatically detects internally thermostated HA switches (e.g., coffee/espresso machines, towel warmers, heaters) via ON/OFF transition asymmetry or sustained intra-episode cycling — including recovery when Stage 1 robust regression collapses toward 0 W — and averages their true ON-duration power using local per-episode baselines and `dt`-weighted episode medians.
+  - Shows a **Thermostatic** badge with average, peak wattage, and duty cycle in **Settings → Device Power**, and preserves learned thermostatic averages across quiet rolling windows during incremental warm-start.
+- **Live topology validation & instant warning updates**:
+  - **Settings → Energy Sensors → Configure** now checks phase/circuit compatibility against your whole-house meter live as you edit, showing warnings or a green match confirmation before you click Save.
+  - Saving, resetting, or reconfiguring immediately clears or replaces stale warnings from the previous sensor setup instead of waiting for learning to finish.
+- **Fresh-start Reconfigure & smart Settings refit mode**:
+  - **Integration ⋮ → Reconfigure** now runs fresh 48 h topology detection, shows the editable confirmation screen (preserving device overrides and unmetered appliances), and starts a clean fresh-start refit.
+  - Changing the whole-house total meter or resetting in Settings runs a fresh-start refit, while adjusting phases, circuits, metered devices, or domains on the same total meter keeps incremental Kalman warm-start so rarely used loads are preserved.
+- **Settings UI polish**: Renamed **Device Wattage Overrides** → **Device Power** and **Inferred** → **Modeled**.
+
 ## 0.1.13
 
 - **Editable meter topology confirmation on initial setup**: When adding Wattology, the setup dialog now runs 48 h history-verified topology & metered-consumer detection first and lets you review or adjust the whole-house total meter, phase sensors, and directly metered devices before initial power learning starts.

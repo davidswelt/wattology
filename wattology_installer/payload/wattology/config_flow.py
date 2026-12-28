@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - fallback for older HA / minimal stubs
 
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_DARK_LOADS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
     CONF_HOURS,
@@ -207,9 +208,13 @@ def _build_override_groups(
             w_inf = float(f.get("watts_total") or 0.0)
             ai_names = model.get("_ai_group_names") if isinstance(model.get("_ai_group_names"), dict) else None
             disp, _ = format_feature_display_name(members, area, _fname, ai_names)
+            if f.get("thermostatic") and f.get("peak_watts"):
+                lbl = f"{disp} (inferred {w_inf:.0f} W avg · thermostatic, ~{float(f['peak_watts']):.0f} W peak)"
+            else:
+                lbl = f"{disp} (inferred {w_inf:.0f} W)"
             by_room[area].append({
                 "key": key,
-                "label": f"{disp} (inferred {w_inf:.0f} W)",
+                "label": lbl,
                 "override": overrides.get(key),
                 "watts_inferred": w_inf,
             })
@@ -326,7 +331,6 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         super().__init__()
-        self._pending_reset_opts: dict[str, Any] | None = None
         self._detected_setup: dict[str, Any] | None = None
 
     def _own_wattology_sensor_ids(self) -> list[str]:
@@ -340,55 +344,8 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     own_ids.append(eid)
         return own_ids
 
-    async def async_step_user(
-        self, user_input: dict[str, Any] | None = None
-    ) -> config_entries.ConfigFlowResult:
-        await self.async_set_unique_id(DOMAIN)
-        self._abort_if_unique_id_configured()
-
-        if user_input is not None:
-            det = self._detected_setup or {}
-            det_found = bool(det.get("detected"))
-            det_total = str(det.get("total") or "")
-            det_phases = list(det.get("phases") or [])
-            det_circuits = dict(det.get("circuits") or {})
-            det_metered = list(det.get("metered") or [])
-
-            if not user_input:
-                # Bare empty submission (e.g. legacy 1-click submit): accept detected values
-                chosen_total = det_total
-                chosen_phases = det_phases
-                chosen_metered = det_metered
-            else:
-                chosen_total = str(user_input.get(CONF_TOTAL_SENSOR) or "").strip()
-                if chosen_total.startswith("virtual:") or chosen_total.lower() == "auto":
-                    chosen_total = ""
-                chosen_phases = (
-                    _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
-                    if CONF_PHASE_SENSORS in user_input
-                    else det_phases
-                )
-                chosen_metered = (
-                    _parse_sensor_list(user_input.get(CONF_METERED_SENSORS))
-                    if CONF_METERED_SENSORS in user_input
-                    else det_metered
-                )
-
-            # Never double-count the confirmed total or phase sensors as metered consumers
-            excl_set = set(chosen_phases)
-            if chosen_total:
-                excl_set.add(chosen_total)
-            chosen_metered = [m for m in chosen_metered if m not in excl_set]
-
-            options: dict[str, Any] = {}
-            if det_found or chosen_total or chosen_phases or chosen_metered:
-                options[CONF_TOTAL_SENSOR] = chosen_total or "auto"
-                options[CONF_PHASE_SENSORS] = chosen_phases
-                options[CONF_METERED_SENSORS] = chosen_metered
-                if det_circuits and chosen_total == det_total and chosen_phases == det_phases:
-                    options[CONF_CIRCUIT_SENSORS] = det_circuits
-            return self.async_create_entry(title="Wattology", data={}, options=options)
-
+    async def _async_prepare_detected_setup(self) -> tuple[dict[str, Any], str]:
+        """Run fresh 48h topology + metered consumer detection for setup / reconfigure confirmation."""
         det_found = False
         det_total = ""
         det_phases: list[str] = []
@@ -428,15 +385,75 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except Exception:
             pass
 
-        self._detected_setup = {
+        det = {
             "detected": det_found,
             "total": det_total,
             "phases": det_phases,
             "circuits": det_circuits,
             "metered": det_metered,
         }
+        return det, detected_summary
+
+    def _build_confirmed_topology_options(
+        self,
+        user_input: dict[str, Any],
+        det: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Extract confirmed/edited topology options and prevent total/phase double-counting."""
+        det_found = bool(det.get("detected"))
+        det_total = str(det.get("total") or "")
+        det_phases = list(det.get("phases") or [])
+        det_circuits = dict(det.get("circuits") or {})
+        det_metered = list(det.get("metered") or [])
+
+        if not user_input:
+            chosen_total = det_total
+            chosen_phases = det_phases
+            chosen_metered = det_metered
+        else:
+            chosen_total = str(user_input.get(CONF_TOTAL_SENSOR) or "").strip()
+            if chosen_total.startswith("virtual:") or chosen_total.lower() == "auto":
+                chosen_total = ""
+            chosen_phases = (
+                _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
+                if CONF_PHASE_SENSORS in user_input
+                else det_phases
+            )
+            chosen_metered = (
+                _parse_sensor_list(user_input.get(CONF_METERED_SENSORS))
+                if CONF_METERED_SENSORS in user_input
+                else det_metered
+            )
+
+        excl_set = set(chosen_phases)
+        if chosen_total:
+            excl_set.add(chosen_total)
+        chosen_metered = [m for m in chosen_metered if m not in excl_set]
+
+        options: dict[str, Any] = {}
+        if det_found or chosen_total or chosen_phases or chosen_metered:
+            options[CONF_TOTAL_SENSOR] = chosen_total or "auto"
+            options[CONF_PHASE_SENSORS] = chosen_phases
+            options[CONF_METERED_SENSORS] = chosen_metered
+            if det_circuits and chosen_total == det_total and chosen_phases == det_phases:
+                options[CONF_CIRCUIT_SENSORS] = det_circuits
+        return options
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> config_entries.ConfigFlowResult:
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_configured()
+
+        if user_input is not None:
+            options = self._build_confirmed_topology_options(user_input, self._detected_setup or {})
+            return self.async_create_entry(title="Wattology", data={}, options=options)
+
+        det, detected_summary = await self._async_prepare_detected_setup()
+        self._detected_setup = det
 
         own_sensor_ids = self._own_wattology_sensor_ids()
+        det_total = str(det["total"])
         total_key = (
             vol.Optional(CONF_TOTAL_SENSOR, description={"suggested_value": det_total})
             if det_total
@@ -451,7 +468,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         exclude_entities=own_sensor_ids,
                     )
                 ),
-                vol.Optional(CONF_PHASE_SENSORS, default=det_phases): selector.EntitySelector(
+                vol.Optional(CONF_PHASE_SENSORS, default=det["phases"]): selector.EntitySelector(
                     selector.EntitySelectorConfig(
                         domain="sensor",
                         device_class="power",
@@ -459,7 +476,7 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         exclude_entities=own_sensor_ids,
                     )
                 ),
-                vol.Optional(CONF_METERED_SENSORS, default=det_metered): selector.EntitySelector(
+                vol.Optional(CONF_METERED_SENSORS, default=det["metered"]): selector.EntitySelector(
                     selector.EntitySelectorConfig(
                         domain="sensor",
                         device_class="power",
@@ -489,49 +506,27 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        """Meter & Model Settings (accessible directly from the integration ⋮ → Reconfigure menu)."""
+        """Fresh-start Reconfigure: re-detect topology, let user confirm/edit, then fresh-learn."""
         entry = self._resolve_reconfigure_entry()
         if entry is None:
             return self.async_abort(reason="already_configured")
         existing_opts = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing_opts.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing_opts.get(CONF_DARK_LOADS) or [])
 
         if user_input is not None:
-            if user_input.get("reset_to_detected"):
-                detected_total = ""
-                detected_phases: list[str] = []
-                detected_circuits: dict[str, list[str]] = {}
-                try:
-                    topo = await _async_detect_topology_with_history(self.hass)
-                    raw_tot = str(topo.get("total_sensor") or "").strip()
-                    detected_total = "" if raw_tot.startswith("virtual:") else raw_tot
-                    detected_phases, detected_circuits = extract_circuit_phase_map(topo)
-                except Exception:
-                    pass
-                # Reset ONLY topology / meter & model settings; preserve device power overrides
-                # and drop stale manual circuit/metered overrides.
-                reset_opts: dict[str, Any] = {
-                    CONF_TOTAL_SENSOR: detected_total or "auto",
-                    CONF_PHASE_SENSORS: detected_phases,
-                    CONF_HOURS: DEFAULT_HOURS,
-                    CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
-                    CONF_DEVICE_OVERRIDES: preserved_overrides,
-                }
-                if detected_circuits:
-                    reset_opts[CONF_CIRCUIT_SENSORS] = detected_circuits
-                self._pending_reset_opts = reset_opts
-                return await self.async_step_reconfigure(None)
-
-            base_opts = (
-                dict(self._pending_reset_opts)
-                if self._pending_reset_opts is not None
-                else dict(existing_opts)
-            )
-            merged = dict(base_opts)
-            raw_tot_in = str(user_input.get(CONF_TOTAL_SENSOR) or "").strip()
-            merged[CONF_TOTAL_SENSOR] = raw_tot_in if raw_tot_in else "auto"
-            merged[CONF_PHASE_SENSORS] = _parse_sensor_list(user_input.get(CONF_PHASE_SENSORS))
-            merged[CONF_DOMAINS] = _parse_domain_list(user_input.get(CONF_DOMAINS))
+            confirmed = self._build_confirmed_topology_options(user_input, self._detected_setup or {})
+            merged: dict[str, Any] = {
+                CONF_TOTAL_SENSOR: confirmed.get(CONF_TOTAL_SENSOR, "auto"),
+                CONF_PHASE_SENSORS: confirmed.get(CONF_PHASE_SENSORS, []),
+                CONF_METERED_SENSORS: confirmed.get(CONF_METERED_SENSORS, []),
+                CONF_HOURS: existing_opts.get(CONF_HOURS, DEFAULT_HOURS),
+                CONF_DOMAINS: _parse_domain_list(user_input.get(CONF_DOMAINS)),
+                CONF_DEVICE_OVERRIDES: preserved_overrides,
+                CONF_DARK_LOADS: preserved_dark_loads,
+            }
+            if CONF_CIRCUIT_SENSORS in confirmed:
+                merged[CONF_CIRCUIT_SENSORS] = confirmed[CONF_CIRCUIT_SENSORS]
             raw_rate_in = user_input.get(CONF_KWH_RATE)
             try:
                 rate_val = float(raw_rate_in) if raw_rate_in not in (None, "") else 0.0
@@ -540,42 +535,29 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except (TypeError, ValueError):
                 rate_val = 0.0
             merged[CONF_KWH_RATE] = rate_val
-            merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
-            self._pending_reset_opts = None
+            self._detected_setup = None
+            if self.hass is not None and isinstance(getattr(self.hass, "data", None), dict):
+                self.hass.data.setdefault(DOMAIN, {})["_pending_fresh_refit"] = getattr(
+                    entry, "entry_id", ""
+                )
             return self.async_update_reload_and_abort(entry, options=merged)
 
-        opts = (
-            dict(self._pending_reset_opts)
-            if self._pending_reset_opts is not None
-            else existing_opts
-        )
+        det, detected_summary = await self._async_prepare_detected_setup()
+        self._detected_setup = det
+
         coord = (
             (self.hass.data.get(DOMAIN) or {}).get(getattr(entry, "entry_id", ""))
             if self.hass is not None
             else None
         )
-        model = getattr(coord, "model", None) if coord is not None else None
-        overview = _format_topology_overview(coord, opts)
-
-        cur_total = str(opts.get(CONF_TOTAL_SENSOR) or "").strip()
-        if not cur_total or cur_total.lower() == "auto":
-            cur_total = str((model or {}).get("total_sensor") or "")
-        if cur_total.startswith("virtual:"):
-            cur_total = ""
-
-        # Exclude Wattology's own output sensors so users cannot create feedback loops
         own_sensor_ids = self._own_wattology_sensor_ids()
-
-        cur_phases = _parse_sensor_list(opts.get(CONF_PHASE_SENSORS))
-        if not cur_phases and CONF_PHASE_SENSORS not in opts and model:
-            cur_phases = _parse_sensor_list(model.get("phase_sensors"))
-
-        cur_domains = _parse_domain_list(opts.get(CONF_DOMAINS))
-        cur_rate = _current_assumed_rate(self.hass, coord, opts)
+        det_total = str(det["total"])
+        cur_domains = _parse_domain_list(existing_opts.get(CONF_DOMAINS))
+        cur_rate = _current_assumed_rate(self.hass, coord, existing_opts)
 
         total_key = (
-            vol.Optional(CONF_TOTAL_SENSOR, description={"suggested_value": cur_total})
-            if cur_total
+            vol.Optional(CONF_TOTAL_SENSOR, description={"suggested_value": det_total})
+            if det_total
             else vol.Optional(CONF_TOTAL_SENSOR)
         )
         schema = vol.Schema(
@@ -587,7 +569,15 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         exclude_entities=own_sensor_ids,
                     )
                 ),
-                vol.Optional(CONF_PHASE_SENSORS, default=cur_phases): selector.EntitySelector(
+                vol.Optional(CONF_PHASE_SENSORS, default=det["phases"]): selector.EntitySelector(
+                    selector.EntitySelectorConfig(
+                        domain="sensor",
+                        device_class="power",
+                        multiple=True,
+                        exclude_entities=own_sensor_ids,
+                    )
+                ),
+                vol.Optional(CONF_METERED_SENSORS, default=det["metered"]): selector.EntitySelector(
                     selector.EntitySelectorConfig(
                         domain="sensor",
                         device_class="power",
@@ -607,13 +597,12 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         min=0.0, max=10000.0, step=0.0001, mode=selector.NumberSelectorMode.BOX
                     )
                 ),
-                vol.Optional("reset_to_detected", default=False): selector.BooleanSelector(),
             }
         )
         return self.async_show_form(
             step_id="reconfigure",
             data_schema=schema,
-            description_placeholders={"topology_overview": overview},
+            description_placeholders={"topology_overview": detected_summary},
         )
 
     @staticmethod

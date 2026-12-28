@@ -59,6 +59,7 @@ from .model import (
     synthesize_virtual_total_series,
 )
 from .topology import (
+    check_phase_sum_warnings,
     compile_manual_topology,
     discover_dimmable_entities,
     discover_entity_ids,
@@ -646,42 +647,9 @@ class PowerEstimator:
 
         # #6: Warn when configured phase/circuit sensors do not add up to total_sensor
         # (e.g. grid import/export phases on a PV+battery home where total is net house load).
-        if phase_sensors and not total_sensor.startswith("virtual:") and len(ts) >= 20 and isinstance(y_phases, dict):
-            phase_arrays = [y_phases[ps] for ps in phase_sensors if ps in y_phases]
-            if phase_arrays:
-                ph_sum = np.sum(np.vstack(phase_arrays), axis=0)
-                diff_ps = y_total - ph_sum
-                abs_diff_ps = np.abs(diff_ps)
-                q95_ps = float(np.percentile(abs_diff_ps, 95))
-                keep_ps = abs_diff_ps <= max(q95_ps, 1e-6)
-                t_eval = y_total[keep_ps]
-                d_eval = diff_ps[keep_ps]
-                ss_res_ps = float(np.sum(d_eval * d_eval))
-                ss_tot_ps = float(np.sum((t_eval - float(np.mean(t_eval))) ** 2))
-                r2_ps = (1.0 - ss_res_ps / ss_tot_ps) if ss_tot_ps > 1e-6 else (1.0 if ss_res_ps < 1.0 else 0.0)
-                med_err_ps = float(np.median(abs_diff_ps))
-                med_tot_ps = max(float(np.median(np.abs(y_total))), 1.0)
-                if r2_ps < 0.85 and med_err_ps > 50.0 and (med_err_ps / med_tot_ps) > 0.15:
-                    real_neg = any(
-                        float(np.mean(y_phases[ps] < -25.0)) > 0.05
-                        for ps in phase_sensors
-                        if not ps.startswith("virtual:") and ps in y_phases
-                    )
-                    if real_neg:
-                        msg = (
-                            f"Configured phase/circuit sensors do not add up to {total_sensor} "
-                            f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W) and go negative "
-                            "(likely grid import/export with PV or battery). "
-                            "Consider switching to single-meter mode (clear Phases in Configure)."
-                        )
-                    else:
-                        msg = (
-                            f"Configured phase/circuit sensors do not add up to {total_sensor} "
-                            f"(R²={r2_ps:.2f}, median gap {med_err_ps:.0f} W). "
-                            "Check your phase/circuit configuration or try single-meter mode."
-                        )
-                    model_warnings.append(msg)
-                    self._log(f"Warning: {msg}")
+        for msg in check_phase_sum_warnings(total_sensor, phase_sensors, y_total, y_phases):
+            model_warnings.append(msg)
+            self._log(f"Warning: {msg}")
         self._log(f"Dataset stats: {json.dumps(dstats)}")
         span_warn = format_history_span_warning(history_span)
         if span_warn:

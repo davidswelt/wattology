@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import copy
 import datetime as dt
 import logging
@@ -20,6 +21,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_DARK_LOADS,
     CONF_METERED_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DIMMER_GAMMA,
@@ -46,6 +48,13 @@ from .core.audit import (
     parse_rate_from_llm_response,
 )
 from .core.backends import FitConfig, PowerEstimator
+from .core.dark_loads import (
+    MIN_DARK_LOAD_WATTS,
+    build_residual_samples_from_history,
+    detect_unidentified_loads,
+    format_phase_labels,
+    normalize_dark_loads_list,
+)
 from .core.ha_integration import MAX_AI_TASK_ATTEMPTS, rank_ai_task_entities
 from .core.model import (
     AI_GROUP_NAMES_PROMPT_VERSION,
@@ -115,6 +124,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.show_ac_phases: bool = False
         self._shutdown: bool = False
         self._fit_lock: asyncio.Lock = asyncio.Lock()
+        self._next_fit_fresh_start: bool = False
+        self._pending_topology_warnings: list[str] | None = None
+        # Live dark-load matching state, 65-minute residual ring buffer, and live capture
+        self._active_dark_ids: set[str] = set()
+        self._residual_history: deque[tuple[float, dict[str, float], float | None]] = deque(maxlen=1200)
+        self._dismissed_hypotheses: dict[str, float] = {}
+        self._dark_capture_baseline: tuple[float, dict[str, float], float | None] | None = None
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -389,6 +405,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if callable(parent_shutdown):
             await parent_shutdown()
 
+    async def async_request_fresh_refresh(self) -> None:
+        """Trigger a background refit from scratch (`fresh_start=True`, skipping Kalman warm-start)."""
+        self._next_fit_fresh_start = True
+        await self.async_request_refresh()
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Run a serialized, non-blocking background fit (recorder DB on recorder executor, fit persisted)."""
         async with self._fit_lock:
@@ -400,7 +421,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             snapshot = snapshot_ha_context(self.hass)
             cfg = self.build_fit_config()
-            model_snapshot = copy.deepcopy(self.model) if isinstance(self.model, dict) else None
+            is_fresh = self._next_fit_fresh_start
+            if is_fresh:
+                cfg.fresh_start = True
+                self._next_fit_fresh_start = False
+            model_snapshot = None if cfg.fresh_start else (
+                copy.deepcopy(self.model) if isinstance(self.model, dict) else None
+            )
 
             def _fit_sync() -> dict[str, Any]:
                 ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
@@ -411,9 +438,13 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 new_model = await self._async_run_recorder_job(_fit_sync)
             except asyncio.CancelledError:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 self.status = "ready" if self.model is not None else prev_status
                 raise
             except ValueError as exc:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 if self._shutdown:
                     return self._build_payload()
                 # Cold-start or sparse history: keep existing model (if any) and auto-retry later
@@ -424,6 +455,8 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.info("Wattology waiting for more history: %s", exc)
                 return self._build_payload()
             except Exception as exc:
+                if is_fresh:
+                    self._next_fit_fresh_start = True
                 if self._shutdown:
                     return self._build_payload()
                 self.last_error = str(exc)
@@ -455,6 +488,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
 
             self.model = new_model
+            self._pending_topology_warnings = None
             self.status = "ready"
             self.last_error = None
             self._live_rooms_cache = None
@@ -1208,6 +1242,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             eid = str(cid or "")
             if eid and not eid.startswith("virtual:"):
                 tracked.add(eid)
+        for p_key in ("phase_sensors", "parent_phase_sensors"):
+            for pid in self.model.get(p_key) or []:
+                eid = str(pid or "")
+                if eid and not eid.startswith("virtual:"):
+                    tracked.add(eid)
         for feat in self.model.get("features") or []:
             for m in feat.get("members") or []:
                 tracked.add(str(m))
@@ -1216,7 +1255,152 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 tracked.add(str(ov_key))
         return tracked
 
-    def compute_live_rooms(self, *, force: bool = False) -> dict[str, Any] | None:
+    def get_dark_load_entity_ids(self) -> dict[str, str]:
+        """Resolve `{dark_load_id: binary_sensor_entity_id}` via HA's entity registry."""
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        if not dark_loads or self.hass is None:
+            return {}
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            ent_reg = er.async_get(self.hass)
+        except Exception:
+            return {}
+        if ent_reg is None or not hasattr(ent_reg, "async_get_entity_id"):
+            return {}
+        out: dict[str, str] = {}
+        for dl in dark_loads:
+            dl_id = dl["id"]
+            uid = f"{self.entry.entry_id}_dark_{dl_id}"
+            try:
+                eid = ent_reg.async_get_entity_id("binary_sensor", DOMAIN, uid)
+            except Exception:
+                eid = None
+            if eid:
+                out[dl_id] = str(eid)
+        return out
+
+    def dismiss_dark_hypothesis(self, sig: str, ttl_s: float = 86400.0) -> None:
+        """Dismiss a hypothesized dark-load signature for `ttl_s` seconds (default 24 h)."""
+        key = str(sig or "").strip()
+        if not key:
+            return
+        self._dismissed_hypotheses[key] = time.time() + max(60.0, float(ttl_s))
+        self._live_rooms_cache = None
+        self._dispatch_live_update()
+
+    async def async_seed_residual_history(self, lookback_minutes: float = 65.0) -> int:
+        """Backfill the last ~60 min of post-HA residuals from Recorder after a restart."""
+        if self._shutdown or not self.model or self.hass is None:
+            return 0
+        tracked = sorted(self.get_tracked_entity_ids())
+        if not tracked:
+            return 0
+        snapshot = snapshot_ha_context(self.hass)
+        model_snap = copy.deepcopy(self.model)
+        overrides = dict(self._get_opt(CONF_DEVICE_OVERRIDES, None) or {})
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        end_dt = dt.datetime.now(dt.timezone.utc)
+        start_dt = end_dt - dt.timedelta(minutes=max(5.0, float(lookback_minutes)))
+
+        def _seed_sync() -> list[tuple[float, dict[str, float], float | None]]:
+            ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
+            hist = ha.get_history(tracked, start_dt, end_dt)
+            if not hist:
+                return []
+            return build_residual_samples_from_history(
+                model_snap,
+                hist,
+                start_ts=start_dt.timestamp(),
+                end_ts=end_dt.timestamp(),
+                step_s=15.0,
+                device_overrides=overrides,
+                dark_loads=dark_loads,
+            )
+
+        try:
+            seeded = await self._async_run_recorder_job(_seed_sync)
+        except Exception as exc:
+            _LOGGER.debug("Skipping startup dark-load residual backfill: %s", exc)
+            return 0
+        if self._shutdown or not seeded:
+            return 0
+
+        # Prepend historical samples strictly older than any live samples already collected
+        earliest_live = self._residual_history[0][0] if self._residual_history else float("inf")
+        prefix = [s for s in seeded if s[0] < earliest_live]
+        if prefix:
+            combined = prefix + list(self._residual_history)
+            cutoff = time.time() - 3900.0
+            self._residual_history = deque(
+                (s for s in combined if s[0] >= cutoff),
+                maxlen=1200,
+            )
+            self._live_rooms_cache = None
+            self._dispatch_live_update()
+        return len(prefix)
+
+    def capture_dark_load_start(self) -> dict[str, Any]:
+        """Snapshot current post-HA residuals before the user turns on an unmonitored appliance."""
+        live = self.compute_live_rooms(force=True) or {}
+        r_bp = dict(live.get("residual_by_phase") or {})
+        r_tot = live.get("unaccounted_w")
+        if r_tot is None and r_bp:
+            r_tot = round(sum(r_bp.values()), 1)
+        now_ts = time.time()
+        self._dark_capture_baseline = (now_ts, r_bp, float(r_tot) if r_tot is not None else None)
+        return {
+            "started": True,
+            "baseline_by_phase": r_bp,
+            "baseline_total": round(float(r_tot), 1) if r_tot is not None else 0.0,
+        }
+
+    def capture_dark_load_measure(self) -> dict[str, Any]:
+        """Measure ΔR_p since `capture_dark_load_start()` to capture an appliance's signature."""
+        if self._dark_capture_baseline is None:
+            return {"ok": False, "error": "Start capture before measuring."}
+        _t0, base_bp, base_tot = self._dark_capture_baseline
+        live = self.compute_live_rooms(force=True) or {}
+        cur_bp = dict(live.get("residual_by_phase") or {})
+        cur_tot = live.get("unaccounted_w")
+        if cur_tot is None and cur_bp:
+            cur_tot = round(sum(cur_bp.values()), 1)
+
+        w_by_p: dict[str, float] = {}
+        if cur_bp and base_bp:
+            deltas = {ps: max(0.0, float(cur_bp.get(ps, 0.0)) - float(base_bp.get(ps, 0.0))) for ps in cur_bp}
+            pos_sum = sum(deltas.values())
+            for ps, dv in sorted(deltas.items()):
+                if dv >= max(100.0, 0.20 * pos_sum):
+                    w_by_p[ps] = round(dv, 0)
+            w_tot = round(sum(w_by_p.values()), 0)
+        elif cur_tot is not None and base_tot is not None:
+            w_tot = round(max(0.0, float(cur_tot) - float(base_tot)), 0)
+        else:
+            w_tot = 0.0
+
+        self._dark_capture_baseline = None
+        if w_tot < MIN_DARK_LOAD_WATTS:
+            return {
+                "ok": False,
+                "watts_total": w_tot,
+                "error": (
+                    f"Measured power jump was only {w_tot:.0f} W "
+                    f"(minimum is {MIN_DARK_LOAD_WATTS:.0f} W). Make sure the appliance is actively heating/running."
+                ),
+            }
+        phases = sorted(w_by_p.keys())
+        return {
+            "ok": True,
+            "watts_total": w_tot,
+            "watts_by_phase": w_by_p,
+            "phases": phases,
+            "phase_label": format_phase_labels(phases),
+        }
+
+    def compute_live_rooms(
+        self, *, force: bool = False, now_ts: float | None = None
+    ) -> dict[str, Any] | None:
         """Compute current live room power (W) using O(|tracked|) `hass.states.get()` with caching."""
         if not self.model:
             return None
@@ -1238,7 +1422,45 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     states_by_id[eid] = state_obj_to_dict(s)
 
         overrides = self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}
-        self._live_rooms_cache = estimate_current_room_power(
-            self.model, states_by_id, device_overrides=overrides
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        dark_eids = self.get_dark_load_entity_ids() if dark_loads else {}
+        live = estimate_current_room_power(
+            self.model,
+            states_by_id,
+            device_overrides=overrides,
+            dark_loads=dark_loads,
+            prev_active_dark_ids=self._active_dark_ids,
+            dark_entity_ids=dark_eids,
         )
+        self._active_dark_ids = set((live.get("active_dark_loads") or {}).keys())
+
+        # Record post-dark residual in rolling 65-minute ring buffer for unidentified-load hypotheses
+        cur_ts = float(now_ts) if now_ts is not None else time.time()
+        post_bp = dict(live.get("post_dark_residual_by_phase") or {})
+        post_tot = live.get("post_dark_residual_total")
+        should_append = True
+        if self._residual_history:
+            last_t, _last_bp, last_tot = self._residual_history[-1]
+            dt_prev = cur_ts - last_t
+            tot_jump = abs((post_tot or 0.0) - (last_tot or 0.0))
+            if dt_prev < 2.0 and tot_jump < 50.0:
+                should_append = False
+        if should_append:
+            self._residual_history.append((cur_ts, post_bp, post_tot))
+            cutoff = cur_ts - 3900.0
+            while self._residual_history and self._residual_history[0][0] < cutoff:
+                self._residual_history.popleft()
+
+        # Prune expired dismissals and compute hypothesized dark loads in the last hour
+        active_dismissed = {k for k, exp in list(self._dismissed_hypotheses.items()) if exp > cur_ts}
+        if len(active_dismissed) != len(self._dismissed_hypotheses):
+            self._dismissed_hypotheses = {k: self._dismissed_hypotheses[k] for k in active_dismissed}
+        live["hypothesized_dark_loads"] = detect_unidentified_loads(
+            list(self._residual_history),
+            now_ts=cur_ts,
+            min_watts=MIN_DARK_LOAD_WATTS,
+            dismissed_sigs=active_dismissed,
+            configured_dark_loads=dark_loads,
+        )
+        self._live_rooms_cache = live
         return self._live_rooms_cache

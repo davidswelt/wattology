@@ -20,6 +20,7 @@ from .config_flow import (
 )
 from .const import (
     CONF_CIRCUIT_SENSORS,
+    CONF_DARK_LOADS,
     CONF_METERED_SENSORS,
     CONF_DEVICE_OVERRIDES,
     CONF_DOMAINS,
@@ -32,12 +33,20 @@ from .const import (
     DOMAIN,
     INTEGRATION_VERSION,
 )
+from .core.backends import TOPOLOGY_PREFETCH_HOURS
+from .core.dark_loads import (
+    MIN_DARK_LOAD_WATTS,
+    find_dark_load_collisions,
+    normalize_dark_load,
+    normalize_dark_loads_list,
+)
 from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
+    validate_topology_from_history,
 )
-from .ha_native import snapshot_ha_context
+from .ha_native import NativeHAInterface, snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -165,9 +174,10 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
             "updated_at": model.get("updated_at"),
         }
 
-    # Build group member previews & 95% CI half-widths (1.96 * SE) from fitted features
+    # Build group member previews, 95% CI half-widths (1.96 * SE), and thermostatic metadata
     group_member_preview: dict[str, str] = {}
     ci95_by_key: dict[str, float] = {}
+    thermo_by_key: dict[str, dict[str, Any]] = {}
     if isinstance(model, dict):
         states_by_id = {}
         if hass is not None and getattr(hass, "states", None) is not None:
@@ -193,6 +203,17 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                             ci95_by_key[members[0]] = ci95_val
                 except (TypeError, ValueError):
                     pass
+            if f.get("thermostatic") and f.get("peak_watts") and gkey:
+                try:
+                    t_meta = {
+                        "peak_watts": round(float(f["peak_watts"]), 0),
+                        "duty_cycle": round(float(f.get("duty_cycle") or 0.0), 2),
+                    }
+                    thermo_by_key[gkey] = t_meta
+                    if len(members) == 1:
+                        thermo_by_key[members[0]] = t_meta
+                except (TypeError, ValueError):
+                    pass
 
     raw_groups = _build_override_groups(hass, coord, overrides)
     rooms_out: list[dict[str, Any]] = []
@@ -206,6 +227,9 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
                     "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
                     "ci95": ci95_by_key.get(it["key"]),
+                    "thermostatic": it["key"] in thermo_by_key,
+                    "peak_watts": (thermo_by_key.get(it["key"]) or {}).get("peak_watts"),
+                    "duty_cycle": (thermo_by_key.get(it["key"]) or {}).get("duty_cycle"),
                     "override": float(it["override"]) if it.get("override") is not None else None,
                 }
                 for it in items
@@ -220,6 +244,64 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         for u in ((model or {}).get("uncertain_devices") or [])
         if isinstance(u, dict) and u.get("name") and str(u.get("key") or "") not in overrides
     ][:4]
+
+    # Never display stale fit warnings from a previous sensor configuration after
+    # the user has already edited/saved a new topology.
+    pending_warnings = getattr(coord, "_pending_topology_warnings", None) if coord is not None else None
+    if isinstance(pending_warnings, list):
+        effective_warnings = list(pending_warnings)
+    elif isinstance(model, dict):
+        model_tot_raw = str(model.get("total_sensor") or "").strip()
+        model_tot_norm = "" if model_tot_raw.startswith("virtual:") else model_tot_raw
+        saved_sig = (
+            cur_total,
+            sorted(cur_phases),
+            {k: sorted(v) for k, v in sorted(cur_circuits.items())},
+        )
+        model_sig = (
+            model_tot_norm,
+            sorted(det_phases),
+            {k: sorted(v) for k, v in sorted(det_circuits.items())},
+        )
+        effective_warnings = list(model.get("warnings") or []) if saved_sig == model_sig else []
+    else:
+        effective_warnings = []
+
+    # Configured dark loads (enriched with live state + virtual binary_sensor entity_id)
+    dark_loads_norm = normalize_dark_loads_list(opts.get(CONF_DARK_LOADS))
+    live_now = coord.compute_live_rooms() if (coord is not None and getattr(coord, "model", None)) else None
+    active_dark_map = (live_now or {}).get("active_dark_loads") or {}
+    dark_eids = coord.get_dark_load_entity_ids() if (coord is not None and hasattr(coord, "get_dark_load_entity_ids")) else {}
+    dark_loads_out: list[dict[str, Any]] = []
+    for dl in dark_loads_norm:
+        dl_id = dl["id"]
+        w_live = round(float(active_dark_map.get(dl_id, 0.0)), 1)
+        dark_loads_out.append({
+            **dl,
+            "active": w_live > 0.0,
+            "watts_live": w_live,
+            "entity_id": dark_eids.get(dl_id, ""),
+        })
+    dark_collisions = find_dark_load_collisions(dark_loads_norm)
+    hyp_dark = list((live_now or {}).get("hypothesized_dark_loads") or [])
+
+    # Available room/area names for the Settings dark-load room selector
+    area_names: set[str] = {r["room"] for r in rooms_out if r["room"] not in ("Unobserved Devices", "Other Overrides")}
+    for dl in dark_loads_norm:
+        if dl.get("area"):
+            area_names.add(str(dl["area"]))
+    try:
+        from homeassistant.helpers import area_registry as ar
+
+        area_reg = ar.async_get(hass)
+        if area_reg is not None and hasattr(area_reg, "async_list_areas"):
+            for a_obj in area_reg.async_list_areas():
+                an = str(getattr(a_obj, "name", "") or "").strip()
+                if an:
+                    area_names.add(an)
+    except Exception:
+        pass
+    available_areas = sorted(area_names, key=lambda s: (s == "Unassigned", s.lower()))
 
     return {
         "topology": topo_info,
@@ -236,13 +318,68 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "power_sensors": _list_power_sensors(hass),
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
+        "available_areas": available_areas,
+        "dark_loads": dark_loads_out,
+        "dark_load_collisions": dark_collisions,
+        "hypothesized_dark_loads": hyp_dark,
+        "min_dark_load_watts": MIN_DARK_LOAD_WATTS,
         "uncertain_devices": uncertain_names,
-        "warnings": list((model or {}).get("warnings") or []),
+        "warnings": effective_warnings,
         "currency": currency,
         "status": status_str,
         "version": INTEGRATION_VERSION,
         "learning": status_str in ("learning", "fitting", "refitting"),
     }
+
+
+async def _async_validate_topology(
+    hass: Any,
+    total_sensor: str,
+    phase_sensors: list[str],
+    circuit_sensors: dict[str, list[str]],
+) -> list[str]:
+    """Quick 48h recorder check for phase/circuit sum & short-history warnings."""
+    tot = str(total_sensor or "").strip()
+    clean_phases = _parse_sensor_list(phase_sensors)
+    phase_set = set(clean_phases)
+    clean_circuits = {
+        str(c).strip(): [str(p).strip() for p in (ps or []) if str(p).strip() in phase_set]
+        for c, ps in (circuit_sensors or {}).items()
+        if str(c).strip() and not str(c).strip().startswith("virtual:") and str(c).strip() not in phase_set
+    }
+    if not tot or tot.lower() == "auto" or tot.startswith("virtual:"):
+        return []
+    if not clean_phases and not clean_circuits:
+        return []
+    fetch_ids = list(dict.fromkeys([tot, *clean_phases, *clean_circuits.keys()]))
+    snap = snapshot_ha_context(hass)
+
+    def _run_sync() -> list[str]:
+        if hass is None:
+            return []
+        try:
+            end = dt.datetime.now(dt.timezone.utc)
+            start = end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS)
+            ha = NativeHAInterface(hass, snap)
+            hist = ha.get_history(fetch_ids, start, end)
+        except Exception:
+            return []
+        if not hist:
+            return []
+        return validate_topology_from_history(tot, clean_phases, clean_circuits, hist)
+
+    rec = None
+    try:
+        from homeassistant.components.recorder import get_instance
+
+        rec = get_instance(hass)
+    except Exception:
+        rec = None
+    if rec is not None and hasattr(rec, "async_add_executor_job"):
+        return await rec.async_add_executor_job(_run_sync)
+    if hass is not None and hasattr(hass, "async_add_executor_job"):
+        return await hass.async_add_executor_job(_run_sync)
+    return _run_sync()
 
 
 def _apply_options_update(hass: Any, entry: Any, coord: Any, merged: dict[str, Any]) -> None:
@@ -333,6 +470,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing.get(CONF_DARK_LOADS) or [])
         clean_phases = _parse_sensor_list(msg.get("phase_sensors"))
         phase_set = set(clean_phases)
         clean_circuits = {
@@ -354,6 +492,7 @@ def async_register_websocket_commands(hass: Any) -> None:
         raw_rate = float(msg.get("kwh_rate", 0.0))
         merged[CONF_KWH_RATE] = raw_rate if (math.isfinite(raw_rate) and 0.0 <= raw_rate <= 100.0) else 0.0
         merged[CONF_DEVICE_OVERRIDES] = preserved_overrides
+        merged[CONF_DARK_LOADS] = preserved_dark_loads
 
         model_keys = (
             CONF_TOTAL_SENSOR,
@@ -363,19 +502,60 @@ def async_register_websocket_commands(hass: Any) -> None:
             CONF_DOMAINS,
         )
         topology_changed = any(existing.get(k) != merged.get(k) for k in model_keys)
+        prev_raw_total = str(existing.get(CONF_TOTAL_SENSOR) or "auto").strip()
+        model_total = str(
+            ((getattr(coord, "model", None) or {}).get("total_sensor") if coord is not None else "") or ""
+        ).strip()
+        prev_eff_total = model_total if (prev_raw_total == "auto" and model_total) else prev_raw_total
+        if clean_total == "auto":
+            total_changed = prev_raw_total != "auto"
+        else:
+            total_changed = prev_eff_total != clean_total
         _apply_options_update(hass, entry, coord, merged)
 
         refit_started = False
         if topology_changed and coord is not None:
+            # Immediately replace stale warnings from the old model with live validation
+            # of the newly saved sensor configuration (cleared once the new fit finishes).
+            try:
+                coord._pending_topology_warnings = await _async_validate_topology(
+                    hass, clean_total, clean_phases, clean_circuits
+                )
+            except Exception:
+                coord._pending_topology_warnings = []
+            # Use fresh_start=True when total_sensor changed (old priors were fitted on a
+            # different meter), while keeping incremental Kalman warm-start when only phases,
+            # circuits, metered devices, or domains changed so rarely-used loads are preserved.
+            use_fresh = total_changed and hasattr(coord, "async_request_fresh_refresh")
+            coro = coord.async_request_fresh_refresh() if use_fresh else coord.async_request_refresh()
             if hasattr(coord, "create_background_task"):
-                coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_topology_refit")
+                coord.create_background_task(coro, f"{DOMAIN}_topology_refit")
             else:
-                hass.async_create_task(coord.async_request_refresh())
+                hass.async_create_task(coro)
             refit_started = True
 
         payload = build_settings_payload(hass)
         payload["refit_started"] = refit_started
         connection.send_result(msg["id"], payload)
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/validate_topology",
+            vol.Optional("total_sensor", default=""): str,
+            vol.Optional("phase_sensors", default=[]): [str],
+            vol.Optional("circuit_sensors", default={}): {str: [str]},
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_validate_topology(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        warnings = await _async_validate_topology(
+            hass,
+            str(msg.get("total_sensor") or ""),
+            list(msg.get("phase_sensors") or []),
+            dict(msg.get("circuit_sensors") or {}),
+        )
+        connection.send_result(msg["id"], {"warnings": warnings})
 
     @websocket_api.websocket_command(
         {
@@ -392,6 +572,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             return
         existing = dict(getattr(entry, "options", None) or {})
         preserved_overrides = dict(existing.get(CONF_DEVICE_OVERRIDES) or {})
+        preserved_dark_loads = list(existing.get(CONF_DARK_LOADS) or [])
 
         detected_total = ""
         detected_phases: list[str] = []
@@ -404,12 +585,15 @@ def async_register_websocket_commands(hass: Any) -> None:
             if detected_total.startswith("virtual:"):
                 detected_total = ""
             detected_phases, detected_circuits = extract_circuit_phase_map(topo)
-            detected_metered = discover_metered_power_sensors(
-                snap["states"],
-                detected_total,
-                detected_phases + list(detected_circuits.keys()),
-                device_map=snap["device_map"],
-            )
+            if "_detected_metered" in topo:
+                detected_metered = _parse_sensor_list(topo.get("_detected_metered"))
+            else:
+                detected_metered = discover_metered_power_sensors(
+                    snap["states"],
+                    detected_total,
+                    detected_phases + list(detected_circuits.keys()),
+                    device_map=snap["device_map"],
+                )
         except Exception as exc:
             _LOGGER.debug("History-verified topology detection during reset fell back to auto: %s", exc)
 
@@ -421,13 +605,20 @@ def async_register_websocket_commands(hass: Any) -> None:
                 CONF_HOURS: DEFAULT_HOURS,
                 CONF_DOMAINS: _parse_domain_list(DEFAULT_DOMAINS),
                 CONF_DEVICE_OVERRIDES: preserved_overrides,
+                CONF_DARK_LOADS: preserved_dark_loads,
             }
             _apply_options_update(hass, entry, coord, merged)
             if coord is not None:
+                coord._pending_topology_warnings = []
+                coro = (
+                    coord.async_request_fresh_refresh()
+                    if hasattr(coord, "async_request_fresh_refresh")
+                    else coord.async_request_refresh()
+                )
                 if hasattr(coord, "create_background_task"):
-                    coord.create_background_task(coord.async_request_refresh(), f"{DOMAIN}_reset_refit")
+                    coord.create_background_task(coro, f"{DOMAIN}_reset_refit")
                 else:
-                    hass.async_create_task(coord.async_request_refresh())
+                    hass.async_create_task(coro)
                 refit_started = True
 
         payload = build_settings_payload(hass)
@@ -439,6 +630,125 @@ def async_register_websocket_commands(hass: Any) -> None:
             "metered_sensors": detected_metered,
         }
         connection.send_result(msg["id"], payload)
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/save_dark_load",
+            vol.Optional("dark_load_id"): str,
+            vol.Required("name"): str,
+            vol.Optional("area", default="Unassigned"): str,
+            vol.Optional("watts_total", default=0.0): vol.Coerce(float),
+            vol.Optional("watts_by_phase", default={}): {str: vol.Coerce(float)},
+            vol.Optional("phases", default=[]): [str],
+            vol.Optional("dismiss_sig"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_save_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        entry, coord = _find_entry_and_coordinator(hass)
+        if entry is None:
+            connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
+            return
+        existing = dict(getattr(entry, "options", None) or {})
+        cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
+        edit_id = str(msg.get("dark_load_id") or "").strip()
+        other_ids = {d["id"] for d in cur_list if d["id"] != edit_id}
+        norm = normalize_dark_load(
+            {
+                "id": edit_id,
+                "name": msg.get("name"),
+                "area": msg.get("area"),
+                "watts_total": msg.get("watts_total"),
+                "watts_by_phase": msg.get("watts_by_phase"),
+                "phases": msg.get("phases"),
+            },
+            existing_ids=other_ids,
+        )
+        if norm is None:
+            connection.send_error(
+                msg["id"],
+                "invalid_dark_load",
+                f"Provide a name and wattage of at least {MIN_DARK_LOAD_WATTS:.0f} W.",
+            )
+            return
+        replaced = False
+        new_list: list[dict[str, Any]] = []
+        for item in cur_list:
+            if item["id"] == norm["id"]:
+                new_list.append(norm)
+                replaced = True
+            else:
+                new_list.append(item)
+        if not replaced:
+            new_list.append(norm)
+
+        merged = dict(existing)
+        merged[CONF_DARK_LOADS] = new_list
+        _apply_options_update(hass, entry, coord, merged)
+        if coord is not None:
+            if msg.get("dismiss_sig") and hasattr(coord, "_dismissed_hypotheses"):
+                coord._dismissed_hypotheses.pop(str(msg["dismiss_sig"]), None)
+            if hasattr(coord, "_dispatch_live_update"):
+                coord._dispatch_live_update()
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/delete_dark_load",
+            vol.Required("dark_load_id"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_delete_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        entry, coord = _find_entry_and_coordinator(hass)
+        if entry is None:
+            connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
+            return
+        dl_id = str(msg.get("dark_load_id") or "").strip()
+        existing = dict(getattr(entry, "options", None) or {})
+        cur_list = normalize_dark_loads_list(existing.get(CONF_DARK_LOADS))
+        new_list = [d for d in cur_list if d["id"] != dl_id]
+        merged = dict(existing)
+        merged[CONF_DARK_LOADS] = new_list
+        _apply_options_update(hass, entry, coord, merged)
+        if coord is not None and hasattr(coord, "_dispatch_live_update"):
+            coord._dispatch_live_update()
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/dismiss_dark_hypothesis",
+            vol.Required("sig"): str,
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_dismiss_dark_hypothesis(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is not None and hasattr(coord, "dismiss_dark_hypothesis"):
+            coord.dismiss_dark_hypothesis(str(msg.get("sig") or ""))
+        connection.send_result(msg["id"], build_settings_payload(hass))
+
+    @websocket_api.websocket_command(
+        {
+            vol.Required("type"): "wattology/capture_dark_load",
+            vol.Required("action"): vol.In(["start", "measure"]),
+        }
+    )
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_capture_dark_load(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is None:
+            connection.send_error(msg["id"], "not_found", "Wattology coordinator not available")
+            return
+        action = str(msg.get("action") or "")
+        if action == "start":
+            connection.send_result(msg["id"], coord.capture_dark_load_start())
+        else:
+            connection.send_result(msg["id"], coord.capture_dark_load_measure())
 
     @websocket_api.websocket_command({vol.Required("type"): "wattology/export_replay_bundle"})
     @websocket_api.require_admin
@@ -507,6 +817,11 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
+    websocket_api.async_register_command(hass, ws_validate_topology)
     websocket_api.async_register_command(hass, ws_reset_topology)
+    websocket_api.async_register_command(hass, ws_save_dark_load)
+    websocket_api.async_register_command(hass, ws_delete_dark_load)
+    websocket_api.async_register_command(hass, ws_dismiss_dark_hypothesis)
+    websocket_api.async_register_command(hass, ws_capture_dark_load)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
     hass.data[f"{DOMAIN}_ws_registered"] = True

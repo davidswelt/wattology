@@ -22,6 +22,14 @@ class WattologySettingsCard extends HTMLElement {
     this._openDropdown = null;
     this._sensorSearch = "";
     this._pollTimer = null;
+    this._topoWarnings = [];
+    this._topoValidated = false;
+    this._validatingTopo = false;
+    this._validateSeq = 0;
+    this._validateTimer = null;
+    this._darkDraft = null; // {id, name, area, watts_total, phases, watts_by_phase, dismiss_sig}
+    this._darkCapturing = false;
+    this._darkCaptureMsg = null;
     this._onDocKeyDown = (e) => {
       if (e.key === "Escape" && (this._openDropdown || this._confirmExport)) {
         this._openDropdown = null;
@@ -73,6 +81,10 @@ class WattologySettingsCard extends HTMLElement {
     if (this._pollTimer) {
       clearInterval(this._pollTimer);
       this._pollTimer = null;
+    }
+    if (this._validateTimer) {
+      clearTimeout(this._validateTimer);
+      this._validateTimer = null;
     }
   }
 
@@ -225,10 +237,10 @@ class WattologySettingsCard extends HTMLElement {
     }
   }
 
-  _startRelearnPoll() {
+  _startRelearnPoll(prevUpdatedArg = null) {
     if (this._pollTimer) clearInterval(this._pollTimer);
     let ticks = 0;
-    const prevUpdated = this._data?.topology?.updated_at;
+    const prevUpdated = prevUpdatedArg !== null ? prevUpdatedArg : this._data?.topology?.updated_at;
     this._pollTimer = setInterval(async () => {
       ticks += 1;
       try {
@@ -244,7 +256,7 @@ class WattologySettingsCard extends HTMLElement {
             this._overrides = { ...(res.options.device_overrides || {}) };
           }
           if (curUpdated && curUpdated !== prevUpdated) {
-            this._showToast("Re-learning complete — inferred wattages updated.");
+            this._showToast("Re-learning complete — modeled wattages updated.");
           } else if (res?.status === "error") {
             this._error = "Re-learning failed — check Home Assistant logs for details.";
             this._render();
@@ -284,6 +296,7 @@ class WattologySettingsCard extends HTMLElement {
           circuit_sensors: detObj.circuit_sensors || {},
           metered_sensors: detObj.metered_sensors || [],
         });
+        this._scheduleValidateTopology(true);
       }
       const nPh = this._topoDraft.phase_sensors.length;
       const nCirc = Object.keys(this._topoDraft.circuit_sensors).length;
@@ -340,6 +353,164 @@ class WattologySettingsCard extends HTMLElement {
       }
     } catch (err) {
       this._saving = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  _scheduleValidateTopology(immediate = false) {
+    if (this._validateTimer) {
+      clearTimeout(this._validateTimer);
+      this._validateTimer = null;
+    }
+    const seq = ++this._validateSeq;
+    const draft = this._topoDraft;
+    const hasChannels = Boolean(
+      draft &&
+      ((draft.phase_sensors && draft.phase_sensors.length > 0) ||
+        Object.keys(draft.circuit_sensors || {}).length > 0)
+    );
+    if (!this._hass || !draft || !draft.total_sensor || !hasChannels) {
+      this._topoWarnings = [];
+      this._topoValidated = false;
+      this._validatingTopo = false;
+      return;
+    }
+    this._validatingTopo = true;
+    this._topoValidated = false;
+    const payload = {
+      type: "wattology/validate_topology",
+      total_sensor: draft.total_sensor,
+      phase_sensors: [...(draft.phase_sensors || [])],
+      circuit_sensors: draft.circuit_sensors || {},
+    };
+    this._validateTimer = setTimeout(async () => {
+      this._validateTimer = null;
+      try {
+        const res = await this._hass.callWS(payload);
+        if (seq !== this._validateSeq) return;
+        this._topoWarnings = Array.isArray(res?.warnings) ? res.warnings.filter(Boolean) : [];
+        this._validatingTopo = false;
+        this._topoValidated = true;
+        this._render();
+      } catch (_err) {
+        if (seq !== this._validateSeq) return;
+        this._validatingTopo = false;
+        this._topoValidated = false;
+        this._render();
+      }
+    }, immediate ? 0 : 250);
+  }
+
+  async _saveDarkLoad() {
+    if (!this._hass || this._saving || !this._darkDraft) return;
+    const dr = this._darkDraft;
+    const name = String(dr.name || "").trim();
+    const area = String(dr.area || "Unassigned").trim() || "Unassigned";
+    const wt = Number(dr.watts_total || 0);
+    const minW = Number(this._data?.min_dark_load_watts || 300);
+    if (!name) {
+      this._error = "Enter a name for the unmetered appliance.";
+      this._render();
+      return;
+    }
+    if (!Number.isFinite(wt) || wt < minW) {
+      this._error = `Power must be at least ${minW} W.`;
+      this._render();
+      return;
+    }
+    this._saving = true;
+    this._error = null;
+    this._render();
+    try {
+      const payload = {
+        type: "wattology/save_dark_load",
+        name,
+        area,
+        watts_total: wt,
+        phases: Array.isArray(dr.phases) ? dr.phases : [],
+        watts_by_phase: dr.watts_by_phase && Object.keys(dr.watts_by_phase).length ? dr.watts_by_phase : {},
+      };
+      if (dr.id) payload.dark_load_id = dr.id;
+      if (dr.dismiss_sig) payload.dismiss_sig = dr.dismiss_sig;
+      const res = await this._hass.callWS(payload);
+      this._data = res;
+      this._darkDraft = null;
+      this._darkCapturing = false;
+      this._darkCaptureMsg = null;
+      this._saving = false;
+      this._showToast(`Saved unmetered appliance "${name}" (${Math.round(wt)} W · ${area}).`);
+    } catch (err) {
+      this._saving = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _deleteDarkLoad(dlId, name) {
+    if (!this._hass || this._saving || !dlId) return;
+    this._saving = true;
+    this._error = null;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/delete_dark_load",
+        dark_load_id: dlId,
+      });
+      this._data = res;
+      if (this._darkDraft && this._darkDraft.id === dlId) {
+        this._darkDraft = null;
+      }
+      this._saving = false;
+      this._showToast(`Removed unmetered appliance "${name || dlId}".`);
+    } catch (err) {
+      this._saving = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _dismissDarkHypothesis(sig) {
+    if (!this._hass || !sig) return;
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/dismiss_dark_hypothesis",
+        sig,
+      });
+      this._data = res;
+      this._render();
+    } catch (err) {
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _captureDarkLoad(action) {
+    if (!this._hass || !this._darkDraft) return;
+    this._error = null;
+    try {
+      const res = await this._hass.callWS({
+        type: "wattology/capture_dark_load",
+        action,
+      });
+      if (action === "start") {
+        this._darkCapturing = true;
+        this._darkCaptureMsg = "Baseline captured. Turn the appliance ON now, wait ~10 s, then click Measure ΔW.";
+      } else {
+        this._darkCapturing = false;
+        if (res && res.ok) {
+          this._darkDraft.watts_total = Math.round(Number(res.watts_total || 0));
+          this._darkDraft.phases = Array.isArray(res.phases) ? [...res.phases] : [];
+          this._darkDraft.watts_by_phase = res.watts_by_phase ? { ...res.watts_by_phase } : {};
+          this._darkCaptureMsg = `Captured ${this._darkDraft.watts_total} W${res.phase_label ? ` (${res.phase_label})` : ""}.`;
+        } else {
+          this._darkCaptureMsg = null;
+          this._error = (res && res.error) || "Could not measure power jump.";
+        }
+      }
+      this._render();
+    } catch (err) {
+      this._darkCapturing = false;
       this._error = (err && err.message) || String(err);
       this._render();
     }
@@ -830,7 +1001,14 @@ class WattologySettingsCard extends HTMLElement {
                         return `
                           <div class="dev-row">
                             <div style="min-width:0;flex:1">
-                              <div class="dev-name">${this._esc(item.name)}</div>
+                              <div class="dev-name">
+                                ${this._esc(item.name)}
+                                ${
+                                  item.thermostatic
+                                    ? `<span style="display:inline-block;font-size:11px;font-weight:500;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,.15);color:var(--warning-color,#b45309);margin-left:6px;vertical-align:middle" title="Detected as a thermostatically cycling load (heats on turn-ON, then cycles ON/OFF while the switch stays ON)">Thermostatic</span>`
+                                    : ""
+                                }
+                              </div>
                               ${
                                 item.subtext
                                   ? `<div class="dev-sub" style="margin-top:2px;line-height:1.4;${item.subtext.includes(".") && !item.subtext.includes(",") ? "font-family:monospace;font-size:11px" : ""}">${this._esc(item.subtext)}</div>`
@@ -841,16 +1019,21 @@ class WattologySettingsCard extends HTMLElement {
                                   item.inferred > 0
                                     ? item.ci95 != null && item.ci95 > 0
                                       ? item.inferred < item.ci95
-                                        ? `Inferred: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
-                                        : `Inferred: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
-                                      : `Inferred: ${Math.round(item.inferred)} W`
+                                        ? `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} W <span title="95% confidence interval (clamped at 0 W)">(0–${Math.round(item.inferred + item.ci95)} W, 95% CI)</span>`
+                                        : `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} ± ${item.ci95 < 1 ? "<1" : Math.round(item.ci95)} W <span title="95% confidence interval">(95% CI)</span>`
+                                      : `${item.thermostatic ? "Avg" : "Modeled"}: ${Math.round(item.inferred)} W`
                                     : "Not yet observed"
+                                }
+                                ${
+                                  item.thermostatic && item.peak_watts
+                                    ? ` · <span title="Peak heating power observed at turn-ON and estimated average duty cycle">Peak: ~${Math.round(item.peak_watts)} W${item.duty_cycle ? ` (${Math.round(item.duty_cycle * 100)}% duty)` : ""}</span>`
+                                    : ""
                                 }
                                 ${isClamped ? ` · <strong style="color:var(--primary-color)">Clamped</strong>` : ""}
                               </div>
                             </div>
                             <div class="dev-ctrl">
-                              <div class="input-box w-input ${isClamped ? "clamped" : ""}">
+                              <div class="input-box w-input ${isClamped ? "clamped" : ""}" title="${item.thermostatic ? "Override effective average wattage used for energy and live estimates (leave blank for auto)" : "Override modeled wattage (leave blank for auto)"}">
                                 <input type="number" min="0" max="20000" step="1"
                                   placeholder="Auto"
                                   value="${isClamped ? ov : ""}"
@@ -859,7 +1042,7 @@ class WattologySettingsCard extends HTMLElement {
                               </div>
                               ${
                                 isClamped
-                                  ? `<button type="button" class="clear-btn" data-clear="${this._esc(item.key)}" title="Revert to inferred">✕</button>`
+                                  ? `<button type="button" class="clear-btn" data-clear="${this._esc(item.key)}" title="Revert to modeled">✕</button>`
                                   : `<span style="width:26px"></span>`
                               }
                             </div>
@@ -885,7 +1068,7 @@ class WattologySettingsCard extends HTMLElement {
       const warnings = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : [];
       const warningsHtml = warnings.length
         ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
-            <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Fit Warnings</div>
+            <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Sensor &amp; Fit Warnings</div>
             ${warnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
           </div>`
         : "";
@@ -931,8 +1114,8 @@ class WattologySettingsCard extends HTMLElement {
               <div style="display:flex;flex-direction:column;gap:12px">
                 <div class="sec-header">
                   <div>
-                    <div class="sec-title">Device Wattage Overrides</div>
-                    <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the inferred value.</div>
+                    <div class="sec-title">Device Power</div>
+                    <div class="sec-sub">Clamp known devices to fixed wattages. Leave blank to use the modeled value.</div>
                     ${
                       (d.uncertain_devices || []).length
                         ? `<div class="sec-sub" style="margin-top:4px;color:var(--primary-color)">More data needed from: ${this._esc(
@@ -955,6 +1138,153 @@ class WattologySettingsCard extends HTMLElement {
                 <div style="display:flex;flex-direction:column;gap:10px">
                   ${roomsHtml || `<div class="muted" style="text-align:center;padding:24px 0">No matching devices found.</div>`}
                 </div>
+
+                ${(() => {
+                  const darkLoads = Array.isArray(d.dark_loads) ? d.dark_loads : [];
+                  const collisions = Array.isArray(d.dark_load_collisions) ? d.dark_load_collisions : [];
+                  const hyps = Array.isArray(d.hypothesized_dark_loads) ? d.hypothesized_dark_loads : [];
+                  const availAreas = Array.isArray(d.available_areas) && d.available_areas.length ? d.available_areas : ["Unassigned"];
+                  const mainPhases = (opts.phase_sensors || []).filter((p) => p && !String(p).startsWith("virtual:"));
+                  const minW = Number(d.min_dark_load_watts || 300);
+                  const dr = this._darkDraft;
+
+                  const collHtml = collisions.length
+                    ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:8px;padding:8px 12px;font-size:12.5px;line-height:1.4">
+                        ${collisions.map((c) => `<div>⚠️ ${this._esc(c.message)}</div>`).join("")}
+                      </div>`
+                    : "";
+
+                  const listHtml = darkLoads.length
+                    ? darkLoads
+                        .map((dl) => {
+                          const dotColor = dl.active ? "var(--success-color, #16a34a)" : "var(--secondary-text-color, #9e9e9e)";
+                          const statusTxt = dl.active ? `Active · ${Math.round(dl.watts_live)} W` : "Idle";
+                          const sigTxt = `${Math.round(dl.watts_total)} W${dl.phase_label ? ` · ${dl.phase_label}` : ""}`;
+                          return `
+                            <div class="dev-row" style="border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:10px;padding:10px 12px">
+                              <div style="min-width:0;flex:1">
+                                <div class="dev-name" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                                  <span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotColor}" title="${this._esc(statusTxt)}"></span>
+                                  <span>${this._esc(dl.name)}</span>
+                                  <span class="muted" style="font-size:12px;font-weight:400">· ${this._esc(dl.area)}</span>
+                                </div>
+                                <div class="dev-sub" style="margin-top:2px">
+                                  ${this._esc(sigTxt)} · ${this._esc(statusTxt)}${dl.entity_id ? ` · <code>${this._esc(dl.entity_id)}</code>` : ""}
+                                </div>
+                              </div>
+                              <div class="btn-row">
+                                <button type="button" class="btn-secondary" style="padding:5px 10px;font-size:12px" data-edit-dark="${this._esc(dl.id)}">Edit</button>
+                                <button type="button" class="clear-btn" data-del-dark="${this._esc(dl.id)}" data-del-dark-name="${this._esc(dl.name)}" title="Delete unmetered appliance">✕</button>
+                              </div>
+                            </div>
+                          `;
+                        })
+                        .join("")
+                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add loads not controlled by Home Assistant (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
+
+                  const hypHtml = hyps.length
+                    ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--divider-color,rgba(127,127,127,0.26))">
+                        <div style="font-size:12.5px;font-weight:600;color:var(--secondary-text-color)">🔍 Hypothesized in the last hour</div>
+                        ${hyps
+                          .map((h) => {
+                            const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
+                            const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
+                            const whenTxt = h.active_now ? `Active now (${durM} min)` : `${agoM} min ago · ${durM} min`;
+                            const occTxt = h.occurrences > 1 ? ` · ${h.occurrences} pulses` : "";
+                            return `
+                              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:6px 10px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.07)">
+                                <div>
+                                  <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${this._esc(h.phase_label)}` : ""}
+                                  <span class="muted" style="margin-left:6px">${this._esc(whenTxt)}${this._esc(occTxt)}</span>
+                                </div>
+                                <div class="btn-row">
+                                  <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Name &amp; Track</button>
+                                  <button type="button" class="clear-btn" data-dismiss-hyp="${this._esc(h.sig)}" title="Dismiss for 24 h">✕</button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join("")}
+                      </div>`
+                    : "";
+
+                  const editorHtml = dr
+                    ? `<div style="border:1px solid var(--primary-color,#03a9f4);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:rgba(var(--rgb-primary-color,3,169,244),0.04)">
+                        <div style="font-weight:600;font-size:13.5px">${dr.id ? "Edit Unmetered Appliance" : "Add Unmetered Appliance"}</div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+                          <div class="field">
+                            <label>Name</label>
+                            <div class="input-box"><input id="dark-inp-name" type="text" placeholder="e.g. Dishwasher, Oven" value="${this._esc(dr.name || "")}" /></div>
+                          </div>
+                          <div class="field">
+                            <label>Room / Area</label>
+                            <div class="input-box">
+                              <input id="dark-inp-area" list="wattology-areas-list" type="text" placeholder="Kitchen" value="${this._esc(dr.area || "Unassigned")}" />
+                              <datalist id="wattology-areas-list">
+                                ${availAreas.map((a) => `<option value="${this._esc(a)}"></option>`).join("")}
+                              </datalist>
+                            </div>
+                          </div>
+                        </div>
+                        <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end">
+                          <div class="field" style="flex:0 0 160px">
+                            <label>Power (min ${minW} W)</label>
+                            <div class="input-box">
+                              <input id="dark-inp-watts" type="number" min="${minW}" max="50000" step="10" value="${dr.watts_total ? Math.round(dr.watts_total) : ""}" placeholder="2000" />
+                              <span class="unit">W</span>
+                            </div>
+                          </div>
+                          ${
+                            mainPhases.length
+                              ? `<div class="field" style="flex:1;min-width:180px">
+                                  <label>AC Phase(s) (optional — improves accuracy)</label>
+                                  <div class="chips">
+                                    ${mainPhases
+                                      .map((pid, idx) => {
+                                        const on = (dr.phases || []).includes(pid);
+                                        return `<button type="button" class="phase-pill ${on ? "active" : ""}" data-dark-phase="${this._esc(pid)}" title="${this._esc(pid)}">${this._esc(this._shortPhaseLabel(pid, idx))}</button>`;
+                                      })
+                                      .join("")}
+                                  </div>
+                                </div>`
+                              : ""
+                          }
+                          <div>
+                            ${
+                              this._darkCapturing
+                                ? `<button type="button" id="dark-capture-measure" class="btn-accent" style="padding:7px 12px;font-size:12.5px">📏 Measure ΔW</button>`
+                                : `<button type="button" id="dark-capture-start" class="btn-secondary" style="padding:7px 12px;font-size:12.5px" title="Snapshot current power, turn the appliance ON, and auto-measure its exact wattage and phase">🎯 Capture Live</button>`
+                            }
+                          </div>
+                        </div>
+                        ${this._darkCaptureMsg ? `<div style="font-size:12.5px;color:var(--primary-color)">${this._esc(this._darkCaptureMsg)}</div>` : ""}
+                        <div class="btn-row" style="justify-content:flex-end">
+                          <button type="button" id="dark-cancel" class="btn-ghost">Cancel</button>
+                          <button type="button" id="dark-save" class="btn-primary" ${this._saving ? "disabled" : ""}>${this._saving ? "Saving…" : "Save Appliance"}</button>
+                        </div>
+                      </div>`
+                    : "";
+
+                  return `
+                    <div style="display:flex;flex-direction:column;gap:10px;margin-top:6px;padding:12px 14px;border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:12px">
+                      <div class="sec-header">
+                        <div>
+                          <div class="sec-title">Unmetered Appliances</div>
+                          <div class="sec-sub">Loads not controlled by Home Assistant (≥ ${minW} W) tracked live from unexplained power as virtual HA sensors.</div>
+                        </div>
+                        ${
+                          !dr
+                            ? `<button type="button" id="add-dark-btn" class="btn-secondary">+ Add Appliance</button>`
+                            : ""
+                        }
+                      </div>
+                      ${collHtml}
+                      ${editorHtml}
+                      <div style="display:flex;flex-direction:column;gap:8px">${listHtml}</div>
+                      ${hypHtml}
+                    </div>
+                  `;
+                })()}
               </div>
             </div>
 
@@ -1196,6 +1526,19 @@ class WattologySettingsCard extends HTMLElement {
                 }
               </div>
 
+              ${
+                this._validatingTopo
+                  ? `<div style="border:1px solid var(--divider-color,rgba(127,127,127,0.28));background:rgba(127,127,127,0.06);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--secondary-text-color)">⏳ Checking whether configured phases/circuits match whole-house meter…</div>`
+                  : this._topoWarnings.length
+                  ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
+                      <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Sensor Configuration Warning</div>
+                      ${this._topoWarnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
+                    </div>`
+                  : this._topoValidated && draft.total_sensor && (draft.phase_sensors.length > 0 || circuitIds.length > 0)
+                  ? `<div style="border:1px solid rgba(34,197,94,.40);background:rgba(34,197,94,.08);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--success-color, #15803d)">✓ Configured phase/circuit sensors match <code>${this._esc(draft.total_sensor)}</code>.</div>`
+                  : ""
+              }
+
               <div class="field">
                 <label>Directly metered consumer devices (optional — smart plugs &amp; appliance monitors; exclude solar/suppliers &amp; peak/avg stats)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
@@ -1309,6 +1652,7 @@ class WattologySettingsCard extends HTMLElement {
       if (!this._topoDraft) return;
       this._screen = "topology";
       this._openDropdown = null;
+      this._scheduleValidateTopology(true);
       this._render();
     });
     root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
@@ -1350,6 +1694,94 @@ class WattologySettingsCard extends HTMLElement {
       this._filterQuery = "";
       this._render();
     });
+
+    // Dark-load CRUD, live capture, and hypothesis actions
+    root.getElementById("add-dark-btn")?.addEventListener("click", () => {
+      this._darkDraft = { id: "", name: "", area: "Kitchen", watts_total: "", phases: [], watts_by_phase: {} };
+      this._darkCapturing = false;
+      this._darkCaptureMsg = null;
+      this._render();
+      this.shadowRoot.getElementById("dark-inp-name")?.focus();
+    });
+    root.querySelectorAll("[data-edit-dark]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dl = (this._data?.dark_loads || []).find((x) => x.id === btn.dataset.editDark);
+        if (!dl) return;
+        this._darkDraft = {
+          id: dl.id,
+          name: dl.name,
+          area: dl.area || "Unassigned",
+          watts_total: dl.watts_total,
+          phases: [...(dl.phases || [])],
+          watts_by_phase: { ...(dl.watts_by_phase || {}) },
+        };
+        this._darkCapturing = false;
+        this._darkCaptureMsg = null;
+        this._render();
+        this.shadowRoot.getElementById("dark-inp-name")?.focus();
+      });
+    });
+    root.querySelectorAll("[data-del-dark]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._deleteDarkLoad(btn.dataset.delDark, btn.dataset.delDarkName);
+      });
+    });
+    root.querySelectorAll("[data-track-hyp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const h = (this._data?.hypothesized_dark_loads || []).find((x) => x.sig === btn.dataset.trackHyp);
+        if (!h) return;
+        this._darkDraft = {
+          id: "",
+          name: "",
+          area: "Kitchen",
+          watts_total: Math.round(Number(h.watts_total || 0)),
+          phases: [...(h.phases || [])],
+          watts_by_phase: { ...(h.watts_by_phase || {}) },
+          dismiss_sig: h.sig,
+        };
+        this._darkCapturing = false;
+        this._darkCaptureMsg = null;
+        this._render();
+        this.shadowRoot.getElementById("dark-inp-name")?.focus();
+      });
+    });
+    root.querySelectorAll("[data-dismiss-hyp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._dismissDarkHypothesis(btn.dataset.dismissHyp);
+      });
+    });
+    root.getElementById("dark-inp-name")?.addEventListener("input", (e) => {
+      if (this._darkDraft) this._darkDraft.name = e.target.value;
+    });
+    root.getElementById("dark-inp-area")?.addEventListener("input", (e) => {
+      if (this._darkDraft) this._darkDraft.area = e.target.value;
+    });
+    root.getElementById("dark-inp-watts")?.addEventListener("input", (e) => {
+      if (this._darkDraft) {
+        this._darkDraft.watts_total = Number(e.target.value);
+        // Clear captured per-phase split when user manually edits total watts so phases re-split evenly
+        this._darkDraft.watts_by_phase = {};
+      }
+    });
+    root.querySelectorAll("[data-dark-phase]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!this._darkDraft) return;
+        const pid = btn.dataset.darkPhase;
+        const cur = this._darkDraft.phases || [];
+        this._darkDraft.phases = cur.includes(pid) ? cur.filter((x) => x !== pid) : [...cur, pid];
+        this._darkDraft.watts_by_phase = {};
+        this._render();
+      });
+    });
+    root.getElementById("dark-capture-start")?.addEventListener("click", () => this._captureDarkLoad("start"));
+    root.getElementById("dark-capture-measure")?.addEventListener("click", () => this._captureDarkLoad("measure"));
+    root.getElementById("dark-cancel")?.addEventListener("click", () => {
+      this._darkDraft = null;
+      this._darkCapturing = false;
+      this._darkCaptureMsg = null;
+      this._render();
+    });
+    root.getElementById("dark-save")?.addEventListener("click", () => this._saveDarkLoad());
 
     root.querySelectorAll("[data-room]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1431,6 +1863,7 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         this._topoDraft.total_sensor = btn.dataset.pickTotal;
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1454,6 +1887,7 @@ class WattologySettingsCard extends HTMLElement {
       btn.addEventListener("click", () => {
         this._topoDraft.phase_sensors.push(btn.dataset.addPhase);
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1467,6 +1901,7 @@ class WattologySettingsCard extends HTMLElement {
             (p) => p !== pid
           );
         }
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1495,12 +1930,14 @@ class WattologySettingsCard extends HTMLElement {
           ? [this._topoDraft.phase_sensors[0]]
           : [];
         this._openDropdown = null;
+        this._scheduleValidateTopology();
         this._render();
       });
     });
     root.querySelectorAll("[data-rm-circ]").forEach((btn) => {
       btn.addEventListener("click", () => {
         delete this._topoDraft.circuit_sensors[btn.dataset.rmCirc];
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1514,6 +1951,7 @@ class WattologySettingsCard extends HTMLElement {
         } else {
           this._topoDraft.circuit_sensors[cid] = [...cur, pid];
         }
+        this._scheduleValidateTopology();
         this._render();
       });
     });
@@ -1681,7 +2119,7 @@ function _wattologyDetailsAddInfo(name, details) {
   return !parts.every((p) => nLow.includes(p.toLowerCase()));
 }
 
-/* Stateful Top Consumers table card — preserves expanded group details across live updates. */
+/* Stateful Top Consumers table card — preserves expanded group details and inline dark-load naming across live updates. */
 class WattologyTopConsumersCard extends HTMLElement {
   constructor() {
     super();
@@ -1689,6 +2127,11 @@ class WattologyTopConsumersCard extends HTMLElement {
     this._hass = null;
     this._config = {};
     this._expanded = new Set();
+    this._namingSig = null;
+    this._namingName = "";
+    this._namingArea = "Kitchen";
+    this._namingBusy = false;
+    this._namingErr = null;
     this._lastSig = null;
     this._lastStateRef = undefined;
     this._lastAreasRef = undefined;
@@ -1712,13 +2155,18 @@ class WattologyTopConsumersCard extends HTMLElement {
     }
     this._lastStateRef = st;
     this._lastAreasRef = areas;
+    // Do not clobber DOM while user is typing in the inline dark-load naming form
+    if (this._namingSig) return;
     const items = (st && st.attributes && Array.isArray(st.attributes.top_consumers))
       ? st.attributes.top_consumers
       : [];
-    const sig = JSON.stringify(items);
+    const hyps = (st && st.attributes && Array.isArray(st.attributes.hypothesized_dark_loads))
+      ? st.attributes.hypothesized_dark_loads
+      : [];
+    const sig = JSON.stringify({ items, hyps });
     if (sig !== this._lastSig) {
       this._lastSig = sig;
-      this._render(items);
+      this._render(items, hyps);
     }
   }
 
@@ -1726,13 +2174,70 @@ class WattologyTopConsumersCard extends HTMLElement {
     return 4;
   }
 
-  _render(itemsArg) {
+  async _saveHypothesized(h) {
+    if (!this._hass || this._namingBusy || !h) return;
+    const name = String(this._namingName || "").trim();
+    const area = String(this._namingArea || "Unassigned").trim() || "Unassigned";
+    if (!name) {
+      this._namingErr = "Enter a name.";
+      this._render();
+      return;
+    }
+    this._namingBusy = true;
+    this._namingErr = null;
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "wattology/save_dark_load",
+        name,
+        area,
+        watts_total: Math.round(Number(h.watts_total || 0)),
+        watts_by_phase: h.watts_by_phase || {},
+        phases: h.phases || [],
+        dismiss_sig: h.sig,
+      });
+      this._namingSig = null;
+      this._namingName = "";
+      this._namingBusy = false;
+      this._lastSig = null;
+      this._render();
+    } catch (err) {
+      this._namingBusy = false;
+      this._namingErr = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _dismissHypothesized(sig) {
+    if (!this._hass || !sig) return;
+    try {
+      await this._hass.callWS({ type: "wattology/dismiss_dark_hypothesis", sig });
+      if (this._namingSig === sig) this._namingSig = null;
+      this._lastSig = null;
+      this._render();
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  _render(itemsArg, hypsArg) {
     const eid = this._config.entity;
     const st = eid && this._hass && this._hass.states ? this._hass.states[eid] : null;
     const items = Array.isArray(itemsArg)
       ? itemsArg
       : ((st && st.attributes && Array.isArray(st.attributes.top_consumers)) ? st.attributes.top_consumers : []);
+    const hyps = Array.isArray(hypsArg)
+      ? hypsArg
+      : ((st && st.attributes && Array.isArray(st.attributes.hypothesized_dark_loads)) ? st.attributes.hypothesized_dark_loads : []);
     const areasObj = (this._hass && this._hass.areas) ? this._hass.areas : {};
+    const areaNames = Array.from(
+      new Set(
+        Object.values(areasObj)
+          .map((a) => String((a && a.name) || "").trim())
+          .filter(Boolean)
+          .concat(["Unassigned"])
+      )
+    ).sort((a, b) => (a === "Unassigned" ? 1 : b === "Unassigned" ? -1 : a.localeCompare(b)));
 
     const rowsHtml = items.map((c) => {
       const name = String(c.name || "");
@@ -1751,11 +2256,14 @@ class WattologyTopConsumersCard extends HTMLElement {
         ? `${watts}&nbsp;W&nbsp;<a class="ext" href="/history?entity_id=${encodeURIComponent(cEid)}" title="View history">↗</a>`
         : `${watts}&nbsp;W`;
 
+      const darkTag = c.kind === "dark_load"
+        ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmetered appliance detected from power residual">Detected</span>`
+        : "";
       const isExpandable = _wattologyDetailsAddInfo(name, details);
       const nameCell = isExpandable
         ? `<button type="button" class="grp-btn" data-grp-key="${_wattologyEsc(key)}" title="${_wattologyEsc(details)}" aria-expanded="${isOpen ? "true" : "false"}"><span class="grp-lbl">${_wattologyEsc(name)}</span><span class="chev">${isOpen ? "▾" : "▸"}</span></button>
            ${isOpen ? `<div class="grp-details">${_wattologyEsc(details)}</div>` : ""}`
-        : `<span>${_wattologyEsc(name)}</span>`;
+        : `<span>${_wattologyEsc(name)}${darkTag}</span>`;
 
       return `<tr>
         <td class="col-name">${nameCell}</td>
@@ -1763,6 +2271,48 @@ class WattologyTopConsumersCard extends HTMLElement {
         <td class="col-num">${nowCell}</td>
       </tr>`;
     }).join("");
+
+    const hypsHtml = hyps.length
+      ? `<div class="meta-foot" style="display:flex;flex-direction:column;gap:6px">
+          <div style="font-weight:600;color:var(--primary-text-color);font-size:12.5px">🔍 Unidentified Loads (Last Hour)</div>
+          ${hyps
+            .map((h) => {
+              const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
+              const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
+              const whenTxt = h.active_now ? `Active now (${durM}m)` : `${agoM}m ago · ${durM}m`;
+              const occTxt = h.occurrences > 1 ? ` · ${h.occurrences}×` : "";
+              const isNaming = this._namingSig === h.sig;
+              return `
+                <div style="display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.06)">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <div style="color:var(--primary-text-color)">
+                      <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${_wattologyEsc(h.phase_label)}` : ""}
+                      <span class="muted-tag" style="margin-left:4px">${_wattologyEsc(whenTxt)}${_wattologyEsc(occTxt)}</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:4px">
+                      <button type="button" data-hyp-open="${_wattologyEsc(h.sig)}" style="border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:transparent;color:var(--primary-color,#03a9f4);border-radius:6px;padding:2px 8px;font-size:12px;cursor:pointer">+ Track</button>
+                      <button type="button" data-hyp-dismiss="${_wattologyEsc(h.sig)}" title="Dismiss for 24 h" style="border:none;background:transparent;color:var(--secondary-text-color);cursor:pointer;padding:2px 5px;font-size:12px">✕</button>
+                    </div>
+                  </div>
+                  ${
+                    isNaming
+                      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                          <input id="hyp-name-inp" type="text" placeholder="Appliance name (e.g. Oven)" value="${_wattologyEsc(this._namingName)}" style="flex:1;min-width:120px;padding:4px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px" />
+                          <select id="hyp-area-sel" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px">
+                            ${areaNames.map((a) => `<option value="${_wattologyEsc(a)}" ${a === this._namingArea ? "selected" : ""}>${_wattologyEsc(a)}</option>`).join("")}
+                          </select>
+                          <button type="button" id="hyp-save-btn" ${this._namingBusy ? "disabled" : ""} style="border:none;background:var(--primary-color,#03a9f4);color:#fff;border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer">${this._namingBusy ? "…" : "Save"}</button>
+                          <button type="button" id="hyp-cancel-btn" style="border:none;background:transparent;color:var(--secondary-text-color);font-size:12px;cursor:pointer;padding:4px 6px">Cancel</button>
+                          ${this._namingErr ? `<div style="width:100%;color:var(--error-color,#db4437);font-size:12px">${_wattologyEsc(this._namingErr)}</div>` : ""}
+                        </div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : "";
 
     this.shadowRoot.innerHTML = `
       <style>${WATTOLOGY_TABLE_STYLES}</style>
@@ -1779,6 +2329,7 @@ class WattologyTopConsumersCard extends HTMLElement {
                <tbody>${rowsHtml}</tbody>
              </table>`
           : `<div class="empty">Only House Baseline is drawing power right now.</div>`}
+        ${hypsHtml}
       </ha-card>
     `;
 
@@ -1788,8 +2339,38 @@ class WattologyTopConsumersCard extends HTMLElement {
         if (!k) return;
         if (this._expanded.has(k)) this._expanded.delete(k);
         else this._expanded.add(k);
-        this._render(items);
+        this._render(items, hyps);
       });
+    });
+    this.shadowRoot.querySelectorAll("[data-hyp-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sig = btn.dataset.hypOpen;
+        this._namingSig = this._namingSig === sig ? null : sig;
+        this._namingName = "";
+        this._namingArea = areaNames.includes("Kitchen") ? "Kitchen" : (areaNames[0] || "Unassigned");
+        this._namingErr = null;
+        this._render(items, hyps);
+        this.shadowRoot.getElementById("hyp-name-inp")?.focus();
+      });
+    });
+    this.shadowRoot.querySelectorAll("[data-hyp-dismiss]").forEach((btn) => {
+      btn.addEventListener("click", () => this._dismissHypothesized(btn.dataset.hypDismiss));
+    });
+    this.shadowRoot.getElementById("hyp-name-inp")?.addEventListener("input", (e) => {
+      this._namingName = e.target.value;
+    });
+    this.shadowRoot.getElementById("hyp-area-sel")?.addEventListener("change", (e) => {
+      this._namingArea = e.target.value;
+    });
+    this.shadowRoot.getElementById("hyp-cancel-btn")?.addEventListener("click", () => {
+      this._namingSig = null;
+      this._namingErr = null;
+      this._lastSig = null;
+      this._render();
+    });
+    this.shadowRoot.getElementById("hyp-save-btn")?.addEventListener("click", () => {
+      const target = hyps.find((x) => x.sig === this._namingSig);
+      this._saveHypothesized(target);
     });
   }
 }

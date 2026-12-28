@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 DOMAIN = "wattology"
-PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch")
+PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch", "binary_sensor")
 # Kept in sync with manifest.json by scripts/sync_addon.sh (avoids blocking file I/O at import time)
-INTEGRATION_VERSION = "0.1.13"
+INTEGRATION_VERSION = "0.1.14"
 
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
@@ -28,6 +28,7 @@ CONF_HALF_LIFE_HOURS = "half_life_hours"
 CONF_DIMMER_GAMMA = "dimmer_gamma"
 CONF_KWH_RATE = "kwh_rate"
 CONF_DEVICE_OVERRIDES = "device_overrides"
+CONF_DARK_LOADS = "dark_loads"
 
 # Zero-conf defaults
 DEFAULT_TOTAL_SENSOR = "auto"
