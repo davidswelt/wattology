@@ -103,6 +103,17 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
 
     _attr_device_class = BinarySensorDeviceClass.POWER
     _attr_should_poll = False
+    _unrecorded_attributes = frozenset(
+        {
+            "signatures",
+            "watts_signatures",
+            "watts_by_phase",
+            "all_phases",
+            "wattology_role",
+            "dark_load_id",
+            "phase_label",
+        }
+    )
 
     def __init__(
         self,

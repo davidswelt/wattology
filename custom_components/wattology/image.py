@@ -31,6 +31,7 @@ class LongTermEnergyImageEntity(CoordinatorEntity[WattologyCoordinator], ImageEn
     """Serves a self-contained dual-axis SVG chart (Monthly kWh + smooth Outside Temp)."""
 
     _attr_content_type = "image/svg+xml"
+    _unrecorded_attributes = frozenset({"months", "peak_month", "low_month"})
 
     def __init__(
         self,

@@ -3299,6 +3299,65 @@ class TestHAComponent(unittest.TestCase):
         circ_sec = next(s for s in cfg_c["views"][0]["sections"] if s["cards"][0].get("heading") == "Circuits")
         self.assertEqual([b["text"] for b in circ_sec["cards"][0]["badges"]], ["Residuals", "Measured", "Hide"])
 
+    def test_recorder_optimizations_unrecorded_attrs_deadbands_and_10wh_step(self) -> None:
+        """Entities exclude UI blobs from Recorder, debounce noisy W updates, and step energy by 10 Wh."""
+        import custom_components.wattology.binary_sensor as bs_mod
+        import custom_components.wattology.image as img_mod
+        import custom_components.wattology.sensor as sensor_mod
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        # 1. _unrecorded_attributes excludes large / constantly changing UI attributes
+        self.assertIn("top_consumers", sensor_mod.AggregatePowerSensor._unrecorded_attributes)
+        self.assertIn("hypothesized_dark_loads", sensor_mod.AggregatePowerSensor._unrecorded_attributes)
+        self.assertIn("learned_devices", sensor_mod.RoomEstimatedPowerSensor._unrecorded_attributes)
+        self.assertIn("pre_dark_residual_w", sensor_mod.ChannelResidualPowerSensor._unrecorded_attributes)
+        self.assertIn("audit_ai_report", sensor_mod.WattologyStatusSensor._unrecorded_attributes)
+        self.assertIn("signatures", bs_mod.DarkLoadBinarySensor._unrecorded_attributes)
+        self.assertIn("months", img_mod.LongTermEnergyImageEntity._unrecorded_attributes)
+
+        # 2. Power & residual deadbands + zero-crossing + 5-minute heartbeat
+        hass = _FakeHass([])
+        entry = types.SimpleNamespace(entry_id="rec_opt_1", data={}, options={}, async_on_unload=lambda _cb: None)
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+
+        room_s = sensor_mod.RoomEstimatedPowerSensor(coord, entry.entry_id, "Office")
+        room_s._last_written_value = 0
+        room_s._last_written_ts = 1000.0
+        # 0 W -> 1 W zero crossing always writes immediately
+        self.assertTrue(room_s._should_write_live(1, None, 1010.0))
+        # 50 W -> 51 W (<2 W deadband) suppressed inside 5 min, allowed on >=2 W or >=300 s heartbeat
+        room_s._last_written_value = 50
+        self.assertFalse(room_s._should_write_live(51, None, 1020.0))
+        self.assertTrue(room_s._should_write_live(52, None, 1020.0))
+        self.assertTrue(room_s._should_write_live(51, None, 1305.0))
+
+        res_s = sensor_mod.ChannelResidualPowerSensor(coord, entry.entry_id, "sensor.pa", "Phase A")
+        res_s._last_written_value = 10
+        res_s._last_written_ts = 1000.0
+        # 10 W -> 14 W (<5 W residual deadband) suppressed; 10 W -> 15 W writes immediately; 300 s heartbeat writes
+        self.assertFalse(res_s._should_write_live(14, None, 1020.0))
+        self.assertTrue(res_s._should_write_live(15, None, 1020.0))
+        self.assertTrue(res_s._should_write_live(13, None, 1305.0))
+
+        # 3. CumulativeEnergySensor writes at most once per 10 Wh (0.01 kWh) with zero drift
+        en = sensor_mod.CumulativeEnergySensor(coord, entry.entry_id, area="Office")
+        writes: list[float] = []
+        en.async_write_ha_state = lambda: writes.append(en.native_value)
+        en._last_written_key = (0.0, None)
+        # Integrate 100 W in 1-minute (1.67 Wh) ticks for 60 minutes (= 100 Wh = 0.10 kWh exact)
+        t = 0.0
+        en.integrate_sample(100.0, now_monotonic=t)
+        for _ in range(60):
+            t += 60.0
+            en.integrate_sample(100.0, now_monotonic=t)
+            key = (en.native_value, en._last_reset)
+            if key != en._last_written_key:
+                en._last_written_key = key
+                en.async_write_ha_state()
+        self.assertEqual(en.native_value, 0.10)
+        # 100 Wh accumulated -> exactly 10 state writes (once per 10 Wh), not 60!
+        self.assertEqual(len(writes), 10)
+
 
 if __name__ == "__main__":
     unittest.main()
