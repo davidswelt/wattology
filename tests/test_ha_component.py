@@ -497,7 +497,7 @@ class TestHAComponent(unittest.TestCase):
             headings = [s["cards"][0]["heading"] for s in sections]
             self.assertEqual(
                 headings,
-                ["Whole House", "AC Phases", "Rooms", "Top Consumers", "Long-Term Analysis", "AI Energy Audit"],
+                ["Whole House", "Mains", "Rooms", "Top Consumers", "Long-Term Analysis", "AI Energy Audit"],
             )
             lt_cards = sections[-2]["cards"]
             self.assertEqual(lt_cards[1]["type"], "picture-entity")
@@ -3250,7 +3250,7 @@ class TestHAComponent(unittest.TestCase):
         entities = dash_mod._resolve_wattology_entities(hass, entry.entry_id)
         cfg = dash_mod.build_wattology_dashboard_config(entities=entities, model=coord.model)
         sections = cfg["views"][0]["sections"]
-        phase_sec = next(s for s in sections if s["cards"][0].get("heading") == "AC Phases")
+        phase_sec = next(s for s in sections if s["cards"][0].get("heading") == "Mains")
         badges = phase_sec["cards"][0]["badges"]
         self.assertEqual([b["text"] for b in badges], ["Residuals", "Measured", "Hide"])
         tiles = [c for c in phase_sec["cards"] if c.get("type") == "tile"]

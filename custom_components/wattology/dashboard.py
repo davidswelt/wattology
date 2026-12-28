@@ -158,7 +158,7 @@ def build_wattology_dashboard_config(
         wh_heading["badges"] = [
             {
                 "type": "button",
-                "text": "Circuits" if is_per_circuit else "AC Phases",
+                "text": "Circuits" if is_per_circuit else "Mains",
                 "icon": "mdi:sine-wave",
                 "tap_action": {
                     "action": "perform-action",
@@ -227,7 +227,7 @@ def build_wattology_dashboard_config(
     # 2. Expandable AC Phases / Circuits (conditional visibility)
     # ------------------------------------------------------------------
     if len(phase_sensors) >= 2:
-        phase_title = "Circuits" if is_per_circuit else "AC Phases"
+        phase_title = "Circuits" if is_per_circuit else "Mains"
         col_w = 4 if len(phase_sensors) == 3 else 6
         vis_measured = [{"condition": "state", "entity": show_residuals, "state_not": "on"}]
         vis_residuals = [{"condition": "state", "entity": show_residuals, "state": "on"}]
