@@ -1180,7 +1180,7 @@ class WattologySettingsCard extends HTMLElement {
                           `;
                         })
                         .join("")
-                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add hardwired or unswitched loads (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
+                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add loads not controlled by Home Assistant (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
 
                   const hypHtml = hyps.length
                     ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--divider-color,rgba(127,127,127,0.26))">
@@ -1270,7 +1270,7 @@ class WattologySettingsCard extends HTMLElement {
                       <div class="sec-header">
                         <div>
                           <div class="sec-title">Unmetered Appliances</div>
-                          <div class="sec-sub">Hardwired or unswitched loads (≥ ${minW} W) tracked live from unexplained power as virtual HA sensors.</div>
+                          <div class="sec-sub">Loads not controlled by Home Assistant (≥ ${minW} W) tracked live from unexplained power as virtual HA sensors.</div>
                         </div>
                         ${
                           !dr
