@@ -2756,6 +2756,9 @@ class TestHAComponent(unittest.TestCase):
             # Short 5s glitch -> ignored
             (now_t - 1700, {"sensor.pa": 900.0, "sensor.pb": 10.0}, 910.0),
             (now_t - 1695, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),
+            # Brief 20s 469 W rinse/shutdown pulse (~2.6 Wh < 5 Wh & < 30 s) -> filtered out!
+            (now_t - 1660, {"sensor.pa": 142.0, "sensor.pb": 327.0}, 469.0),
+            (now_t - 1640, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),
             # Under 300 W (220 W) -> ignored
             (now_t - 1600, {"sensor.pa": 220.0, "sensor.pb": 10.0}, 230.0),
             (now_t - 1400, {"sensor.pa": 10.0, "sensor.pb": 10.0}, 20.0),

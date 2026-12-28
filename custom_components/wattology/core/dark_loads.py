@@ -36,6 +36,8 @@ UNDERALLOC_TOL_MIN_W = 250.0
 UNDERALLOC_TOL_FRAC = 0.25
 HYPOTHESIS_WINDOW_S = 3600.0
 HYPOTHESIS_MIN_DURATION_S = 20.0
+HYPOTHESIS_MIN_CLUSTER_DURATION_S = 30.0
+HYPOTHESIS_MIN_ENERGY_WH = 5.0
 HYPOTHESIS_ACTIVE_MIN_DURATION_S = 10.0
 
 
@@ -432,6 +434,8 @@ def detect_unidentified_loads(
     now_ts: float,
     min_watts: float = MIN_DARK_LOAD_WATTS,
     min_duration_s: float = HYPOTHESIS_MIN_DURATION_S,
+    min_cluster_duration_s: float = HYPOTHESIS_MIN_CLUSTER_DURATION_S,
+    min_energy_wh: float = HYPOTHESIS_MIN_ENERGY_WH,
     active_min_duration_s: float = HYPOTHESIS_ACTIVE_MIN_DURATION_S,
     window_s: float = HYPOTHESIS_WINDOW_S,
     dismissed_sigs: set[str] | None = None,
@@ -570,6 +574,11 @@ def detect_unidentified_loads(
             if already_tracked:
                 continue
         active_now = any(e["active_now"] for e in cl)
+        # Filter out trivial completed blips (e.g. a 20 s 469 W coffee-maker rinse = 2.6 Wh)
+        # while still surfacing currently active loads immediately and preserving multi-pulse cycles.
+        energy_wh = (float(w_tot) * float(tot_dur)) / 3600.0
+        if not active_now and (tot_dur < min_cluster_duration_s or energy_wh < min_energy_wh):
+            continue
         last_end = max(e["t_end"] for e in cl)
         out.append({
             "sig": sig,
