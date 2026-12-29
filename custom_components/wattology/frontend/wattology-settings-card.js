@@ -10,6 +10,7 @@ class WattologySettingsCard extends HTMLElement {
     this._saving = false;
     this._relearning = false;
     this._exporting = false;
+    this._exportingEnergy = false;
     this._confirmExport = false;
     this._error = null;
     this._toast = null;
@@ -195,6 +196,31 @@ class WattologySettingsCard extends HTMLElement {
       );
     } catch (err) {
       this._exporting = false;
+      this._error = (err && err.message) || String(err);
+      this._render();
+    }
+  }
+
+  async _exportToEnergyDashboard() {
+    if (!this._hass || this._exportingEnergy) return;
+    this._exportingEnergy = true;
+    this._error = null;
+    this._render();
+    try {
+      const res = await this._hass.callWS({ type: "wattology/export_energy_dashboard" });
+      this._data = res;
+      this._exportingEnergy = false;
+      const added = Array.isArray(res.exported_names) ? res.exported_names : [];
+      if (added.length) {
+        const preview = added.slice(0, 4).join(", ") + (added.length > 4 ? ` (+${added.length - 4} more)` : "");
+        this._showToast(
+          `Added ${added.length} sensor${added.length === 1 ? "" : "s"} to Home Assistant's Energy Dashboard: ${preview}.`
+        );
+      } else {
+        this._showToast("All Wattology room & baseline energy sensors are already in the Energy Dashboard.");
+      }
+    } catch (err) {
+      this._exportingEnergy = false;
       this._error = (err && err.message) || String(err);
       this._render();
     }
@@ -1147,6 +1173,15 @@ class WattologySettingsCard extends HTMLElement {
                 <div class="btn-row">
                   <button type="button" id="open-topo" class="btn-secondary" title="Configure whole-house meter, phase/circuit sensors, tracked domains, and electricity tariff">Configure</button>
                   <button type="button" id="reset-topo" class="btn-warn" ${this._saving ? "disabled" : ""} title="Re-detect energy sensors &amp; defaults (keeps all device wattage overrides)">Reset &amp; Re-Detect</button>
+                  ${
+                    d.energy_dashboard && d.energy_dashboard.available && d.energy_dashboard.exportable_count > 0
+                      ? d.energy_dashboard.remaining_count > 0
+                        ? `<button type="button" id="export-energy-dash" class="btn-secondary" ${this._exportingEnergy ? "disabled" : ""} title="Append Wattology's room &amp; baseline kWh sensors to Home Assistant's Energy Dashboard (Individual Devices) without modifying existing entries">
+                            ${this._exportingEnergy ? "⏳ Adding…" : `⚡ Add to Energy Dashboard (${d.energy_dashboard.remaining_count})`}
+                          </button>`
+                        : `<button type="button" class="btn-ghost" disabled title="All Wattology room &amp; baseline kWh sensors are already in Home Assistant's Energy Dashboard">✓ In Energy Dashboard</button>`
+                      : ""
+                  }
                 </div>
               </div>
               ${warningsHtml}
@@ -1230,12 +1265,20 @@ class WattologySettingsCard extends HTMLElement {
                             const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
                             const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
                             const whenTxt = h.active_now ? `Active now (${durM} min)` : `${agoM} min ago · ${durM} min`;
-                            const occTxt = h.occurrences > 1 ? ` · ${h.occurrences} pulses` : "";
+                            const occTxt = h.pulse_count
+                              ? ` · ${h.pulse_count} pulses`
+                              : h.occurrences > 1
+                              ? ` · ${h.occurrences} pulses`
+                              : "";
+                            const assocHint = h.likely_device_name
+                              ? `<div class="muted" style="font-size:11.5px;margin-top:2px">↳ Often runs while ${this._esc(h.likely_device_name)} is on</div>`
+                              : "";
                             return `
                               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;padding:6px 10px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.07)">
                                 <div>
                                   <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${this._esc(h.phase_label)}` : ""}
                                   <span class="muted" style="margin-left:6px">${this._esc(whenTxt)}${this._esc(occTxt)}</span>
+                                  ${assocHint}
                                 </div>
                                 <div class="btn-row">
                                   <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Name &amp; Track</button>
@@ -1726,6 +1769,7 @@ class WattologySettingsCard extends HTMLElement {
       this._render();
     });
     root.getElementById("reset-topo")?.addEventListener("click", () => this._resetTopology());
+    root.getElementById("export-energy-dash")?.addEventListener("click", () => this._exportToEnergyDashboard());
     root.getElementById("relearn-btn")?.addEventListener("click", () => this._saveOverrides(true));
     root.getElementById("save-ov")?.addEventListener("click", () => this._saveOverrides(false));
     root.getElementById("export-replay")?.addEventListener("click", () => {
@@ -2474,7 +2518,14 @@ class WattologyTopConsumersCard extends HTMLElement {
               const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
               const agoM = Math.max(1, Math.round(Number(h.last_seen_ago_s || 0) / 60));
               const whenTxt = h.active_now ? `Active now (${durM}m)` : `${agoM}m ago · ${durM}m`;
-              const occTxt = h.occurrences > 1 ? ` · ${h.occurrences}×` : "";
+              const occTxt = h.pulse_count
+                ? ` · ${h.pulse_count} pulses`
+                : h.occurrences > 1
+                ? ` · ${h.occurrences}×`
+                : "";
+              const assocHint = h.likely_device_name
+                ? `<div class="muted-tag" style="font-size:11.5px;margin-top:1px">↳ Often runs while ${_wattologyEsc(h.likely_device_name)} is on</div>`
+                : "";
               const isNaming = this._namingSig === h.sig;
               return `
                 <div style="display:flex;flex-direction:column;gap:6px;padding:6px 8px;border-radius:8px;background:rgba(var(--rgb-primary-color,3,169,244),0.06)">
@@ -2482,6 +2533,7 @@ class WattologyTopConsumersCard extends HTMLElement {
                     <div style="color:var(--primary-text-color)">
                       <strong>~${Math.round(h.watts_total)} W</strong>${h.phase_label ? ` · ${_wattologyEsc(h.phase_label)}` : ""}
                       <span class="muted-tag" style="margin-left:4px">${_wattologyEsc(whenTxt)}${_wattologyEsc(occTxt)}</span>
+                      ${assocHint}
                     </div>
                     <div style="display:flex;align-items:center;gap:4px">
                       <button type="button" data-hyp-open="${_wattologyEsc(h.sig)}" style="border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:transparent;color:var(--primary-color,#03a9f4);border-radius:6px;padding:2px 8px;font-size:12px;cursor:pointer">+ Track</button>

@@ -2112,6 +2112,81 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(fit_dark["dark_loads_evaluated"], 1)
         self.assertGreater(fit_dark["dark_test_active_fraction"], 0.05)
 
+    def test_estimate_sensor_period_distinguishes_fast_and_slow_meters(self) -> None:
+        """25th-percentile cadence estimator separates fast deadband-thinned meters from 15s/60s meters."""
+        from custom_components.wattology.core import model as _model_mod
+
+        # Fast 1-2s local clamp with occasional 5-min quiet heartbeats
+        t_fast = []
+        t = 0.0
+        for burst in range(5):
+            for _ in range(10):
+                t += 2.0
+                t_fast.append(t)
+            t += 300.0
+            t_fast.append(t)
+        p_fast = _model_mod.estimate_sensor_period_s(np.array(t_fast, dtype=float))
+        self.assertAlmostEqual(p_fast, 2.0, delta=0.5)
+
+        # 15s P1 meter
+        t_15 = np.arange(0.0, 15.0 * 40, 15.0)
+        self.assertAlmostEqual(_model_mod.estimate_sensor_period_s(t_15), 15.0, delta=0.5)
+
+        # 60s Emporia Vue 1MIN meter
+        t_60 = np.arange(0.0, 60.0 * 40, 60.0)
+        self.assertAlmostEqual(_model_mod.estimate_sensor_period_s(t_60), 60.0, delta=0.5)
+
+    def test_build_event_dataset_and_transition_dataset_adapt_to_60s_meter(self) -> None:
+        """A 60s-reporting meter scales guard_seconds and look_window_s automatically."""
+        from custom_components.wattology.core import model as _model_mod
+
+        base_dt = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _iso(sec: float) -> str:
+            return (base_dt + dt.timedelta(seconds=sec)).isoformat()
+
+        # Light toggles ON at t=140, 740, 1340, 1940 (20s after a 60s meter tick)
+        # and OFF at t=440, 1040, 1640, 2240. Meter reports 1-minute averages at
+        # t=0, 60, 120, ... (like Emporia Vue 1MIN), so the tick immediately after
+        # a mid-minute toggle (at t=180, 40s after toggle) is a partial average!
+        light_rows = [{"entity_id": "light.hall", "state": "off", "last_changed": _iso(0.0)}]
+        on_intervals = [(140.0, 440.0), (740.0, 1040.0), (1340.0, 1640.0), (1940.0, 2240.0)]
+        for t_on, t_off in on_intervals:
+            light_rows.append({"entity_id": "light.hall", "state": "on", "last_changed": _iso(t_on)})
+            light_rows.append({"entity_id": "light.hall", "state": "off", "last_changed": _iso(t_off)})
+
+        tot_rows = []
+        for s in range(0, 2641, 60):
+            ov = sum(max(0.0, min(float(s), b) - max(s - 60.0, a)) for a, b in on_intervals)
+            w = 300.0 + 120.0 * (ov / 60.0)
+            tot_rows.append({
+                "entity_id": "sensor.total_1min",
+                "state": f"{w:.2f}",
+                "last_changed": _iso(float(s)),
+                "attributes": {"unit_of_measurement": "W"},
+            })
+
+        history = {"sensor.total_1min": tot_rows, "light.hall": light_rows}
+        ts, X, y_ph, y_tot, stats, metered_p = _model_mod.build_event_dataset(
+            history, ["light.hall"], "sensor.total_1min", [], guard_seconds=15.0
+        )
+        # Every retained sample must be self-consistent (partial-average bucket at +40s dropped!)
+        expected = 300.0 + 120.0 * X[:, 0]
+        self.assertLess(float(np.max(np.abs(y_tot - expected))), 1.0)
+        self.assertGreaterEqual(stats["meter_period_s"], 55.0)
+        self.assertGreaterEqual(stats["effective_guard_s"], 45.0)
+
+        # Transition dataset automatically adapts group/look windows from `ts` cadence and recovers +120 W cleanly
+        dX, dy_ph, dy_tot, _d_metered, d_ts = _model_mod.build_transition_dataset(
+            ts, X, y_ph, y_tot, metered_p, [], return_timestamps=True
+        )
+        self.assertGreaterEqual(len(d_ts), 4)
+        g = [pnf.FeatureGroup(name="light.hall", members=["light.hall"], area="Hall")]
+        pnf.fit_nnls_model(
+            X, g, y_ph, y_tot, [], timestamps=ts, regression="delta", test_fraction=0.0
+        )
+        self.assertAlmostEqual(g[0].watts_total, 120.0, delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

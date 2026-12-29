@@ -48,6 +48,11 @@ from .core.topology import (
     is_virtual_power_sensor,
     validate_topology_from_history,
 )
+from .energy_dashboard import (
+    async_export_wattology_energy_to_dashboard,
+    async_read_energy_dashboard_prefs,
+    get_energy_dashboard_status_sync,
+)
 from .ha_native import NativeHAInterface, snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
@@ -109,7 +114,11 @@ def _list_power_sensors(hass: Any) -> list[dict[str, str]]:
     return out
 
 
-def build_settings_payload(hass: Any) -> dict[str, Any]:
+def build_settings_payload(
+    hass: Any,
+    *,
+    energy_prefs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Assemble the full JSON payload consumed by `wattology-settings-card`."""
     entry, coord = _find_entry_and_coordinator(hass)
     opts = dict(getattr(entry, "options", None) or {})
@@ -343,6 +352,7 @@ def build_settings_payload(hass: Any) -> dict[str, Any]:
         "status": status_str,
         "version": INTEGRATION_VERSION,
         "learning": status_str in ("learning", "fitting", "refitting"),
+        "energy_dashboard": get_energy_dashboard_status_sync(hass, entry, coord, energy_prefs=energy_prefs),
     }
 
 
@@ -427,7 +437,8 @@ def async_register_websocket_commands(hass: Any) -> None:
     @websocket_api.require_admin
     @websocket_api.async_response
     async def ws_get_config(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
-        connection.send_result(msg["id"], build_settings_payload(hass))
+        energy_prefs = await async_read_energy_dashboard_prefs(hass)
+        connection.send_result(msg["id"], build_settings_payload(hass, energy_prefs=energy_prefs))
 
     @websocket_api.websocket_command(
         {
@@ -880,6 +891,30 @@ def async_register_websocket_commands(hass: Any) -> None:
             _LOGGER.warning("Failed to export Wattology replay bundle: %s", exc)
             connection.send_error(msg["id"], "export_failed", str(exc))
 
+    @websocket_api.websocket_command({vol.Required("type"): "wattology/export_energy_dashboard"})
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_export_energy_dashboard(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        """Opt-in append of Wattology room & baseline kWh sensors to HA Energy Dashboard."""
+        entry, coord = _find_entry_and_coordinator(hass)
+        if entry is None:
+            connection.send_error(msg["id"], "not_found", "Wattology config entry not found")
+            return
+        res = await async_export_wattology_energy_to_dashboard(hass, entry, coord)
+        if not res.get("available"):
+            connection.send_error(
+                msg["id"],
+                "unavailable",
+                "Home Assistant Energy Dashboard is not configured or unavailable.",
+            )
+            return
+        energy_prefs = await async_read_energy_dashboard_prefs(hass)
+        payload = build_settings_payload(hass, energy_prefs=energy_prefs)
+        payload["energy_dashboard"] = res["status"]
+        payload["exported_names"] = res["added"]
+        payload["already_present_names"] = res["already_present"]
+        connection.send_result(msg["id"], payload)
+
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
@@ -891,4 +926,5 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_reject_dark_load)
     websocket_api.async_register_command(hass, ws_capture_dark_load)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
+    websocket_api.async_register_command(hass, ws_export_energy_dashboard)
     hass.data[f"{DOMAIN}_ws_registered"] = True

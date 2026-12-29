@@ -23,6 +23,7 @@ from .model import (
     _extract_watts_arrays,
     _safe_float_watts,
     _state_to_feature,
+    estimate_sensor_period_s,
     slugify_area,
     solve_nnls,
 )
@@ -114,6 +115,11 @@ def _score_sensor_device_responsiveness(
     if len(ts_arr) < 2 or not toggle_events:
         return 0, 0, 0, 0.0, 0.0
 
+    sensor_period_s = estimate_sensor_period_s(ts_arr)
+    post_win_s = max(30.0, min(90.0, 1.25 * sensor_period_s))
+    ext_win_s = max(60.0, min(180.0, 2.5 * sensor_period_s))
+    pre_max_age_s = max(300.0, 5.0 * sensor_period_s)
+
     signed_deltas: list[float] = []
     n_pos = 0
     n_neg = 0
@@ -121,13 +127,13 @@ def _score_sensor_device_responsiveness(
     for k, (t_ev, sign) in enumerate(toggle_events):
         next_t = toggle_events[k + 1][0] if (k + 1) < n_ev else float("inf")
         idx_pre = int(np.searchsorted(ts_arr, t_ev - 0.1, side="right")) - 1
-        if idx_pre < 0 or (t_ev - float(ts_arr[idx_pre])) > 300.0:
+        if idx_pre < 0 or (t_ev - float(ts_arr[idx_pre])) > pre_max_age_s:
             continue
 
-        post_cap = min(t_ev + 30.0, next_t - 0.5)
+        post_cap = min(t_ev + post_win_s, next_t - 0.5)
         idx_post = int(np.searchsorted(ts_arr, post_cap, side="right")) - 1
         if idx_post < 0 or float(ts_arr[idx_post]) < t_ev:
-            ext_cap = min(t_ev + 60.0, next_t - 0.5)
+            ext_cap = min(t_ev + ext_win_s, next_t - 0.5)
             idx_post = int(np.searchsorted(ts_arr, ext_cap, side="right")) - 1
 
         if idx_post < 0 or float(ts_arr[idx_post]) < t_ev:
@@ -476,6 +482,7 @@ def _discover_topology_from_history(
     states_by_id: dict[str, dict[str, Any]],
     history_by_entity: dict[str, list[dict[str, Any]]],
     device_map: dict[str, str] | None = None,
+    exclude_generation: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Physics- and device-registry-based meter topology detector using history.
 
@@ -694,8 +701,12 @@ def _discover_topology_from_history(
         "grid_return", "zonnepaneel", "opwek", "teruglevering",
         "erzeugung", "einspeisung",
     )
+    excl_gen_set = {str(e) for e in (exclude_generation or ()) if e}
     generation_idxs: set[int] = set()
     for i in range(n_sensors):
+        if active_ids[i] in excl_gen_set:
+            generation_idxs.add(i)
+            continue
         eid_low = active_ids[i].lower()
         fn_low = str(
             ((states_by_id.get(active_ids[i]) or {}).get("attributes") or {}).get("friendly_name") or ""
@@ -1236,6 +1247,7 @@ def discover_power_meter_topology(
     history_by_entity: dict[str, list[dict[str, Any]]] | None = None,
     device_map: dict[str, str] | None = None,
     platform_map: dict[str, str] | None = None,
+    exclude_generation: set[str] | None = None,
 ) -> dict[str, Any]:
     """Auto-detect house power meter topology from HA states and history.
 
@@ -1256,15 +1268,25 @@ def discover_power_meter_topology(
     all_power = discover_metered_power_sensors(states, "", [], platform_map=platform_map)
     if not all_power:
         raise ValueError("No available power sensors found in Home Assistant states.")
-    power_set = set(all_power)
     states_by_id = {str(s.get("entity_id") or ""): s for s in states}
 
     if history_by_entity:
         hist_topo = _discover_topology_from_history(
-            all_power, states_by_id, history_by_entity, device_map=device_map
+            all_power,
+            states_by_id,
+            history_by_entity,
+            device_map=device_map,
+            exclude_generation=exclude_generation,
         )
         if hist_topo is not None:
             return hist_topo
+
+    if exclude_generation:
+        excl_gen = {str(e) for e in exclude_generation if e}
+        non_gen = [e for e in all_power if e not in excl_gen]
+        if non_gen:
+            all_power = non_gen
+    power_set = set(all_power)
 
     def _find_total_for_base(base: str, exclude: set[str]) -> str:
         # Exact base match (e.g. sensor.power_clamp_meter_power)

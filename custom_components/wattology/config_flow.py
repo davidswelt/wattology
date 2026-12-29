@@ -41,6 +41,10 @@ from .core.topology import (
     is_virtual_power_sensor,
     select_topology_probe_devices,
 )
+from .energy_dashboard import (
+    async_read_energy_dashboard_prefs,
+    extract_energy_dashboard_hints,
+)
 from .ha_native import NativeHAInterface, snapshot_ha_context
 
 _CONTROLLABLE_DOMAIN_OPTIONS: list[str] = [
@@ -266,6 +270,16 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
     states = snap["states"]
     device_map = snap["device_map"]
     platform_map = snap.get("platform_map") or {}
+    energy_prefs = await async_read_energy_dashboard_prefs(hass)
+    energy_hints = extract_energy_dashboard_hints(energy_prefs)
+    solar_battery_excl = {
+        str(e)
+        for e in (
+            *(energy_hints.get("solar_power") or ()),
+            *(energy_hints.get("battery_power") or ()),
+        )
+        if e
+    }
     candidate_power_ids = discover_metered_power_sensors(
         states, "", [], platform_map=platform_map
     )
@@ -291,6 +305,7 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
             history_by_entity=hist or None,
             device_map=device_map,
             platform_map=platform_map,
+            exclude_generation=solar_battery_excl or None,
         )
         # Also compute physics-filtered metered consumer devices from the same 48h history
         # so the setup confirmation screen shows the exact consumers Wattology will track.
@@ -301,7 +316,12 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
             circ_list = [str(c) for c in (topo.get("monitored_circuits") or []) if c]
             excl_phases = list(dict.fromkeys(ph_list + parent_list + circ_list))
             raw_metered = discover_metered_power_sensors(
-                states, tot_s, excl_phases, device_map=device_map, platform_map=platform_map
+                states,
+                tot_s,
+                excl_phases,
+                exclude_sensors=solar_battery_excl or None,
+                device_map=device_map,
+                platform_map=platform_map,
             )
             if raw_metered and hist:
                 states_by_id = {str(s.get("entity_id") or ""): s for s in states if s.get("entity_id")}
@@ -395,6 +415,37 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             pass
         except Exception:
             pass
+
+        # Fallback: if auto-detection found no meter yet, pre-suggest the grid power
+        # sensor already configured in Home Assistant's Energy Dashboard.
+        if not det_found and not det_total and self.hass is not None:
+            try:
+                energy_prefs = await async_read_energy_dashboard_prefs(self.hass)
+                hints = extract_energy_dashboard_hints(energy_prefs)
+                own_set = set(self._own_wattology_sensor_ids())
+                states_mgr = getattr(self.hass, "states", None)
+                known_eids: set[str] = set()
+                if states_mgr is not None and hasattr(states_mgr, "async_all"):
+                    for s in states_mgr.async_all():
+                        eid = str(getattr(s, "entity_id", s.get("entity_id", "") if isinstance(s, dict) else ""))
+                        if eid:
+                            known_eids.add(eid)
+                for cand in hints.get("grid_power") or []:
+                    if cand in own_set:
+                        continue
+                    exists = (
+                        (cand in known_eids)
+                        or (states_mgr is not None and hasattr(states_mgr, "get") and states_mgr.get(cand) is not None)
+                    )
+                    if exists:
+                        det_total = cand
+                        detected_summary = (
+                            f"Pre-filled from Home Assistant Energy Dashboard (`{cand}`). "
+                            "Confirm or adjust your meter sensors below."
+                        )
+                        break
+            except Exception:
+                pass
 
         det = {
             "detected": det_found,

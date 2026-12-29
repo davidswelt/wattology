@@ -18,6 +18,7 @@ import numpy as np
 from .const import STORAGE_KEY_PREFIX, STORAGE_VERSION
 from .core.backends import HAInterface, ModelStore
 from .core.model import CompactSeries, _POWER_UNIT_TO_W, _parse_ts
+from .energy_dashboard import extract_energy_dashboard_hints, get_energy_prefs_sync
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -112,6 +113,7 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
         "device_map": device_map,
         "entity_category_map": entity_category_map,
         "platform_map": platform_map,
+        "energy_hints": extract_energy_dashboard_hints(get_energy_prefs_sync(hass)),
         "ha_config": ha_config,
     }
 
@@ -272,6 +274,9 @@ class NativeHAInterface(HAInterface):
 
     def get_platform_map(self) -> dict[str, str]:
         return dict(self._snapshot.get("platform_map") or {})
+
+    def get_energy_hints(self) -> dict[str, list[str]]:
+        return dict(self._snapshot.get("energy_hints") or {})
 
     def get_config(self) -> dict[str, Any]:
         return dict(self._snapshot.get("ha_config") or {})

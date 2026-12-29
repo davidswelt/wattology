@@ -3358,6 +3358,172 @@ class TestHAComponent(unittest.TestCase):
         # 100 Wh accumulated -> exactly 10 state writes (once per 10 Wh), not 60!
         self.assertEqual(len(writes), 10)
 
+    def test_dark_load_pulse_train_duration_splitting_and_device_association(self) -> None:
+        """Dark loads collapse PWM pulse trains, split by duration band, and associate with running HA devices."""
+        from custom_components.wattology.core.dark_loads import detect_unidentified_loads
+
+        t0 = 1_700_000_000.0
+
+        # 1. Pulse-train collapsing: 4 short 45s pulses at 1200W separated by 90s gaps -> 1 run with pulse_count=4
+        samples_pwm: list[tuple[float, dict[str, float], float]] = []
+        pulse_windows = [(100, 145), (235, 280), (370, 415), (505, 550)]
+        for s in range(0, 650, 15):
+            active = any(a <= s <= b for a, b in pulse_windows)
+            w = 1200.0 if active else 0.0
+            samples_pwm.append((t0 + s, {"sensor.pa": w}, w))
+        hyps_pwm = detect_unidentified_loads(samples_pwm, now_ts=t0 + 650.0, min_watts=300.0)
+        self.assertEqual(len(hyps_pwm), 1)
+        self.assertEqual(hyps_pwm[0].get("pulse_count"), 4)
+        self.assertAlmostEqual(hyps_pwm[0]["watts_total"], 1200.0, delta=25.0)
+        # Active duration is the sum of the 4 x 45s pulses = 180s
+        self.assertAlmostEqual(hyps_pwm[0]["duration_s"], 180.0, delta=15.0)
+
+        # 2. Duration-band splitting: 90s kettle (1500W) vs 20-min heater (1500W) on same phase -> 2 distinct hypotheses
+        samples_dur: list[tuple[float, dict[str, float], float]] = []
+        for s in range(0, 2400, 30):
+            # Short 90s run [120..210] and long 1200s run [600..1800]
+            w = 1500.0 if ((120 <= s <= 210) or (600 <= s <= 1800)) else 0.0
+            samples_dur.append((t0 + s, {"sensor.pa": w}, w))
+        hyps_dur = detect_unidentified_loads(samples_dur, now_ts=t0 + 2000.0, min_watts=300.0)
+        self.assertEqual(len(hyps_dur), 2)
+        sigs = {h["sig"] for h in hyps_dur}
+        self.assertEqual(len(sigs), 2)
+        durs = sorted(h["duration_s"] for h in hyps_dur)
+        self.assertLess(durs[0], 200.0)
+        self.assertGreater(durs[1], 1000.0)
+
+        # 3. Running-device association: cycling 1400W load runs only when climate.office_ac is ON
+        #    while switch.server is always ON (base_rate=1.0 -> ignored) and light.desk is a light (ignored).
+        samples_assoc: list[tuple[float, dict[str, float], float]] = []
+        dev_on_hist: list[tuple[float, frozenset[str]]] = []
+        for s in range(0, 3000, 30):
+            ac_on = (300 <= s <= 750) or (1500 <= s <= 1950)
+            load_on = (330 <= s <= 690) or (1530 <= s <= 1890)
+            w = 1400.0 if load_on else 0.0
+            samples_assoc.append((t0 + s, {"sensor.pa": w}, w))
+            on_set = {"switch.server", "light.desk"}
+            if ac_on:
+                on_set.add("climate.office_ac")
+            dev_on_hist.append((t0 + s, frozenset(on_set)))
+        hyps_assoc = detect_unidentified_loads(
+            samples_assoc,
+            now_ts=t0 + 2970.0,
+            min_watts=300.0,
+            device_on_history=dev_on_hist,
+            device_names={
+                "climate.office_ac": "Office AC",
+                "switch.server": "Home Server",
+                "light.desk": "Desk Light",
+            },
+        )
+        self.assertEqual(len(hyps_assoc), 1)
+        self.assertEqual(hyps_assoc[0].get("likely_device"), "climate.office_ac")
+        self.assertEqual(hyps_assoc[0].get("likely_device_name"), "Office AC")
+        self.assertGreaterEqual(float(hyps_assoc[0].get("likely_device_lift") or 0.0), 2.0)
+
+    def test_energy_dashboard_hints_config_flow_fallback_and_opt_in_export(self) -> None:
+        """Energy Dashboard extracts grid/solar/battery hints, aids empty setup, and exports rooms idempotently."""
+        import custom_components.wattology.config_flow as cf_mod
+        import custom_components.wattology.energy_dashboard as ed_mod
+        import custom_components.wattology.websocket_api as ws_mod
+        from custom_components.wattology.const import DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        class _FakeEnergyManager:
+            def __init__(self, data: dict[str, Any]) -> None:
+                self.data = data
+                self.update_calls = 0
+
+            async def async_update(self, patch: dict[str, Any]) -> None:
+                self.update_calls += 1
+                self.data = {**self.data, **patch}
+
+        prefs = {
+            "energy_sources": [
+                {"type": "grid", "power_config": {"stat_rate": "sensor.grid_import_w"}},
+                {"type": "solar", "stat_rate": "sensor.power_now"},
+                {"type": "battery", "power_config": {"stat_rate": "sensor.pack_flow"}},
+            ],
+            "device_consumption": [
+                {"stat_consumption": "sensor.existing_ev_kwh", "name": "EV Charger"},
+            ],
+        }
+        hints = ed_mod.extract_energy_dashboard_hints(prefs)
+        self.assertEqual(hints["grid_power"], ["sensor.grid_import_w"])
+        self.assertEqual(hints["solar_power"], ["sensor.power_now"])
+        self.assertEqual(hints["battery_power"], ["sensor.pack_flow"])
+        self.assertEqual(hints["device_energy_ids"], ["sensor.existing_ev_kwh"])
+
+        # 1. ConfigFlow falls back to Energy Dashboard grid power sensor when auto-detection raises ValueError
+        hass_fb = _FakeHass([
+            {"entity_id": "sensor.grid_import_w", "state": "unknown", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ])
+        hass_fb.data["energy"] = _FakeEnergyManager(prefs)
+        flow = cf_mod.WattologyConfigFlow()
+        flow.hass = hass_fb
+        det, summary = asyncio.run(flow._async_prepare_detected_setup())
+        self.assertEqual(det["total"], "sensor.grid_import_w")
+        self.assertIn("Energy Dashboard", summary)
+
+        # 2. Opt-in Energy Dashboard export via WS appends Wattology rooms + baseline without touching existing items
+        hass = _FakeHass([
+            {
+                "entity_id": "sensor.kitchen_estimated_energy",
+                "state": "1.25",
+                "attributes": {"device_class": "energy", "unit_of_measurement": "kWh", "wattology_role": "room_energy", "area": "Kitchen"},
+            },
+            {
+                "entity_id": "sensor.office_estimated_energy",
+                "state": "0.80",
+                "attributes": {"device_class": "energy", "unit_of_measurement": "kWh", "wattology_role": "room_energy", "area": "Office"},
+            },
+            {
+                "entity_id": "sensor.house_baseline_energy",
+                "state": "2.10",
+                "attributes": {"device_class": "energy", "unit_of_measurement": "kWh", "wattology_role": "baseline_energy"},
+            },
+        ])
+        mgr = _FakeEnergyManager(prefs)
+        hass.data["energy"] = mgr
+        entry = types.SimpleNamespace(entry_id="ed_entry_1", data={}, options={}, async_on_unload=lambda _cb: None)
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.grid_import_w",
+            "phase_sensors": [],
+            "baseline_total": 180.0,
+            "features": [
+                {"name": "light.kitchen", "members": ["light.kitchen"], "area": "Kitchen", "watts_total": 45.0},
+                {"name": "light.office", "members": ["light.office"], "area": "Office", "watts_total": 35.0},
+            ],
+            "metered_consumers": [],
+        }
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+
+        payload_before = ws_mod.build_settings_payload(hass)
+        ed_before = payload_before["energy_dashboard"]
+        self.assertTrue(ed_before["available"])
+        self.assertEqual(ed_before["exportable_count"], 3)
+        self.assertEqual(ed_before["already_exported_count"], 0)
+        self.assertEqual(ed_before["remaining_count"], 3)
+
+        # First export adds all 3 while preserving existing EV Charger untouched
+        res1 = asyncio.run(ed_mod.async_export_wattology_energy_to_dashboard(hass, entry, coord))
+        self.assertTrue(res1["available"])
+        self.assertEqual(len(res1["added"]), 3)
+        self.assertEqual(res1["status"]["remaining_count"], 0)
+        self.assertEqual(mgr.update_calls, 1)
+        stats_after = [d["stat_consumption"] for d in mgr.data["device_consumption"]]
+        self.assertEqual(stats_after[0], "sensor.existing_ev_kwh")
+        self.assertIn("sensor.kitchen_estimated_energy", stats_after)
+        self.assertIn("sensor.office_estimated_energy", stats_after)
+        self.assertIn("sensor.house_baseline_energy", stats_after)
+
+        # Second export is completely idempotent (no duplicate entries, no extra async_update call)
+        res2 = asyncio.run(ed_mod.async_export_wattology_energy_to_dashboard(hass, entry, coord))
+        self.assertEqual(res2["added"], [])
+        self.assertEqual(len(res2["already_present"]), 3)
+        self.assertEqual(mgr.update_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

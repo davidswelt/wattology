@@ -1241,6 +1241,78 @@ class TestPowerTopology(unittest.TestCase):
         topo = pnf.discover_power_meter_topology(states, platform_map=platform_map)
         self.assertEqual(topo["total_sensor"], "sensor.vue_mains")
 
+    def test_topology_responsiveness_adapts_to_slow_60s_meter(self) -> None:
+        """A slow 90s cloud/polling meter registers indoor light toggles cleanly via adaptive post/ext windows."""
+        from custom_components.wattology.core.topology import _score_sensor_device_responsiveness
+
+        # 6 indoor light toggles, each occurring 15s after a 90s meter tick -> next meter tick arrives 75s later
+        # (beyond the old hardcoded 60s ext_cap, so fixed 30s/60s windows miss every toggle!)
+        toggle_events = [(900.0 + i * 900.0 + 15.0, 1.0 if i % 2 == 0 else -1.0) for i in range(6)]
+        ts_arr = np.arange(0.0, 7200.0, 90.0, dtype=float)
+
+        meter_vals = []
+        forecast_vals = []
+        for s in ts_arr:
+            n_toggles = sum(1 for tt, _ in toggle_events if tt <= s)
+            is_on = (n_toggles % 2) == 1
+            meter_vals.append(400.0 + (150.0 if is_on else 0.0))
+            forecast_vals.append(2500.0 + 2.0 * (s / 90.0))
+
+        n_m, pos_m, neg_m, z_m, med_m = _score_sensor_device_responsiveness(
+            ts_arr, np.array(meter_vals, dtype=float), toggle_events
+        )
+        n_f, pos_f, neg_f, z_f, med_f = _score_sensor_device_responsiveness(
+            ts_arr, np.array(forecast_vals, dtype=float), toggle_events
+        )
+        self.assertEqual(n_m, 6)
+        self.assertEqual(pos_m, 6)
+        self.assertEqual(neg_m, 0)
+        self.assertGreaterEqual(med_m, 140.0)
+        self.assertGreaterEqual(z_m, 2.0)
+        self.assertLessEqual(pos_f, 3)
+        self.assertLess(z_f, 1.5)
+
+    def test_energy_dashboard_solar_battery_exclusion_in_topology_and_consumers(self) -> None:
+        """Solar/battery sensors from HA Energy Dashboard are excluded even when renamed ambiguously."""
+        base = dt.datetime(2026, 6, 1, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _iso(sec: float) -> str:
+            return (base + dt.timedelta(seconds=sec)).isoformat()
+
+        states = [
+            {"entity_id": "sensor.house_load", "state": "850", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "House Load"}},
+            {"entity_id": "sensor.power_now", "state": "3800", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Power Now"}},
+            {"entity_id": "sensor.pack_flow", "state": "1200", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Pack Flow"}},
+            {"entity_id": "sensor.fridge_plug", "state": "140", "attributes": {"device_class": "power", "unit_of_measurement": "W", "friendly_name": "Fridge Plug"}},
+        ]
+        hist = {"sensor.house_load": [], "sensor.power_now": [], "sensor.pack_flow": [], "sensor.fridge_plug": []}
+        for i in range(60):
+            ts = _iso(i * 60.0)
+            fridge = 140.0 if (i % 6) < 3 else 5.0
+            house = 700.0 + fridge + 50.0 * (i % 3)
+            solar = 3200.0 + 150.0 * ((i % 7) - 3)
+            batt = 1000.0 + 80.0 * ((i % 5) - 2)
+            hist["sensor.house_load"].append({"state": str(house), "last_changed": ts})
+            hist["sensor.power_now"].append({"state": str(solar), "last_changed": ts})
+            hist["sensor.pack_flow"].append({"state": str(batt), "last_changed": ts})
+            hist["sensor.fridge_plug"].append({"state": str(fridge), "last_changed": ts})
+
+        excl = {"sensor.power_now", "sensor.pack_flow"}
+        topo = pnf.discover_power_meter_topology(
+            states, history_by_entity=hist, exclude_generation=excl
+        )
+        self.assertEqual(topo["total_sensor"], "sensor.house_load")
+
+        # Fallback (no history) also excludes them
+        topo_no_hist = pnf.discover_power_meter_topology(states, exclude_generation=excl)
+        self.assertEqual(topo_no_hist["total_sensor"], "sensor.house_load")
+
+        # Metered consumer discovery excludes them too
+        metered = pnf.discover_metered_power_sensors(
+            states, "sensor.house_load", [], exclude_sensors=excl
+        )
+        self.assertEqual(metered, ["sensor.fridge_plug"])
+
 
 if __name__ == "__main__":
     unittest.main()
