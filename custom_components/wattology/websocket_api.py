@@ -45,6 +45,7 @@ from .core.topology import (
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
+    is_virtual_power_sensor,
     validate_topology_from_history,
 )
 from .ha_native import NativeHAInterface, snapshot_ha_context
@@ -72,10 +73,22 @@ def _find_entry_and_coordinator(hass: Any) -> tuple[Any, Any]:
 
 
 def _list_power_sensors(hass: Any) -> list[dict[str, str]]:
-    """Return all HA `sensor.*` entities with `device_class == 'power'`."""
+    """Return all physical HA `sensor.*` entities with `device_class == 'power'`."""
     out: list[dict[str, str]] = []
     if hass is None or getattr(hass, "states", None) is None:
         return out
+    platform_map: dict[str, str] = {}
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        ent_reg = er.async_get(hass)
+        if ent_reg is not None and hasattr(ent_reg, "entities"):
+            for ent in ent_reg.entities.values():
+                plat = getattr(ent, "platform", None)
+                if plat:
+                    platform_map[str(ent.entity_id)] = str(plat).strip().lower()
+    except Exception:
+        pass
     for st in hass.states.async_all():
         eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
         if not eid.startswith("sensor."):
@@ -84,8 +97,8 @@ def _list_power_sensors(hass: Any) -> list[dict[str, str]]:
         attrs = attrs or {}
         if str(attrs.get("device_class") or "").lower() != "power":
             continue
-        # Exclude Wattology's own output sensors so users cannot create feedback loops
-        if attrs.get("wattology_role"):
+        # Exclude Wattology's own output sensors and virtual Powercalc estimators
+        if is_virtual_power_sensor(eid, attrs, platform_map):
             continue
         raw_state = str(getattr(st, "state", st.get("state", "") if isinstance(st, dict) else ""))
         unit = str(attrs.get("unit_of_measurement") or "W")
@@ -594,6 +607,7 @@ def async_register_websocket_commands(hass: Any) -> None:
                     detected_total,
                     detected_phases + list(detected_circuits.keys()),
                     device_map=snap["device_map"],
+                    platform_map=snap.get("platform_map"),
                 )
         except Exception as exc:
             _LOGGER.debug("History-verified topology detection during reset fell back to auto: %s", exc)

@@ -113,6 +113,10 @@ class HAInterface(ABC):
         """Return `{entity_id: entity_category}` (`'config'` / `'diagnostic'`) from the entity registry."""
         return {}
 
+    def get_platform_map(self) -> dict[str, str]:
+        """Return `{entity_id: integration_platform}` (e.g. `'powercalc'`, `'emporia_vue'`) from entity registry."""
+        return {}
+
     @abstractmethod
     def get_history(
         self,
@@ -331,6 +335,7 @@ class PowerEstimator:
         states_by_id = {s.get("entity_id", ""): s for s in states}
         device_map = self.ha.get_device_map()
         entity_category_map = self.ha.get_entity_category_map()
+        platform_map = self.ha.get_platform_map()
 
         prev_model: dict[str, Any] | None = None
         if not cfg.fresh_start:
@@ -373,7 +378,9 @@ class PowerEstimator:
             total_sensor = meter_topology["total_sensor"]
             phase_sensors = meter_topology["phase_sensors"]
         elif tot_arg.lower() == "auto" or ph_arg.lower() == "auto":
-            candidate_power_ids = discover_metered_power_sensors(states, "", [])
+            candidate_power_ids = discover_metered_power_sensors(
+                states, "", [], platform_map=platform_map
+            )
             topo_start = max(start, end - dt.timedelta(hours=TOPOLOGY_PREFETCH_HOURS))
             prefetched_full_window = topo_start <= start
             if candidate_power_ids:
@@ -393,6 +400,7 @@ class PowerEstimator:
                 states,
                 history_by_entity=prefetched_history,
                 device_map=device_map,
+                platform_map=platform_map,
             )
             total_sensor = topo["total_sensor"] if tot_arg.lower() == "auto" else tot_arg
             if ph_arg.lower() == "auto":
@@ -464,6 +472,7 @@ class PowerEstimator:
                 total_sensor,
                 phase_sensors + parent_phase_sensors,
                 device_map=device_map,
+                platform_map=platform_map,
             )
         elif ms_arg.lower() in ("none", ""):
             metered_sensors = []

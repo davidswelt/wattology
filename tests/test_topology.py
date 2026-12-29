@@ -1120,6 +1120,82 @@ class TestPowerTopology(unittest.TestCase):
         self.assertEqual(kept, ["sensor.fridge"])
         self.assertEqual([eid for eid, _ in dropped], ["sensor.ext_day"])
 
+    def test_excludes_powercalc_and_wattology_virtual_power_sensors(self) -> None:
+        """Virtual Powercalc sensors (by platform, integration attr, or calculation_mode)
+        and Wattology's own sensors (by wattology_role or platform) must be excluded from
+        both metered-consumer discovery and topology detection, while physical meters stay."""
+        states = [
+            {
+                "entity_id": "sensor.vue_mains",
+                "state": "1200",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            {
+                "entity_id": "sensor.fridge_plug_power",
+                "state": "120",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            # Powercalc individual light (integration + calculation_mode attrs)
+            {
+                "entity_id": "sensor.living_room_lamp_power",
+                "state": "12.5",
+                "attributes": {
+                    "device_class": "power",
+                    "unit_of_measurement": "W",
+                    "integration": "powercalc",
+                    "calculation_mode": "lut",
+                    "source_entity": "light.living_room_lamp",
+                },
+            },
+            # Powercalc sensor with only calculation_mode attr
+            {
+                "entity_id": "sensor.porch_light_power",
+                "state": "9.0",
+                "attributes": {
+                    "device_class": "power",
+                    "unit_of_measurement": "W",
+                    "calculation_mode": "fixed",
+                },
+            },
+            # Powercalc group sensor identified only via entity_registry platform_map
+            {
+                "entity_id": "sensor.all_lights_power",
+                "state": "2400",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            # Wattology channel residual sensor (wattology_role attr)
+            {
+                "entity_id": "sensor.phase_a_residual_power",
+                "state": "45",
+                "attributes": {
+                    "device_class": "power",
+                    "unit_of_measurement": "W",
+                    "wattology_role": "channel_residual",
+                },
+            },
+            # User-renamed Wattology sensor identified via platform_map
+            {
+                "entity_id": "sensor.my_custom_wattology_name",
+                "state": "300",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+        ]
+        platform_map = {
+            "sensor.vue_mains": "emporia_vue",
+            "sensor.fridge_plug_power": "tplink",
+            "sensor.all_lights_power": "powercalc",
+            "sensor.my_custom_wattology_name": "wattology",
+        }
+        # Metered discovery keeps only real physical sub-meters
+        metered = pnf.discover_metered_power_sensors(
+            states, "sensor.vue_mains", [], platform_map=platform_map
+        )
+        self.assertEqual(metered, ["sensor.fridge_plug_power"])
+
+        # Topology detection ignores the huge 2400 W Powercalc group sensor and picks vue_mains
+        topo = pnf.discover_power_meter_topology(states, platform_map=platform_map)
+        self.assertEqual(topo["total_sensor"], "sensor.vue_mains")
+
 
 if __name__ == "__main__":
     unittest.main()
