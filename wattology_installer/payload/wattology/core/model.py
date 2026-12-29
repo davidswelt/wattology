@@ -508,6 +508,22 @@ def compute_max_dataset_rows(
     return int(max_rows), round(budget / (1024 * 1024), 1)
 
 
+def estimate_sensor_period_s(ts_arr: np.ndarray) -> float:
+    """Estimate a power sensor's reporting period (seconds) from sorted timestamps.
+
+    Uses the 25th percentile of positive intervals `<= 300 s` so deadband-thinned
+    1-second meters retain their fast active cadence while 15 s / 60 s polling
+    meters (e.g. P1/DSMR, Emporia Vue 1MIN) report their true cadence.
+    """
+    if len(ts_arr) < 4:
+        return 0.0
+    dts = np.diff(ts_arr)
+    dts = dts[(dts > 0.0) & (dts <= 300.0)]
+    if len(dts) < 3:
+        return 0.0
+    return float(np.percentile(dts, 25))
+
+
 def build_event_dataset(
     history_by_entity: dict[str, list[dict[str, Any]]],
     device_ids: list[str],
@@ -519,6 +535,7 @@ def build_event_dataset(
     blackout_windows: list[tuple[float, float]] | None = None,
     virtual_phase_residuals: dict[str, dict[str, Any]] | None = None,
     max_rows: int | None = None,
+    adaptive_timing: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], np.ndarray, dict[str, Any], dict[str, np.ndarray]]:
     """Build (timestamps, X, y_phases, y_total, stats, metered_power) aligned on meter events.
 
@@ -600,6 +617,16 @@ def build_event_dataset(
         total_ts = total_ts[::downsample_stride]
         total_vals = total_vals[::downsample_stride]
 
+    # Measure true meter reporting cadence before downsampling so guard and
+    # phase-skew windows automatically adapt to 1s, 15s, and 60s meters.
+    meter_period_s = estimate_sensor_period_s(total_ts)
+    eff_guard_s = float(guard_seconds)
+    phase_skew_s = 0.5
+    if adaptive_timing and meter_period_s > 0.0:
+        if eff_guard_s > 0.0:
+            eff_guard_s = max(eff_guard_s, min(60.0, 0.85 * meter_period_s))
+        phase_skew_s = min(5.0, max(0.5, 0.10 * meter_period_s))
+
     m_rows = len(total_ts)
     # 1. Blackout mask (auto-detected momentary high-power triggers)
     in_blackout = np.zeros(m_rows, dtype=bool)
@@ -611,18 +638,18 @@ def build_event_dataset(
     dropped_blackout = int(np.sum(in_blackout))
 
     # 2. Transient guard mask right after any device state transition
-    if change_chunks and guard_seconds > 0.0:
+    if change_chunks and eff_guard_s > 0.0:
         all_changes = np.sort(np.concatenate(change_chunks))
         c_idx = np.searchsorted(all_changes, total_ts, side="right") - 1
         has_chg = c_idx >= 0
         last_change = np.full(m_rows, -1e18, dtype=np.float64)
         last_change[has_chg] = all_changes[c_idx[has_chg]]
-        transient_mask = (~in_blackout) & ((total_ts - last_change) < guard_seconds)
+        transient_mask = (~in_blackout) & ((total_ts - last_change) < eff_guard_s)
     else:
         transient_mask = np.zeros(m_rows, dtype=bool)
     dropped_transient = int(np.sum(transient_mask))
 
-    # 3. Phase / circuit / parent channel ZOH alignment (+0.5 s skew tolerance)
+    # 3. Phase / circuit / parent channel ZOH alignment (adaptive skew tolerance)
     has_phase = np.ones(m_rows, dtype=bool)
     ph_idx_map: dict[str, np.ndarray] = {}
     for ps in all_real_channel_ids:
@@ -631,7 +658,7 @@ def build_event_dataset(
             has_phase[:] = False
             ph_idx_map[ps] = np.full(m_rows, -1, dtype=np.int64)
         else:
-            p_idx = np.searchsorted(p_ts, total_ts + 0.5, side="right") - 1
+            p_idx = np.searchsorted(p_ts, total_ts + phase_skew_s, side="right") - 1
             ph_idx_map[ps] = p_idx
             has_phase &= p_idx >= 0
 
@@ -700,6 +727,8 @@ def build_event_dataset(
         "dropped_missing_phase": dropped_unaligned_phase,
         "downsample_stride": downsample_stride,
         "memory_budget_mb": budget_mb,
+        "meter_period_s": round(meter_period_s, 1),
+        "effective_guard_s": round(eff_guard_s, 1),
     }
     return kept_t, X_mat, kept_ph, kept_tot, stats, kept_m
 
@@ -1752,12 +1781,15 @@ def build_transition_dataset(
     if n < 3 or d == 0:
         return _empty_result()
 
-    # Auto-adapt look_window_s when the meter updates slower than ~15s (e.g. 60s
-    # utility/1-min meters) so pre/post plateaus always capture >= 2 samples.
+    # Auto-adapt plateau look window to the meter's true reporting cadence
+    # (e.g. 1s clamp vs 15s P1 meter vs 60s Emporia Vue 1MIN). Keep
+    # `group_window_s` fixed (15s) so distinct consecutive ticks on slow meters
+    # (e.g. dt = 60s) are never collapsed together into one cluster.
+    sensor_period_s = estimate_sensor_period_s(t)
     dt_steps = np.diff(t)
     pos_dt = dt_steps[dt_steps > 0]
     median_dt = float(np.median(pos_dt)) if len(pos_dt) > 0 else 0.0
-    eff_look_window_s = max(look_window_s, 2.5 * median_dt)
+    eff_look_window_s = max(look_window_s, min(240.0, 2.5 * max(sensor_period_s, median_dt)))
 
     # Identify row indices where any device changed meaningfully
     dX_raw = np.abs(np.diff(X, axis=0))

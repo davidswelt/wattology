@@ -39,6 +39,10 @@ HYPOTHESIS_MIN_DURATION_S = 20.0
 HYPOTHESIS_MIN_CLUSTER_DURATION_S = 30.0
 HYPOTHESIS_MIN_ENERGY_WH = 5.0
 HYPOTHESIS_ACTIVE_MIN_DURATION_S = 10.0
+PULSE_TRAIN_MIN_PULSES = 3
+PULSE_TRAIN_MAX_PULSE_S = 120.0
+PULSE_TRAIN_MAX_GAP_S = 180.0
+DURATION_SPLIT_BAND = 4.0
 
 
 def slugify_dark_load_id(name: str, fallback: str = "appliance") -> str:
@@ -506,6 +510,175 @@ def hypothesis_signature(phases: list[str], watts_total: float) -> str:
     return f"{ph_part}:{bucket}"
 
 
+def _collapse_pulse_trains(cluster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse chains of >= 3 short repeated pulses (e.g. PWM/thermostat cycles) into one run."""
+    short_eps = sorted(
+        (ep for ep in cluster if float(ep.get("duration_s") or 0.0) <= PULSE_TRAIN_MAX_PULSE_S),
+        key=lambda e: float(e["t_start"]),
+    )
+    if len(short_eps) < PULSE_TRAIN_MIN_PULSES:
+        return cluster
+
+    chains: list[list[dict[str, Any]]] = []
+    for ep in short_eps:
+        if chains:
+            prev = chains[-1][-1]
+            gap = float(ep["t_start"]) - float(prev["t_end"])
+            if 0.0 <= gap <= PULSE_TRAIN_MAX_GAP_S:
+                chains[-1].append(ep)
+                continue
+        chains.append([ep])
+
+    merged_ids: set[int] = set()
+    trains: list[dict[str, Any]] = []
+    for chain in chains:
+        if len(chain) < PULSE_TRAIN_MIN_PULSES:
+            continue
+        merged_ids.update(id(ep) for ep in chain)
+        tot_active_dur = sum(float(ep["duration_s"]) for ep in chain)
+        phases = list(chain[0]["phases"])
+        if phases:
+            w_by_p = {
+                ps: round(
+                    sum(float(ep["watts_by_phase"].get(ps, 0.0)) * float(ep["duration_s"]) for ep in chain)
+                    / max(tot_active_dur, 1.0),
+                    0,
+                )
+                for ps in phases
+            }
+            w_tot = round(sum(w_by_p.values()), 0)
+        else:
+            w_by_p = {}
+            w_tot = round(
+                sum(float(ep["watts_total"]) * float(ep["duration_s"]) for ep in chain)
+                / max(tot_active_dur, 1.0),
+                0,
+            )
+        t_start = float(chain[0]["t_start"])
+        t_end = float(chain[-1]["t_end"])
+        trains.append({
+            "t_start": t_start,
+            "t_end": t_end,
+            "duration_s": tot_active_dur,
+            "span_s": max(tot_active_dur, t_end - t_start),
+            "active_now": any(bool(ep.get("active_now")) for ep in chain),
+            "watts_total": w_tot,
+            "watts_by_phase": w_by_p,
+            "phases": phases,
+            "pulse_count": sum(int(ep.get("pulse_count") or 1) for ep in chain),
+        })
+
+    if not trains:
+        return cluster
+    kept = [ep for ep in cluster if id(ep) not in merged_ids]
+    return sorted(kept + trains, key=lambda e: float(e["t_start"]))
+
+
+def _split_episodes_by_duration(
+    episodes: list[dict[str, Any]],
+    *,
+    depth: int = 0,
+) -> list[list[dict[str, Any]]]:
+    """Split a wattage cluster into distinct run-length bands (4x median ratio).
+
+    Separates look-alike wattages with very different run lengths (e.g. a 90 s
+    kettle vs a 25 min space heater on the same phase) while avoiding splitting
+    an in-progress active run away from earlier completed runs.
+    """
+    completed = [ep for ep in episodes if not ep.get("active_now")]
+    active = [ep for ep in episodes if ep.get("active_now")]
+    if len(completed) < 2 or depth >= 3:
+        return [episodes]
+
+    durs = sorted(float(ep.get("span_s") or ep["duration_s"]) for ep in completed)
+    typical = durs[len(durs) // 2]
+    lo = typical / DURATION_SPLIT_BAND
+    hi = typical * DURATION_SPLIT_BAND
+    core = [ep for ep in completed if lo <= float(ep.get("span_s") or ep["duration_s"]) <= hi]
+    shorter = [ep for ep in completed if float(ep.get("span_s") or ep["duration_s"]) < lo]
+    longer = [ep for ep in completed if float(ep.get("span_s") or ep["duration_s"]) > hi]
+    if not shorter and not longer:
+        return [episodes]
+
+    groups: list[list[dict[str, Any]]] = [core] if core else []
+    for rest in (shorter, longer):
+        if rest:
+            groups.extend(_split_episodes_by_duration(rest, depth=depth + 1))
+
+    # Re-attach any active-now episode to the closest compatible duration group
+    for act in active:
+        act_d = float(act.get("span_s") or act["duration_s"])
+        best_g = min(
+            groups,
+            key=lambda g: abs(
+                sorted(float(e.get("span_s") or e["duration_s"]) for e in g)[len(g) // 2] - act_d
+            ),
+        )
+        best_g.append(act)
+    return groups
+
+
+def _associate_running_device(
+    cluster: list[dict[str, Any]],
+    device_on_history: list[tuple[float, frozenset[str]]] | None,
+    device_names: dict[str, str] | None,
+    *,
+    cutoff_ts: float,
+) -> tuple[str, str, float] | None:
+    """Identify a controllable HA device that is ON far more often during this load than baseline."""
+    if not device_on_history:
+        return None
+    recent = [(t, devs) for t, devs in device_on_history if t >= cutoff_ts]
+    n_tot = len(recent)
+    if n_tot < 10:
+        return None
+
+    tot_dur = sum(float(e["duration_s"]) for e in cluster)
+    pulse_total = sum(int(e.get("pulse_count") or 1) for e in cluster)
+    if len(cluster) < 2 and pulse_total < PULSE_TRAIN_MIN_PULSES and tot_dur < 120.0:
+        return None
+
+    ep_samples = [
+        devs
+        for t, devs in recent
+        if any((float(ep["t_start"]) - 15.0) <= t <= (float(ep["t_end"]) + 15.0) for ep in cluster)
+    ]
+    n_ep = len(ep_samples)
+    if n_ep < 2:
+        return None
+
+    base_counts: dict[str, int] = {}
+    for _, devs in recent:
+        for d in devs:
+            base_counts[d] = base_counts.get(d, 0) + 1
+
+    ep_counts: dict[str, int] = {}
+    for devs in ep_samples:
+        for d in devs:
+            ep_counts[d] = ep_counts.get(d, 0) + 1
+
+    best: tuple[float, float, str] | None = None
+    for eid, c_ep in ep_counts.items():
+        base_rate = base_counts.get(eid, 0) / n_tot
+        if base_rate <= 0.0 or base_rate > 0.65:
+            continue
+        share_on = c_ep / n_ep
+        if share_on < 0.50:
+            continue
+        lift = share_on / max(base_rate, 0.05)
+        if lift < 2.0:
+            continue
+        cand = (lift, share_on, eid)
+        if best is None or cand > best:
+            best = cand
+
+    if best is None:
+        return None
+    lift, _share, eid = best
+    disp = str((device_names or {}).get(eid) or eid.split(".", 1)[-1].replace("_", " ").title())
+    return eid, disp, round(lift, 1)
+
+
 def detect_unidentified_loads(
     samples: list[tuple[float, dict[str, float], float | None]],
     *,
@@ -518,6 +691,8 @@ def detect_unidentified_loads(
     window_s: float = HYPOTHESIS_WINDOW_S,
     dismissed_sigs: set[str] | None = None,
     configured_dark_loads: list[dict[str, Any]] | None = None,
+    device_on_history: list[tuple[float, frozenset[str]]] | None = None,
+    device_names: dict[str, str] | None = None,
     max_items: int = 5,
 ) -> list[dict[str, Any]]:
     """Detect and cluster unexplained >= `min_watts` plateaus from the last hour's residuals.
@@ -605,11 +780,12 @@ def detect_unidentified_loads(
     if not episodes:
         return []
 
-    # Cluster repeated episodes with matching phase set and watts within ±20%
-    clusters: list[list[dict[str, Any]]] = []
+    # Cluster repeated episodes with matching phase set and watts within ±20%,
+    # collapse rapid thermostatic pulse trains, and split distinct run-length bands.
+    raw_clusters: list[list[dict[str, Any]]] = []
     for ep in episodes:
         placed = False
-        for cl in clusters:
+        for cl in raw_clusters:
             ref = cl[0]
             if ref["phases"] == ep["phases"]:
                 hi = max(ref["watts_total"], ep["watts_total"], 1.0)
@@ -618,9 +794,15 @@ def detect_unidentified_loads(
                     placed = True
                     break
         if not placed:
-            clusters.append([ep])
+            raw_clusters.append([ep])
+
+    clusters: list[list[dict[str, Any]]] = []
+    for cl in raw_clusters:
+        collapsed = _collapse_pulse_trains(cl)
+        clusters.extend(_split_episodes_by_duration(collapsed))
 
     out: list[dict[str, Any]] = []
+    base_sig_counts: dict[str, int] = {}
     for cl in clusters:
         phases = cl[0]["phases"]
         # Duration-weighted representative watts
@@ -635,9 +817,7 @@ def detect_unidentified_loads(
             w_by_p = {}
             w_tot = round(sum(e["watts_total"] * e["duration_s"] for e in cl) / max(tot_dur, 1.0), 0)
 
-        sig = hypothesis_signature(phases, w_tot)
-        if sig in dismissed:
-            continue
+        base_sig = hypothesis_signature(phases, w_tot)
         # Skip past-hour plateaus that already match a configured dark load (e.g. right after
         # the user names a load that was running a few minutes ago).
         if configured_dark_loads:
@@ -660,9 +840,18 @@ def detect_unidentified_loads(
         energy_wh = (float(w_tot) * float(tot_dur)) / 3600.0
         if not active_now and (tot_dur < min_cluster_duration_s or energy_wh < min_energy_wh):
             continue
+        base_sig_counts[base_sig] = base_sig_counts.get(base_sig, 0) + 1
+        med_span = sorted(float(e.get("span_s") or e["duration_s"]) for e in cl)[len(cl) // 2]
+        dur_tag = "short" if med_span < 300.0 else ("med" if med_span < 1800.0 else "long")
         last_end = max(e["t_end"] for e in cl)
-        out.append({
-            "sig": sig,
+        pulse_total = sum(int(e.get("pulse_count") or 1) for e in cl)
+        assoc = _associate_running_device(
+            cl, device_on_history, device_names, cutoff_ts=cutoff
+        )
+        item: dict[str, Any] = {
+            "sig": base_sig,
+            "_base_sig": base_sig,
+            "_dur_tag": dur_tag,
             "watts_total": w_tot,
             "watts_by_phase": w_by_p,
             "phases": phases,
@@ -671,10 +860,60 @@ def detect_unidentified_loads(
             "duration_s": round(tot_dur, 0),
             "last_seen_ago_s": 0 if active_now else max(0, int(round(now_ts - last_end))),
             "occurrences": len(cl),
-        })
+        }
+        if pulse_total > len(cl):
+            item["pulse_count"] = pulse_total
+        if assoc is not None:
+            item["likely_device"] = assoc[0]
+            item["likely_device_name"] = assoc[1]
+            item["likely_device_lift"] = assoc[2]
+        out.append(item)
 
-    out.sort(key=lambda x: (not x["active_now"], -float(x["watts_total"])))
-    return out[:max_items]
+    # Disambiguate signatures only when duration-splitting produced multiple bands for the same wattage
+    final_out: list[dict[str, Any]] = []
+    seen_sigs: set[str] = set()
+    for item in out:
+        bsig = item.pop("_base_sig")
+        dtag = item.pop("_dur_tag")
+        sig = f"{bsig}:{dtag}" if base_sig_counts.get(bsig, 0) > 1 else bsig
+        if sig in seen_sigs:
+            sig = f"{sig}:{int(item['duration_s'])}"
+        seen_sigs.add(sig)
+        item["sig"] = sig
+        if sig in dismissed or bsig in dismissed:
+            continue
+        final_out.append(item)
+
+    final_out.sort(key=lambda x: (not x["active_now"], -float(x["watts_total"])))
+    return final_out[:max_items]
+
+
+def _active_non_light_device_ids(
+    model: dict[str, Any],
+    states_by_id: dict[str, dict[str, Any]],
+) -> frozenset[str]:
+    """Return active non-light controllable HA entities from `model['features']`."""
+    active: list[str] = []
+    seen: set[str] = set()
+    for feat in model.get("features") or []:
+        for m in feat.get("members") or []:
+            eid = str(m or "")
+            if not eid or eid in seen or eid.startswith("light."):
+                continue
+            seen.add(eid)
+            st = states_by_id.get(eid)
+            if not st:
+                continue
+            sv = str(st.get("state") or "").lower()
+            if eid.startswith("media_player."):
+                if sv in ("on", "playing", "paused", "buffering"):
+                    active.append(eid)
+            elif eid.startswith("climate."):
+                if sv not in ("off", "unavailable", "unknown", ""):
+                    active.append(eid)
+            elif sv == "on":
+                active.append(eid)
+    return frozenset(active)
 
 
 def build_residual_samples_from_history(
@@ -686,14 +925,15 @@ def build_residual_samples_from_history(
     step_s: float = 15.0,
     device_overrides: dict[str, float] | None = None,
     dark_loads: list[dict[str, Any]] | None = None,
-) -> list[tuple[float, dict[str, float], float | None]]:
+    return_device_on: bool = False,
+) -> Any:
     """Replay the last ~60 min of recorder history to backfill the dark-load residual buffer.
 
     Runs in O(total_events + (end_ts - start_ts) / step_s) (~10 ms for 1 hour), so
     Unidentified Loads (Last Hour) survives Home Assistant restarts immediately.
     """
     if not model or not history_by_entity or end_ts <= start_ts or step_s <= 0.0:
-        return []
+        return ([], []) if return_device_on else []
 
     timelines: dict[str, list[tuple[float, dict[str, Any]]]] = {}
     for eid, series in history_by_entity.items():
@@ -727,12 +967,13 @@ def build_residual_samples_from_history(
             timelines[seid] = pts
 
     if not timelines:
-        return []
+        return ([], []) if return_device_on else []
 
     pointers: dict[str, int] = {eid: 0 for eid in timelines}
     cur_states: dict[str, dict[str, Any]] = {}
     active_dark: set[str] = set()
     samples: list[tuple[float, dict[str, float], float | None]] = []
+    dev_on_samples: list[tuple[float, frozenset[str]]] = []
 
     t_cur = float(start_ts)
     while t_cur <= end_ts + 1e-6:
@@ -758,6 +999,10 @@ def build_residual_samples_from_history(
                 dict(live.get("post_dark_residual_by_phase") or {}),
                 live.get("post_dark_residual_total"),
             ))
+            if return_device_on:
+                dev_on_samples.append((t_cur, _active_non_light_device_ids(model, cur_states)))
         t_cur += step_s
 
+    if return_device_on:
+        return samples, dev_on_samples
     return samples

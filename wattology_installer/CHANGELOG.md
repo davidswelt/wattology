@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.17
+
+- **Home Assistant Energy Dashboard integration**:
+  - Automatically reads HA Energy Dashboard `solar` and `battery` power sensors to exclude them from whole-house meter dominance and metered-consumer discovery (even when renamed), and pre-fills configured `grid` power sensors as a fallback during setup/reconfigure.
+  - Added opt-in export in **Settings** to append Wattology's room & baseline cumulative energy (`kWh`) sensors to HA's Energy Dashboard (`device_consumption`) without altering existing entries.
+- **Adaptive sensor-rate timing & improved dark-load clustering**:
+  - Adapts transition timing to the meter's reporting cadence (improving accuracy on slower 1-minute meters) and enhances unmetered-appliance plateau clustering.
+- **Phase-only setup locking**:
+  - Confirming a phase-only / circuit-only setup (blank `total_sensor` + explicit phases/circuits) now locks `total_sensor` to `virtual:sum_of_phases` instead of `"auto"` so later **Learn Loads** runs never re-detect or hijack `total_sensor`.
+- **License**: Relicensed under **Apache License 2.0**.
+
 ## 0.1.16
 
 - **Wattology Installer app deprecated (final installer release):**

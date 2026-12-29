@@ -50,6 +50,7 @@ from .core.audit import (
 from .core.backends import FitConfig, PowerEstimator
 from .core.dark_loads import (
     MIN_DARK_LOAD_WATTS,
+    _active_non_light_device_ids,
     build_residual_samples_from_history,
     detect_unidentified_loads,
     format_phase_labels,
@@ -130,6 +131,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Live dark-load matching state, 65-minute residual ring buffer, and live capture
         self._active_dark_ids: set[str] = set()
         self._residual_history: deque[tuple[float, dict[str, float], float | None]] = deque(maxlen=1200)
+        self._device_on_history: deque[tuple[float, frozenset[str]]] = deque(maxlen=1200)
         self._dismissed_hypotheses: dict[str, float] = {}
         self._rejected_dark_loads: dict[str, tuple[float, list[str]]] = {}
         self._dark_capture_baseline: tuple[float, dict[str, float], float | None] | None = None
@@ -1347,11 +1349,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         end_dt = dt.datetime.now(dt.timezone.utc)
         start_dt = end_dt - dt.timedelta(minutes=max(5.0, float(lookback_minutes)))
 
-        def _seed_sync() -> list[tuple[float, dict[str, float], float | None]]:
+        def _seed_sync() -> tuple[list[tuple[float, dict[str, float], float | None]], list[tuple[float, frozenset[str]]]]:
             ha = NativeHAInterface(self.hass, snapshot, history_fn=self._history_fn)
             hist = ha.get_history(tracked, start_dt, end_dt)
             if not hist:
-                return []
+                return [], []
             return build_residual_samples_from_history(
                 model_snap,
                 hist,
@@ -1360,10 +1362,11 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 step_s=15.0,
                 device_overrides=overrides,
                 dark_loads=dark_loads,
+                return_device_on=True,
             )
 
         try:
-            seeded = await self._async_run_recorder_job(_seed_sync)
+            seeded, seeded_devs = await self._async_run_recorder_job(_seed_sync)
         except Exception as exc:
             _LOGGER.debug("Skipping startup dark-load residual backfill: %s", exc)
             return 0
@@ -1373,6 +1376,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Prepend historical samples strictly older than any live samples already collected
         earliest_live = self._residual_history[0][0] if self._residual_history else float("inf")
         prefix = [s for s in seeded if s[0] < earliest_live]
+        dev_prefix = [d for d in seeded_devs if d[0] < earliest_live]
         if prefix:
             combined = prefix + list(self._residual_history)
             cutoff = time.time() - 3900.0
@@ -1380,6 +1384,12 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 (s for s in combined if s[0] >= cutoff),
                 maxlen=1200,
             )
+            if dev_prefix:
+                comb_devs = dev_prefix + list(self._device_on_history)
+                self._device_on_history = deque(
+                    (d for d in comb_devs if d[0] >= cutoff),
+                    maxlen=1200,
+                )
             self._live_rooms_cache = None
             self._dispatch_live_update()
         return len(prefix)
@@ -1511,21 +1521,31 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 should_append = False
         if should_append:
             self._residual_history.append((cur_ts, post_bp, post_tot))
+            self._device_on_history.append((cur_ts, _active_non_light_device_ids(self.model, states_by_id)))
             cutoff = cur_ts - 3900.0
             while self._residual_history and self._residual_history[0][0] < cutoff:
                 self._residual_history.popleft()
+            while self._device_on_history and self._device_on_history[0][0] < cutoff:
+                self._device_on_history.popleft()
 
         # Prune expired dismissals and compute hypothesized dark loads in the last hour
         active_dismissed = {k for k, exp in list(self._dismissed_hypotheses.items()) if exp > cur_ts}
         if len(active_dismissed) != len(self._dismissed_hypotheses):
             self._dismissed_hypotheses = {k: self._dismissed_hypotheses[k] for k in active_dismissed}
         non_rejected_dark = [d for d in dark_loads if d["id"] not in active_rejected_ids]
+        dev_names = {
+            eid: str((st.get("attributes") or {}).get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ").title())
+            for eid, st in states_by_id.items()
+            if not eid.startswith("light.")
+        }
         live["hypothesized_dark_loads"] = detect_unidentified_loads(
             list(self._residual_history),
             now_ts=cur_ts,
             min_watts=MIN_DARK_LOAD_WATTS,
             dismissed_sigs=active_dismissed,
             configured_dark_loads=non_rejected_dark,
+            device_on_history=list(self._device_on_history),
+            device_names=dev_names,
         )
         self._live_rooms_cache = live
         return self._live_rooms_cache

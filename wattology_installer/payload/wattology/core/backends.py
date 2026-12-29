@@ -117,6 +117,10 @@ class HAInterface(ABC):
         """Return `{entity_id: integration_platform}` (e.g. `'powercalc'`, `'emporia_vue'`) from entity registry."""
         return {}
 
+    def get_energy_hints(self) -> dict[str, list[str]]:
+        """Return HA Energy Dashboard power-sensor hints (`grid_power`, `solar_power`, `battery_power`)."""
+        return {}
+
     @abstractmethod
     def get_history(
         self,
@@ -366,6 +370,15 @@ class PowerEstimator:
         ph_arg = cfg.phase_sensors.strip()
         manual_circuits = dict(cfg.circuit_sensors) if isinstance(cfg.circuit_sensors, dict) else None
         has_manual_circuits = bool(manual_circuits)
+        energy_hints = self.ha.get_energy_hints() or {}
+        solar_battery_excl = {
+            str(e)
+            for e in (
+                *(energy_hints.get("solar_power") or ()),
+                *(energy_hints.get("battery_power") or ()),
+            )
+            if e
+        }
 
         if has_manual_circuits:
             # Explicit manual per-circuit or hybrid configuration (with per-circuit parent phases)
@@ -401,6 +414,7 @@ class PowerEstimator:
                 history_by_entity=prefetched_history,
                 device_map=device_map,
                 platform_map=platform_map,
+                exclude_generation=solar_battery_excl or None,
             )
             total_sensor = topo["total_sensor"] if tot_arg.lower() == "auto" else tot_arg
             if ph_arg.lower() == "auto":
@@ -471,6 +485,7 @@ class PowerEstimator:
                 states,
                 total_sensor,
                 phase_sensors + parent_phase_sensors,
+                exclude_sensors=solar_battery_excl or None,
                 device_map=device_map,
                 platform_map=platform_map,
             )
