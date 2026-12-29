@@ -83,6 +83,8 @@ _KEEP_STATE_ATTRS = frozenset({
     "supported_color_modes",
     "brightness",
     "wattology_role",
+    "integration",
+    "calculation_mode",
 })
 
 _KEEP_HISTORY_ATTRS = frozenset({
@@ -131,6 +133,7 @@ class RecordingHAInterface(HAInterface):
         self.recorded_area_map: dict[str, str] = {}
         self.recorded_device_map: dict[str, str] = {}
         self.recorded_entity_category_map: dict[str, str] = {}
+        self.recorded_platform_map: dict[str, str] = {}
         self.recorded_linked_groups: list[list[str]] = []
         self.recorded_history: dict[str, list[dict[str, Any]]] = {}
         self.recorded_config: dict[str, Any] = {}
@@ -155,6 +158,11 @@ class RecordingHAInterface(HAInterface):
         cmap = self._inner.get_entity_category_map()
         self.recorded_entity_category_map = {str(k): str(v) for k, v in cmap.items()}
         return cmap
+
+    def get_platform_map(self) -> dict[str, str]:
+        pmap = self._inner.get_platform_map()
+        self.recorded_platform_map = {str(k): str(v) for k, v in pmap.items()}
+        return pmap
 
     def get_config(self) -> dict[str, Any]:
         cfg = self._inner.get_config()
@@ -298,6 +306,9 @@ class RecordingHAInterface(HAInterface):
             "entity_category_map": {
                 k: v for k, v in self.recorded_entity_category_map.items() if k in relevant_eids
             },
+            "platform_map": {
+                k: v for k, v in self.recorded_platform_map.items() if k in relevant_eids
+            },
             "linked_groups": copy.deepcopy(self.recorded_linked_groups),
             "history": copy.deepcopy(self.recorded_history),
         }
@@ -424,6 +435,9 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
     anon_entity_category_map = {
         _map_eid(k): str(v) for k, v in (bundle.get("entity_category_map") or {}).items()
     }
+    anon_platform_map = {
+        _map_eid(k): str(v) for k, v in (bundle.get("platform_map") or {}).items()
+    }
     anon_linked = [[_map_eid(m) for m in g] for g in (bundle.get("linked_groups") or [])]
     anon_history: dict[str, list[dict[str, Any]]] = {}
     for k, rows in (bundle.get("history") or {}).items():
@@ -535,6 +549,7 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
         "area_map": anon_area_map,
         "device_map": anon_device_map,
         "entity_category_map": anon_entity_category_map,
+        "platform_map": anon_platform_map,
         "linked_groups": anon_linked,
         "history": anon_history,
     }
@@ -582,6 +597,7 @@ class ReplayHAInterface(HAInterface):
         self._area_map = dict(bundle.get("area_map") or {})
         self._device_map = dict(bundle.get("device_map") or {})
         self._entity_category_map = dict(bundle.get("entity_category_map") or {})
+        self._platform_map = dict(bundle.get("platform_map") or {})
         self._linked_groups = [list(g) for g in (bundle.get("linked_groups") or [])]
         self._history = dict(bundle.get("history") or {})
         self._ha_config = dict(bundle.get("ha_config") or {})
@@ -617,6 +633,9 @@ class ReplayHAInterface(HAInterface):
 
     def get_entity_category_map(self) -> dict[str, str]:
         return dict(self._entity_category_map)
+
+    def get_platform_map(self) -> dict[str, str]:
+        return dict(self._platform_map)
 
     def get_config(self) -> dict[str, Any]:
         return dict(self._ha_config)

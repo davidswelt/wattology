@@ -1,12 +1,14 @@
 # Wattology
 
-Passive whole-house power disaggregation, room-level power estimation, and energy auditing for Home Assistant—installable as a **zero-config HACS custom integration** or runnable directly from the **terminal CLI**.
+Passive whole-house power disaggregation, room-level power estimation, and energy auditing for Home Assistant—installable as a **zero-config Home Assistant Marketplace / HACS custom integration** or runnable directly from the **terminal CLI**.
 
-## HACS / Home Assistant Installation (Zero-Config)
+## Marketplace / HACS Installation (Zero-Config)
 
-1. In Home Assistant, open **HACS → Integrations → ⋮ → Custom repositories**, add this repository URL as an **Integration**, and click **Download**.
+1. In Home Assistant, open **Marketplace** *(or **HACS → Integrations**)* → **⋮ → Custom repositories**, add `https://github.com/davidswelt/wattology` as an **Integration**, and click **Download**.
 2. Restart Home Assistant.
-3. Go to **Settings → Devices & Services → Add Integration → Wattology** and click **Submit**.
+3. Go to **Settings → Devices & Services → Add Integration → Wattology**, confirm your detected meter topology, and click **Submit**.
+
+*(Upgrading from the deprecated **Wattology Installer** app? Simply uninstall the Installer app first — your Wattology config and learned model remain intact — then add this repository in Marketplace / HACS above.)*
 
 **Requirements:** Home Assistant `2025.1.0` or newer with the built-in `recorder` integration enabled and at least one whole-house or per-phase/per-circuit power meter (`W` or `kW`).
 

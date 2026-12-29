@@ -1,7 +1,8 @@
 name: Wattology Installer
-version: "0.1.15"
+version: "0.1.16"
 slug: wattology_installer
-description: Installs and updates the Wattology custom integration in Home Assistant.
+stage: deprecated
+description: "DEPRECATED: Install and update Wattology directly via Home Assistant Marketplace / HACS instead."
 url: https://github.com/davidswelt/wattology
 arch:
   - aarch64

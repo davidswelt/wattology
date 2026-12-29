@@ -88,6 +88,25 @@ else
     fi
 fi
 
+# Notify existing Installer app users to migrate to Home Assistant Marketplace / HACS.
+bashio::log.warning "Wattology Installer is deprecated and will not receive updates after v${NEW_VERSION}. Please switch to Home Assistant Marketplace / HACS (https://github.com/davidswelt/wattology)."
+if [ -n "${SUPERVISOR_TOKEN:-}" ]; then
+    DEP_MSG="The **Wattology Installer** app is deprecated and will not receive updates after **v${NEW_VERSION}**. Wattology can now be installed and updated directly through **Home Assistant Marketplace / HACS**:
+
+1. **Uninstall** the **Wattology Installer** app (your Wattology integration, settings, and learned model will stay completely intact).
+2. In **Marketplace / HACS → ⋮ → Custom repositories**, add \`https://github.com/davidswelt/wattology\` as an **Integration**, then click **Download** when future updates are released."
+
+    DEP_PAYLOAD="$(jq -nc --arg title "Wattology Installer Deprecated — Switch to Marketplace / HACS" --arg msg "${DEP_MSG}" \
+        '{notification_id: "wattology_installer_deprecated", title: $title, message: $msg}')"
+
+    curl -fsS --connect-timeout 5 --max-time 15 -X POST \
+        -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+        -H "Content-Type: application/json" \
+        -d "${DEP_PAYLOAD}" \
+        "http://supervisor/core/api/services/persistent_notification/create" >/dev/null || \
+        bashio::log.warning "Could not create deprecation notification (non-fatal)."
+fi
+
 # Stay alive idly (~1 MB RAM) so future 1-click Updates in Home Assistant
 # automatically start the new container and install the updated payload.
 SLEEP_PID=""

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.16
+
+- **Wattology Installer app deprecated (final installer release):**
+  - Marked the Wattology Installer add-on as `stage: deprecated` and added a Home Assistant notification guiding existing users to switch to **Home Assistant Marketplace / HACS** (`https://github.com/davidswelt/wattology`). Uninstalling the Installer app preserves your Wattology integration, settings, and learned model.
+- **Exclude virtual, forecast & statistical power sensors from discovery and pickers:**
+  - Automatically excludes synthetic power estimators (**Powercalc**, **WattSplit**, and Wattology's own sensors including per-channel residuals), solar forecast integrations (**Forecast.Solar**, **Solcast**, **Open-Meteo Solar**), rolling **Statistics** / **Filter** helpers, and non-sum `min_max` sensors from meter topology detection, metered-consumer auto-discovery, and the setup/Settings meter pickers.
+  - Excludes `group` and `min_max` helper sensors from auto-discovered metered consumers to prevent double-counting grouped smart plugs (while still allowing a `sum` group as a whole-house total meter).
+  - Preserves entity registry `platform_map` and non-PII `integration` / `calculation_mode` attributes in anonymized Replay debug snapshots.
+- **CI:** Updated GitHub Actions workflows (`hassfest`, `hacs/action`, unit tests) to native Node.js 24 (`actions/checkout@v7`, `actions/setup-python@v7`).
+
 ## 0.1.15
 
 - **Multiple wattages per Unmetered Appliance**:

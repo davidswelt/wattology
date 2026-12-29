@@ -47,6 +47,7 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
     area_map: dict[str, str] = {}
     device_map: dict[str, str] = {}
     entity_category_map: dict[str, str] = {}
+    platform_map: dict[str, str] = {}
     try:
         from homeassistant.helpers import area_registry as ar
         from homeassistant.helpers import device_registry as dr
@@ -60,6 +61,11 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
             eid = entry.entity_id
             if entry.device_id:
                 device_map[eid] = str(entry.device_id)
+            plat = getattr(entry, "platform", None)
+            if plat:
+                plat_str = str(plat).strip().lower()
+                if plat_str:
+                    platform_map[eid] = plat_str
             ent_cat = getattr(entry, "entity_category", None)
             if ent_cat is not None:
                 cat_str = str(getattr(ent_cat, "value", ent_cat)).strip().lower()
@@ -96,6 +102,7 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
         "area_map": area_map,
         "device_map": device_map,
         "entity_category_map": entity_category_map,
+        "platform_map": platform_map,
         "ha_config": ha_config,
     }
 
@@ -253,6 +260,9 @@ class NativeHAInterface(HAInterface):
 
     def get_entity_category_map(self) -> dict[str, str]:
         return dict(self._snapshot.get("entity_category_map") or {})
+
+    def get_platform_map(self) -> dict[str, str]:
+        return dict(self._snapshot.get("platform_map") or {})
 
     def get_config(self) -> dict[str, Any]:
         return dict(self._snapshot.get("ha_config") or {})

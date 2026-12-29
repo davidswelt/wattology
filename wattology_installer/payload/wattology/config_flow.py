@@ -38,6 +38,7 @@ from .core.topology import (
     discover_power_meter_topology,
     extract_circuit_phase_map,
     filter_metered_consumers_from_history,
+    is_virtual_power_sensor,
     select_topology_probe_devices,
 )
 from .ha_native import NativeHAInterface, snapshot_ha_context
@@ -264,7 +265,10 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
     snap = snapshot_ha_context(hass)
     states = snap["states"]
     device_map = snap["device_map"]
-    candidate_power_ids = discover_metered_power_sensors(states, "", [])
+    platform_map = snap.get("platform_map") or {}
+    candidate_power_ids = discover_metered_power_sensors(
+        states, "", [], platform_map=platform_map
+    )
     probe_dev_ids = (
         select_topology_probe_devices(states, snap.get("entity_category_map"))
         if len(candidate_power_ids) >= 2
@@ -286,6 +290,7 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
             states,
             history_by_entity=hist or None,
             device_map=device_map,
+            platform_map=platform_map,
         )
         # Also compute physics-filtered metered consumer devices from the same 48h history
         # so the setup confirmation screen shows the exact consumers Wattology will track.
@@ -296,7 +301,7 @@ async def _async_detect_topology_with_history(hass: Any) -> dict[str, Any]:
             circ_list = [str(c) for c in (topo.get("monitored_circuits") or []) if c]
             excl_phases = list(dict.fromkeys(ph_list + parent_list + circ_list))
             raw_metered = discover_metered_power_sensors(
-                states, tot_s, excl_phases, device_map=device_map
+                states, tot_s, excl_phases, device_map=device_map, platform_map=platform_map
             )
             if raw_metered and hist:
                 states_by_id = {str(s.get("entity_id") or ""): s for s in states if s.get("entity_id")}
@@ -334,13 +339,15 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._detected_setup: dict[str, Any] | None = None
 
     def _own_wattology_sensor_ids(self) -> list[str]:
-        """Return Wattology's own output sensor IDs so users cannot pick them as meters."""
+        """Return Wattology's own and virtual Powercalc sensor IDs so users cannot pick them as meters."""
         own_ids: list[str] = []
         if self.hass is not None and getattr(self.hass, "states", None) is not None:
-            for st in self.hass.states.async_all():
-                eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
-                attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
-                if eid.startswith("sensor.") and (attrs or {}).get("wattology_role"):
+            snap = snapshot_ha_context(self.hass)
+            platform_map = snap.get("platform_map") or {}
+            for st in snap.get("states") or []:
+                eid = str(st.get("entity_id") or "")
+                attrs = st.get("attributes") or {}
+                if eid.startswith("sensor.") and is_virtual_power_sensor(eid, attrs, platform_map):
                     own_ids.append(eid)
         return own_ids
 
@@ -367,7 +374,11 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 snap = snapshot_ha_context(self.hass)
                 excl = list(dict.fromkeys(det_phases + list(det_circuits.keys())))
                 det_metered = discover_metered_power_sensors(
-                    snap["states"], raw_tot, excl, device_map=snap["device_map"]
+                    snap["states"],
+                    raw_tot,
+                    excl,
+                    device_map=snap["device_map"],
+                    platform_map=snap.get("platform_map"),
                 )
             lines = [
                 f"{topo['topology']} — {topo['description']} ({raw_tot or 'auto'})",
