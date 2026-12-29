@@ -504,7 +504,13 @@ def async_register_websocket_commands(hass: Any) -> None:
             if str(c).strip() and not str(c).strip().startswith("virtual:") and str(c).strip() not in phase_set
         }
         merged = dict(existing)
-        clean_total = str(msg.get("total_sensor") or "auto").strip() or "auto"
+        raw_total = str(msg.get("total_sensor") or "").strip()
+        if raw_total and raw_total.lower() != "auto":
+            clean_total = raw_total
+        elif clean_phases or clean_circuits:
+            clean_total = "virtual:sum_of_phases"
+        else:
+            clean_total = "auto"
         merged[CONF_TOTAL_SENSOR] = clean_total
         merged[CONF_PHASE_SENSORS] = clean_phases
         merged[CONF_CIRCUIT_SENSORS] = clean_circuits

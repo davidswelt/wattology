@@ -492,12 +492,21 @@ class WattologyConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             excl_set.add(chosen_total)
         chosen_metered = [m for m in chosen_metered if m not in excl_set]
 
+        keep_circuits = bool(det_circuits and chosen_total == det_total and chosen_phases == det_phases)
         options: dict[str, Any] = {}
         if det_found or chosen_total or chosen_phases or chosen_metered:
-            options[CONF_TOTAL_SENSOR] = chosen_total or "auto"
+            if chosen_total:
+                options[CONF_TOTAL_SENSOR] = chosen_total
+            elif chosen_phases or keep_circuits:
+                # Phase-only / circuit-only setup with no separate whole-house meter:
+                # lock to virtual:sum_of_phases so later "Learn Loads" runs never
+                # re-detect or override total_sensor.
+                options[CONF_TOTAL_SENSOR] = "virtual:sum_of_phases"
+            else:
+                options[CONF_TOTAL_SENSOR] = "auto"
             options[CONF_PHASE_SENSORS] = chosen_phases
             options[CONF_METERED_SENSORS] = chosen_metered
-            if det_circuits and chosen_total == det_total and chosen_phases == det_phases:
+            if keep_circuits:
                 options[CONF_CIRCUIT_SENSORS] = det_circuits
         return options
 

@@ -1794,7 +1794,7 @@ class TestHAComponent(unittest.TestCase):
                 CONF_KWH_RATE: 0.25,
             }))
             self.assertEqual(res["type"], "abort")
-            self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
+            self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "virtual:sum_of_phases")
             self.assertEqual(entry.options[CONF_METERED_SENSORS], [])
             self.assertEqual(entry.options.get(CONF_CIRCUIT_SENSORS), {"sensor.circuit_hvac": ["sensor.phase_a"]})
             self.assertEqual(entry.options[CONF_DEVICE_OVERRIDES]["light.ok"], 25.0)
@@ -3523,6 +3523,93 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(res2["added"], [])
         self.assertEqual(len(res2["already_present"]), 3)
         self.assertEqual(mgr.update_calls, 1)
+
+    def test_phase_only_setup_locks_virtual_total_and_skips_redetection(self) -> None:
+        """Confirming a phase-only setup (blank total_sensor + explicit phases) in setup or
+        Settings locks CONF_TOTAL_SENSOR to virtual:sum_of_phases so later Learn Loads runs
+        never re-run topology discovery or hijack total_sensor."""
+        from unittest.mock import AsyncMock, patch
+
+        _install_ha_stubs()
+        import custom_components.wattology.config_flow as cf_mod
+        import custom_components.wattology.websocket_api as ws_mod
+        from custom_components.wattology.const import CONF_PHASE_SENSORS, CONF_TOTAL_SENSOR, DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        # 1. Initial ConfigFlow confirmation with virtual:sum_of_phases (blank total_sensor)
+        hass = _FakeHass([
+            {"entity_id": "sensor.leg_a", "state": "400", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.leg_b", "state": "350", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ])
+        mock_vtot = AsyncMock(return_value={
+            "topology": "2-phase",
+            "total_sensor": "virtual:sum_of_phases",
+            "phase_sensors": ["sensor.leg_a", "sensor.leg_b"],
+            "description": "2-phase split-phase meter (no total)",
+            "_detected_metered": [],
+        })
+        flow = cf_mod.WattologyConfigFlow()
+        flow.hass = hass
+        with patch.object(cf_mod, "_async_detect_topology_with_history", mock_vtot):
+            asyncio.run(flow.async_step_user(None))
+            created = asyncio.run(flow.async_step_user({
+                CONF_TOTAL_SENSOR: "",
+                CONF_PHASE_SENSORS: ["sensor.leg_a", "sensor.leg_b"],
+            }))
+        self.assertEqual(created["options"][CONF_TOTAL_SENSOR], "virtual:sum_of_phases")
+        self.assertEqual(created["options"][CONF_PHASE_SENSORS], ["sensor.leg_a", "sensor.leg_b"])
+
+        # Coordinator build_fit_config passes explicit virtual:sum_of_phases (not "auto")
+        entry = types.SimpleNamespace(entry_id="vtot_lock_1", data={}, options=dict(created["options"]))
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        cfg = coord.build_fit_config()
+        self.assertEqual(cfg.total_sensor, "virtual:sum_of_phases")
+        self.assertEqual(cfg.phase_sensors, "sensor.leg_a,sensor.leg_b")
+
+        # 2. ws_save_topology with blank/"auto" total + explicit phases also locks virtual:sum_of_phases
+        handlers: dict[str, Any] = {}
+        ws_stub = types.ModuleType("homeassistant.components.websocket_api")
+        ws_stub.websocket_command = lambda _schema: (lambda fn: fn)
+        ws_stub.require_admin = lambda fn: fn
+        ws_stub.async_response = lambda fn: fn
+        ws_stub.async_register_command = lambda _h, fn: handlers.__setitem__(fn.__name__, fn)
+        prev_ws = sys.modules.get("homeassistant.components.websocket_api")
+        sys.modules["homeassistant.components.websocket_api"] = ws_stub
+
+        class _FakeConn:
+            def send_result(self, _id: int, _payload: dict[str, Any]) -> None:
+                pass
+            def send_error(self, _id: int, code: str, msg: str) -> None:
+                raise AssertionError(f"Unexpected WS error {code}: {msg}")
+
+        try:
+            hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+            hass.data[DOMAIN] = {entry.entry_id: coord}
+            coord.create_background_task = lambda coro, _name="": coro.close()  # type: ignore[method-assign]
+            ws_mod.async_register_websocket_commands(hass)
+            entry.options[CONF_TOTAL_SENSOR] = "sensor.old_tot"
+            asyncio.run(handlers["ws_save_topology"](hass, _FakeConn(), {
+                "id": 1,
+                "total_sensor": "",
+                "phase_sensors": ["sensor.leg_a", "sensor.leg_b"],
+                "circuit_sensors": {},
+                "domains": ["light"],
+            }))
+            self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "virtual:sum_of_phases")
+            # Clearing BOTH total and phases still returns to true "auto"
+            asyncio.run(handlers["ws_save_topology"](hass, _FakeConn(), {
+                "id": 2,
+                "total_sensor": "",
+                "phase_sensors": [],
+                "circuit_sensors": {},
+                "domains": ["light"],
+            }))
+            self.assertEqual(entry.options[CONF_TOTAL_SENSOR], "auto")
+        finally:
+            if prev_ws is None:
+                sys.modules.pop("homeassistant.components.websocket_api", None)
+            else:
+                sys.modules["homeassistant.components.websocket_api"] = prev_ws
 
 
 if __name__ == "__main__":
