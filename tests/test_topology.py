@@ -1179,12 +1179,57 @@ class TestPowerTopology(unittest.TestCase):
                 "state": "300",
                 "attributes": {"device_class": "power", "unit_of_measurement": "W"},
             },
+            # WattSplit virtual appliance power sensor
+            {
+                "entity_id": "sensor.espresso_estimated",
+                "state": "1100",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            # Renamed Forecast.Solar & Solcast sensors
+            {
+                "entity_id": "sensor.power_now",
+                "state": "3500",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            {
+                "entity_id": "sensor.roof_estimate",
+                "state": "3200",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            # Statistics / Filter rolling wrappers & sensor group of smart plugs
+            {
+                "entity_id": "sensor.house_smoothed",
+                "state": "1180",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            {
+                "entity_id": "sensor.house_5min_mean",
+                "state": "1190",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            {
+                "entity_id": "sensor.all_plugs_sum",
+                "state": "450",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W"},
+            },
+            {
+                "entity_id": "sensor.max_plug_w",
+                "state": "200",
+                "attributes": {"device_class": "power", "unit_of_measurement": "W", "type": "max"},
+            },
         ]
         platform_map = {
             "sensor.vue_mains": "emporia_vue",
             "sensor.fridge_plug_power": "tplink",
             "sensor.all_lights_power": "powercalc",
             "sensor.my_custom_wattology_name": "wattology",
+            "sensor.espresso_estimated": "wattsplit",
+            "sensor.power_now": "solcast_solar",
+            "sensor.roof_estimate": "forecast_solar",
+            "sensor.house_smoothed": "filter",
+            "sensor.house_5min_mean": "statistics",
+            "sensor.all_plugs_sum": "group",
+            "sensor.max_plug_w": "min_max",
         }
         # Metered discovery keeps only real physical sub-meters
         metered = pnf.discover_metered_power_sensors(
@@ -1192,7 +1237,7 @@ class TestPowerTopology(unittest.TestCase):
         )
         self.assertEqual(metered, ["sensor.fridge_plug_power"])
 
-        # Topology detection ignores the huge 2400 W Powercalc group sensor and picks vue_mains
+        # Topology detection ignores virtual/forecast/stats sensors and picks vue_mains
         topo = pnf.discover_power_meter_topology(states, platform_map=platform_map)
         self.assertEqual(topo["total_sensor"], "sensor.vue_mains")
 

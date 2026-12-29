@@ -1634,7 +1634,18 @@ def filter_metered_consumers_from_history(
     return kept, dropped
 
 
-VIRTUAL_POWER_PLATFORMS = frozenset({"powercalc", "wattology"})
+VIRTUAL_POWER_PLATFORMS = frozenset({
+    "powercalc",
+    "wattology",
+    "wattsplit",
+    "forecast_solar",
+    "solcast_solar",
+    "open_meteo_solar_forecast",
+    "statistics",
+    "filter",
+})
+
+AGGREGATE_HELPER_PLATFORMS = frozenset({"group", "min_max"})
 
 
 def is_virtual_power_sensor(
@@ -1642,11 +1653,11 @@ def is_virtual_power_sensor(
     attributes: dict[str, Any] | None = None,
     platform_map: dict[str, str] | None = None,
 ) -> bool:
-    """Return True for synthetic/virtual power estimators (Powercalc, Wattology).
+    """Return True for synthetic/virtual, forecast, or statistical power sensors.
 
-    Virtual power sensors compute estimated watts from device states rather than
-    physically metering electricity, so including them as meters or metered
-    consumers would distort topology detection and double-count loads.
+    Excludes Powercalc, Wattology, WattSplit, solar forecast integrations
+    (Forecast.Solar, Solcast, Open-Meteo Solar), and rolling Statistics / Filter
+    helpers so they never distort topology detection or double-count loads.
     """
     eid = str(entity_id or "")
     attrs = attributes if isinstance(attributes, dict) else {}
@@ -1657,6 +1668,10 @@ def is_virtual_power_sensor(
     plat = str((platform_map or {}).get(eid) or "").strip().lower()
     if plat in VIRTUAL_POWER_PLATFORMS:
         return True
+    if plat == "min_max":
+        mm_type = str(attrs.get("type") or "").strip().lower()
+        if mm_type and mm_type != "sum":
+            return True
     if str(attrs.get("integration") or "").strip().lower() in VIRTUAL_POWER_PLATFORMS:
         return True
     if attrs.get("calculation_mode") is not None:
@@ -1679,8 +1694,10 @@ def discover_metered_power_sensors(
       - any sibling power sensors sharing the same HA `device_id` as the main
         meter (language-independent exclusion of P1/DSMR peak demand, rolling
         average demand, export/return stats, etc.),
-      - unavailable/unknown sensors and virtual/estimated power sensors
-        (Powercalc and Wattology's own sensors),
+      - unavailable/unknown sensors and virtual/forecast/statistical power sensors
+        (Powercalc, Wattology, WattSplit, solar forecasts, Statistics/Filter),
+      - `group` / `min_max` sensor-group helpers when discovering metered consumers
+        (to avoid double-counting grouped smart plugs),
       - known English non-instantaneous demand/peak statistic names as fallback
         when `device_map` is absent.
     """
@@ -1701,6 +1718,10 @@ def discover_metered_power_sensors(
         attrs = st.get("attributes") or {}
         if is_virtual_power_sensor(eid, attrs, platform_map):
             continue
+        if total_sensor:
+            plat = str((platform_map or {}).get(eid) or "").strip().lower()
+            if plat in AGGREGATE_HELPER_PLATFORMS:
+                continue
         if str(st.get("state", "")).lower() in ("unavailable", "unknown", ""):
             continue
         fname = str(attrs.get("friendly_name") or "")
