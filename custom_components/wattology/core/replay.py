@@ -101,9 +101,51 @@ _KEEP_HA_CONFIG_KEYS = frozenset({
 })
 
 
+def _json_safe_value(val: Any) -> Any:
+    """Recursively convert HA runtime types (set, frozenset, tuple, StrEnum, datetime) into JSON-safe values."""
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        return str(val)
+    if isinstance(val, (set, frozenset)):
+        items = [_json_safe_value(x) for x in val]
+        try:
+            return sorted(items, key=lambda x: str(x))
+        except Exception:
+            return items
+    if isinstance(val, (list, tuple)):
+        return [_json_safe_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _json_safe_value(v) for k, v in val.items()}
+    if isinstance(val, (dt.datetime, dt.date)):
+        return val.isoformat()
+    item_fn = getattr(val, "item", None)
+    if callable(item_fn):
+        try:
+            return item_fn()
+        except Exception:
+            pass
+    return str(val)
+
+
+def _json_default(obj: Any) -> Any:
+    """Fallback `json.dumps(default=...)` handler so export never fails on HA runtime objects."""
+    if isinstance(obj, (set, frozenset)):
+        return sorted((_json_safe_value(x) for x in obj), key=lambda x: str(x))
+    if isinstance(obj, (dt.datetime, dt.date)):
+        return obj.isoformat()
+    item_fn = getattr(obj, "item", None)
+    if callable(item_fn):
+        try:
+            return item_fn()
+        except Exception:
+            pass
+    return str(obj)
+
+
 def _trim_state(st: dict[str, Any]) -> dict[str, Any]:
     attrs = st.get("attributes") or {}
-    kept_attrs = {k: copy.deepcopy(v) for k, v in attrs.items() if k in _KEEP_STATE_ATTRS}
+    kept_attrs = {k: _json_safe_value(v) for k, v in attrs.items() if k in _KEEP_STATE_ATTRS}
     return {
         "entity_id": str(st.get("entity_id") or ""),
         "state": str(st.get("state") or ""),
@@ -394,7 +436,7 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
         attrs = st.get("attributes") or {}
         for gk in ("entity_id", "group_entities"):
             members = attrs.get(gk)
-            if isinstance(members, list):
+            if isinstance(members, (list, tuple, set, frozenset)):
                 all_eids.update(str(m) for m in members if isinstance(m, str))
     all_eids.update(str(k) for k in (bundle.get("history") or {}).keys())
     all_eids.update(str(k) for k in (bundle.get("area_map") or {}).keys())
@@ -419,10 +461,10 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                 dom = new_eid.split(".", 1)[0].replace("_", " ").title()
                 num = new_eid.split("_")[-1]
                 new_attrs[k] = f"{dom} {num}"
-            elif k in ("entity_id", "group_entities") and isinstance(v, list):
+            elif k in ("entity_id", "group_entities") and isinstance(v, (list, tuple, set, frozenset)):
                 new_attrs[k] = [_map_eid(m) for m in v if isinstance(m, str)]
             elif k in _KEEP_STATE_ATTRS:
-                new_attrs[k] = copy.deepcopy(v)
+                new_attrs[k] = _json_safe_value(v)
         anon_states.append({
             "entity_id": new_eid,
             "state": _sanitize_state_value(st.get("state")),
@@ -562,7 +604,12 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_replay_bundle_gzip(bundle: dict[str, Any]) -> bytes:
     """Serialize a replay bundle dict to compact gzipped UTF-8 JSON bytes."""
-    raw = json.dumps(bundle, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = json.dumps(
+        bundle,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=_json_default,
+    ).encode("utf-8")
     return gzip.compress(raw, compresslevel=6)
 
 
@@ -573,7 +620,10 @@ def save_replay_bundle(bundle: dict[str, Any], path: str | Path) -> Path:
     if str(p).lower().endswith(".gz"):
         p.write_bytes(serialize_replay_bundle_gzip(bundle))
     else:
-        p.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        p.write_text(
+            json.dumps(bundle, indent=2, default=_json_default),
+            encoding="utf-8",
+        )
     return p
 
 

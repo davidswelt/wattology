@@ -227,6 +227,61 @@ class TestReplayBundle(unittest.TestCase):
         for w_o, w_r in zip(orig_watts, replay_watts):
             self.assertAlmostEqual(w_r, w_o, delta=0.5)
 
+    def test_replay_serializes_ha_set_color_modes_and_anonymizes_tuple_group_members(self) -> None:
+        """Regression: HA lights expose `supported_color_modes` as a Python `set` and HA
+        groups expose `entity_id` as a `tuple`; export must serialize cleanly and anonymize both."""
+        from custom_components.wattology.core.replay import serialize_replay_bundle_gzip
+
+        raw_bundle = {
+            "schema_version": 2,
+            "anonymized": False,
+            "recorded_at": "2026-12-29T16:00:00+00:00",
+            "now": "2026-12-29T16:00:00+00:00",
+            "fit_config": {"total_sensor": "sensor.vue_utility_connect_power_minute_average"},
+            "ha_config": {"currency": "USD"},
+            "states": [
+                {
+                    "entity_id": "light.alice_dimmer",
+                    "state": "on",
+                    "last_changed": "2026-12-29T15:55:00+00:00",
+                    "attributes": {
+                        "friendly_name": "Alice Dimmer",
+                        "supported_color_modes": {"brightness", "color_temp"},
+                        "brightness": 180,
+                    },
+                },
+                {
+                    "entity_id": "light.alice_group",
+                    "state": "on",
+                    "last_changed": "2026-12-29T15:55:00+00:00",
+                    "attributes": {
+                        "friendly_name": "Alice Group",
+                        "entity_id": ("light.alice_dimmer", "light.bob_secret_bulb"),
+                        "supported_color_modes": frozenset({"hs"}),
+                    },
+                },
+            ],
+            "area_map": {},
+            "device_map": {},
+            "entity_category_map": {},
+            "platform_map": {},
+            "linked_groups": [],
+            "history": {},
+        }
+
+        anon = anonymize_recording(raw_bundle)
+        gz = serialize_replay_bundle_gzip(anon)
+        self.assertGreater(len(gz), 20)
+        import gzip as _gzip
+        decoded = json.loads(_gzip.decompress(gz).decode("utf-8"))
+        # Must not leak tuple-stored member entity_ids!
+        decoded_str = json.dumps(decoded)
+        self.assertNotIn("alice_dimmer", decoded_str)
+        self.assertNotIn("bob_secret_bulb", decoded_str)
+        # supported_color_modes converted cleanly to sorted lists
+        modes = [st["attributes"].get("supported_color_modes") for st in decoded["states"]]
+        self.assertEqual(modes, [["brightness", "color_temp"], ["hs"]])
+
     def test_replay_get_history_filters_window_and_keeps_start_state(self) -> None:
         """ReplayHAInterface.get_history must filter rows to [start, end] while keeping
         the latest pre-start sample (HA include_start_time_state=True semantics)."""

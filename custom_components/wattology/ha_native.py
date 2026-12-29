@@ -32,11 +32,20 @@ def state_obj_to_dict(st: Any) -> dict[str, Any]:
     else:
         lc_str = str(last_changed or "")
     attrs = getattr(st, "attributes", None)
+    clean_attrs: dict[str, Any] = {}
+    if attrs is not None:
+        for k, v in dict(attrs).items():
+            if isinstance(v, (set, frozenset)):
+                clean_attrs[k] = sorted((str(x) for x in v))
+            elif isinstance(v, tuple):
+                clean_attrs[k] = list(v)
+            else:
+                clean_attrs[k] = v
     return {
         "entity_id": str(getattr(st, "entity_id", "")),
         "state": str(getattr(st, "state", "")),
         "last_changed": lc_str,
-        "attributes": dict(attrs) if attrs is not None else {},
+        "attributes": clean_attrs,
     }
 
 

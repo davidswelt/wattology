@@ -8,6 +8,8 @@
   - Automatically excludes synthetic power estimators (**Powercalc**, **WattSplit**, and Wattology's own sensors including per-channel residuals), solar forecast integrations (**Forecast.Solar**, **Solcast**, **Open-Meteo Solar**), rolling **Statistics** / **Filter** helpers, and non-sum `min_max` sensors from meter topology detection, metered-consumer auto-discovery, and the setup/Settings meter pickers.
   - Excludes `group` and `min_max` helper sensors from auto-discovered metered consumers to prevent double-counting grouped smart plugs (while still allowing a `sum` group as a whole-house total meter).
   - Preserves entity registry `platform_map` and non-PII `integration` / `calculation_mode` attributes in anonymized Replay debug snapshots.
+- **Fixed Debug Snapshot export crash (`Object of type set is not JSON serializable`):**
+  - Converted Home Assistant runtime `set` / `frozenset` / `tuple` state attributes (such as `light.*` `supported_color_modes` sets and `group` member tuples) into JSON-safe lists during snapshot capture, anonymization, and gzip serialization, and ensured `tuple`-stored group member entity IDs are anonymized cleanly.
 - **CI:** Updated GitHub Actions workflows (`hassfest`, `hacs/action`, unit tests) to native Node.js 24 (`actions/checkout@v7`, `actions/setup-python@v7`).
 
 ## 0.1.15
