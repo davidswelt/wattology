@@ -31,7 +31,7 @@ class ShowACPhasesSwitch(SwitchEntity):
     """Toggle visibility of the expandable AC Phases / Circuits section on the Wattology dashboard."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:sine-wave"
+    _attr_translation_key = "show_ac_phases"
     _attr_should_poll = False
 
     def __init__(
@@ -74,7 +74,7 @@ class ShowPhaseResidualsSwitch(SwitchEntity):
     """Temporarily toggle AC Phases / Circuits cards between Measured power and Unaccounted Residuals."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:delta"
+    _attr_translation_key = "show_phase_residuals"
     _attr_should_poll = False
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:

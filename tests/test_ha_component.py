@@ -307,8 +307,15 @@ class TestHAComponent(unittest.TestCase):
         manifest = json.loads((COMP_DIR / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["domain"], "wattology")
         self.assertTrue(manifest["config_flow"])
+        self.assertTrue(manifest["single_config_entry"])
+        self.assertEqual(manifest["iot_class"], "calculated")
         self.assertIn("recorder", manifest["dependencies"])
+        self.assertIn("energy", manifest["after_dependencies"])
         self.assertTrue(any(r.startswith("numpy") for r in manifest["requirements"]))
+        # Hassfest requires `domain`, `name`, then remaining keys in strict alphabetical order
+        m_keys = list(manifest.keys())
+        self.assertEqual(m_keys[:2], ["domain", "name"])
+        self.assertEqual(m_keys[2:], sorted(m_keys[2:]))
         from custom_components.wattology.const import INTEGRATION_VERSION
         self.assertEqual(INTEGRATION_VERSION, manifest["version"])
 
@@ -317,6 +324,30 @@ class TestHAComponent(unittest.TestCase):
         self.assertEqual(strings, en)
         self.assertIn("user", strings["config"]["step"])
         self.assertIn("init", strings["options"]["step"])
+
+        # icons.json schema & MDI icon prefix validation
+        icons = json.loads((COMP_DIR / "icons.json").read_text(encoding="utf-8"))
+        ent_icons = icons.get("entity") or {}
+        for plat in ("sensor", "binary_sensor", "button", "switch", "image"):
+            self.assertIn(plat, ent_icons)
+            for tkey, spec in ent_icons[plat].items():
+                self.assertTrue(str(spec.get("default", "")).startswith("mdi:"), f"{plat}.{tkey}")
+                for st_val, st_icon in (spec.get("state") or {}).items():
+                    self.assertTrue(str(st_icon).startswith("mdi:"), f"{plat}.{tkey}.{st_val}")
+
+        # Brand icon assets (light + dark, 1x 256x256 and 2x 512x512 PNGs)
+        import struct
+        brand_dir = COMP_DIR / "brand"
+        for fname, expected_dim in (
+            ("icon.png", 256),
+            ("icon@2x.png", 512),
+            ("dark_icon.png", 256),
+            ("dark_icon@2x.png", 512),
+        ):
+            raw = (brand_dir / fname).read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", fname)
+            w, h = struct.unpack(">II", raw[16:24])
+            self.assertEqual((w, h), (expected_dim, expected_dim), fname)
 
     def test_zero_conf_flow_coordinator_sensors_and_anonymized_diagnostics(self) -> None:
         _install_ha_stubs()

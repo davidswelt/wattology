@@ -41,7 +41,7 @@ class RefitModelButton(ButtonEntity):
     """Trigger an immediate background estimation of the NNLS power model."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:auto-fix"
+    _attr_translation_key = "refit_model"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -60,7 +60,7 @@ class RunEnergyAuditButton(ButtonEntity):
     """Trigger an AI-powered energy audit (unavailable/greyed out unless an AI Task is configured)."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:creation"
+    _attr_translation_key = "run_energy_audit"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -95,7 +95,7 @@ class RunEnergyAuditButton(ButtonEntity):
 class ResetEnergyTotalsButton(ButtonEntity):
     """Reset all native Wattology cumulative room & baseline kWh sensors to 0."""
 
-    _attr_icon = "mdi:restart"
+    _attr_translation_key = "reset_energy_totals"
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
@@ -111,7 +111,7 @@ class SyncDashboardButton(ButtonEntity):
     """Create or refresh the auto-generated Wattology Lovelace dashboard."""
 
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_icon = "mdi:view-dashboard-edit-outline"
+    _attr_translation_key = "sync_dashboard"
 
     def __init__(
         self,

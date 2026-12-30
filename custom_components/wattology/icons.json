@@ -1,0 +1,73 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "dark_load": {
+        "default": "mdi:power-plug-off-outline",
+        "state": {
+          "on": "mdi:power-plug"
+        }
+      }
+    },
+    "button": {
+      "refit_model": {
+        "default": "mdi:auto-fix"
+      },
+      "reset_energy_totals": {
+        "default": "mdi:restart"
+      },
+      "run_energy_audit": {
+        "default": "mdi:creation"
+      },
+      "sync_dashboard": {
+        "default": "mdi:view-dashboard-edit-outline"
+      }
+    },
+    "image": {
+      "long_term_energy": {
+        "default": "mdi:chart-areaspline"
+      }
+    },
+    "sensor": {
+      "channel_residual": {
+        "default": "mdi:delta"
+      },
+      "estimated_total_power": {
+        "default": "mdi:sigma"
+      },
+      "house_baseline_energy": {
+        "default": "mdi:home-analytics"
+      },
+      "house_baseline_power": {
+        "default": "mdi:home-lightning-bolt-outline"
+      },
+      "room_energy": {
+        "default": "mdi:lightning-bolt-circle"
+      },
+      "room_power": {
+        "default": "mdi:flash"
+      },
+      "status": {
+        "default": "mdi:clipboard-check-outline",
+        "state": {
+          "error": "mdi:alert-circle-outline",
+          "fitting": "mdi:brain",
+          "initializing": "mdi:progress-clock",
+          "learning": "mdi:brain",
+          "ready": "mdi:check-circle-outline",
+          "refitting": "mdi:brain"
+        }
+      },
+      "unaccounted_power": {
+        "default": "mdi:delta"
+      }
+    },
+    "switch": {
+      "show_ac_phases": {
+        "default": "mdi:sine-wave"
+      },
+      "show_phase_residuals": {
+        "default": "mdi:delta"
+      }
+    }
+  }
+}
