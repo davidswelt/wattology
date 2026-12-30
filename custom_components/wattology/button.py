@@ -46,7 +46,7 @@ class RefitModelButton(ButtonEntity):
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_refit_model"
-        self._attr_name = "Learn Power Loads"
+        self._attr_name = "Learn Loads"
         self._attr_device_info = _device_info(entry_id)
 
     async def async_press(self) -> None:
@@ -65,7 +65,7 @@ class RunEnergyAuditButton(ButtonEntity):
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         self._coordinator = coordinator
         self._attr_unique_id = f"{entry_id}_run_energy_audit"
-        self._attr_name = "Run AI Audit"
+        self._attr_name = "Run Audit"
         self._attr_device_info = _device_info(entry_id)
 
     async def async_added_to_hass(self) -> None:

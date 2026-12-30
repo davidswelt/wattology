@@ -193,7 +193,7 @@ class WattologySettingsCard extends HTMLElement {
       const ents = res.stats?.history_entities || 0;
       const rows = res.stats?.history_rows || 0;
       this._showToast(
-        `Downloaded anonymized bug report (${kb} KB · ${ents} entities · ${rows.toLocaleString()} history rows). Post it to https://groups.google.com/g/wattology-beta or attach it to a GitHub issue (if you have repo access).`
+        `Downloaded anonymized bug report (${kb} KB · ${ents} entities · ${rows.toLocaleString()} history rows). Post it to https://groups.google.com/g/wattology-beta or send it by email to the maintainer.`
       );
     } catch (err) {
       this._exporting = false;
@@ -1208,7 +1208,7 @@ class WattologySettingsCard extends HTMLElement {
                     }
                   </div>
                   <button type="button" id="relearn-btn" class="btn-accent" ${this._saving || this._relearning ? "disabled" : ""} title="Save clamped wattages and re-fit the remaining loads from history (runs in background)">
-                    ${this._relearning ? "⏳ Re-learning…" : "✨ Re-learn Loads"}
+                    ${this._relearning ? "⏳ Learning…" : "✨ Learn Loads"}
                   </button>
                 </div>
 
@@ -1267,11 +1267,11 @@ class WattologySettingsCard extends HTMLElement {
                           `;
                         })
                         .join("")
-                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add loads not controlled by Home Assistant (e.g. Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
+                    : `<div class="muted" style="font-size:13px">No unmetered appliances configured yet. Add loads not controlled by Home Assistant (e.g., Dishwasher, Oven, Kettle ≥ ${minW} W) so Wattology creates virtual on/off entities and attributes them to rooms.</div>`;
 
                   const hypHtml = hyps.length
                     ? `<div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed var(--divider-color,rgba(127,127,127,0.26))">
-                        <div style="font-size:12.5px;font-weight:600;color:var(--secondary-text-color)">🔍 Hypothesized in the last hour</div>
+                        <div style="font-size:12.5px;font-weight:600;color:var(--secondary-text-color)">🔍 Observed in the last hour</div>
                         ${hyps
                           .map((h) => {
                             const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
@@ -1293,7 +1293,7 @@ class WattologySettingsCard extends HTMLElement {
                                   ${assocHint}
                                 </div>
                                 <div class="btn-row">
-                                  <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Name &amp; Track</button>
+                                  <button type="button" class="btn-secondary" style="padding:4px 9px;font-size:12px" data-track-hyp="${this._esc(h.sig)}">+ Track</button>
                                   <button type="button" class="clear-btn" data-dismiss-hyp="${this._esc(h.sig)}" title="Dismiss for 24 h">✕</button>
                                 </div>
                               </div>
@@ -1327,7 +1327,7 @@ class WattologySettingsCard extends HTMLElement {
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
                           <div class="field">
                             <label>Name</label>
-                            <div class="input-box"><input id="dark-inp-name" type="text" placeholder="e.g. Dishwasher, Oven" value="${this._esc(dr.name || "")}" /></div>
+                            <div class="input-box"><input id="dark-inp-name" type="text" placeholder="e.g., Dishwasher, Oven" value="${this._esc(dr.name || "")}" /></div>
                           </div>
                           <div class="field">
                             <label>Room / Area</label>
@@ -1517,7 +1517,7 @@ class WattologySettingsCard extends HTMLElement {
                   </ul>
                 </div>
                 <div class="privacy-warn">
-                  <strong>Heads up:</strong> Timestamps and on/off activity patterns remain in the snapshot so we can reproduce your power curve. Only share this file with people you trust to help debug Wattology. To report a bug, post it to the <a href="https://groups.google.com/g/wattology-beta" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:600">wattology-beta mailing list</a> or attach it to a GitHub issue (if you have repository access).
+                  <strong>Heads up:</strong> Timestamps and on/off activity patterns remain in the snapshot so we can reproduce your power curve. Only share this file with people you trust to help debug Wattology. To report a bug, post it to the <a href="https://groups.google.com/g/wattology-beta" target="_blank" rel="noopener noreferrer" style="color:inherit;font-weight:600">wattology-beta mailing list</a> or send it by email to the maintainer.
                 </div>
                 <div class="modal-actions">
                   <button type="button" id="export-cancel" class="btn-secondary">Cancel</button>
@@ -1617,7 +1617,7 @@ class WattologySettingsCard extends HTMLElement {
               </div>
 
               <div class="field">
-                <label>Main AC phase sensors (optional — e.g. Phase A/B/C or L1/L2)</label>
+                <label>Main phase sensors (optional — e.g., Phase A/B/C or L1/L2)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
                   <div class="chips">
                     ${
@@ -1777,7 +1777,7 @@ class WattologySettingsCard extends HTMLElement {
               </div>
 
               <div class="field">
-                <label>Tracked controllable domains (unmetered HA device types whose wattages are inferred from your whole-house meter)</label>
+                <label>Tracked controllable domains (unmetered HA device types whose wattages are modeled from your whole-house meter)</label>
                 <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:8px">
                   <div class="chips">
                     ${draft.domains
@@ -2620,7 +2620,7 @@ class WattologyTopConsumersCard extends HTMLElement {
       const darkTag = c.kind === "dark_load"
         ? ` <span class="muted-tag" style="font-size:11px;padding:1px 5px;border-radius:999px;background:rgba(var(--rgb-primary-color,3,169,244),0.12);color:var(--primary-color,#03a9f4)" title="Unmetered appliance detected from power residual">Detected</span>${
             dlId
-              ? `<button type="button" data-reject-dark="${_wattologyEsc(dlId)}" title="Wrong device — mark as unidentified so you can track a new appliance" style="border:none;background:transparent;cursor:pointer;padding:0 4px;margin-left:2px;font-size:12px;opacity:0.65;vertical-align:middle">👎</button>`
+              ? `<button type="button" data-reject-dark="${_wattologyEsc(dlId)}" title="Wrong device — mark as unexplained so you can track a new appliance" style="border:none;background:transparent;cursor:pointer;padding:0 4px;margin-left:2px;font-size:12px;opacity:0.65;vertical-align:middle">👎</button>`
               : ""
           }`
         : "";
@@ -2639,7 +2639,7 @@ class WattologyTopConsumersCard extends HTMLElement {
 
     const hypsHtml = hyps.length
       ? `<div class="meta-foot" style="display:flex;flex-direction:column;gap:6px">
-          <div style="font-weight:600;color:var(--primary-text-color);font-size:12.5px">🔍 Unidentified Loads (Last Hour)</div>
+          <div style="font-weight:600;color:var(--primary-text-color);font-size:12.5px">🔍 Observed in the last hour</div>
           ${hyps
             .map((h) => {
               const durM = Math.max(1, Math.round(Number(h.duration_s || 0) / 60));
@@ -2688,7 +2688,7 @@ class WattologyTopConsumersCard extends HTMLElement {
                             }
                             ${
                               !addingToExisting
-                                ? `<input id="hyp-name-inp" type="text" placeholder="Appliance name (e.g. Oven)" value="${_wattologyEsc(this._namingName)}" style="flex:1;min-width:120px;padding:4px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px" />
+                                ? `<input id="hyp-name-inp" type="text" placeholder="Appliance name (e.g., Oven)" value="${_wattologyEsc(this._namingName)}" style="flex:1;min-width:120px;padding:4px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px" />
                                    <select id="hyp-area-sel" style="padding:4px 6px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.35));background:var(--card-background-color,#fff);color:var(--primary-text-color);font-size:12.5px">
                                      ${areaNames.map((a) => `<option value="${_wattologyEsc(a)}" ${a === this._namingArea ? "selected" : ""}>${_wattologyEsc(a)}</option>`).join("")}
                                    </select>`

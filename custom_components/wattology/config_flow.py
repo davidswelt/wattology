@@ -214,9 +214,9 @@ def _build_override_groups(
             ai_names = model.get("_ai_group_names") if isinstance(model.get("_ai_group_names"), dict) else None
             disp, _ = format_feature_display_name(members, area, _fname, ai_names)
             if f.get("thermostatic") and f.get("peak_watts"):
-                lbl = f"{disp} (inferred {w_inf:.0f} W avg · thermostatic, ~{float(f['peak_watts']):.0f} W peak)"
+                lbl = f"{disp} (modeled {w_inf:.0f} W avg · thermostatic, ~{float(f['peak_watts']):.0f} W peak)"
             else:
-                lbl = f"{disp} (inferred {w_inf:.0f} W)"
+                lbl = f"{disp} (modeled {w_inf:.0f} W)"
             by_room[area].append({
                 "key": key,
                 "label": lbl,

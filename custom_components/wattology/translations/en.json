@@ -31,7 +31,7 @@
     "step": {
       "init": {
         "title": "Override Device Power Consumption",
-        "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their inferred values. Leave a box blank (or clear an existing number) to use the inferred wattage.\n\n**Current overrides:**\n{current_overrides}"
+        "description": "Expand any room to pin one or more devices to a known wattage (W) instead of their modeled values. Leave a box blank (or clear an existing number) to use the modeled wattage.\n\n**Current overrides:**\n{current_overrides}"
       }
     }
   },

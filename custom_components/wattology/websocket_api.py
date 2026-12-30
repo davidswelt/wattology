@@ -281,7 +281,7 @@ def build_settings_payload(
             "items": [
                 {
                     "key": it["key"],
-                    "name": it["label"].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
+                    "name": it["label"].split(" (modeled ", 1)[0].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
                     "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
                     "ci95": ci95_by_key.get(it["key"]),

@@ -195,7 +195,7 @@ def build_wattology_dashboard_config(
         {
             "type": "tile",
             "entity": unaccounted,
-            "name": "Unaccounted",
+            "name": "Unexplained",
             "icon": "mdi:delta",
             "grid_options": {"columns": 6},
         },
@@ -446,9 +446,9 @@ def build_wattology_dashboard_config(
         "{% set aud_str = as_timestamp(aud_upd) | timestamp_custom('%b %-d, %-I:%M %p') if aud_upd else '' -%}\n"
         "{% if ai_rep -%}\n"
         "{{ ai_rep }}\n"
-        "{% if aud_str %}\n_AI Audit · {{ aud_str }}_{% endif %}\n"
+        "{% if aud_str %}\n_AI Energy Audit · {{ aud_str }}_{% endif %}\n"
         "{% elif findings -%}\n"
-        "**Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
+        "**AI Energy Audit** ({{ st.attributes.get('audit_findings_count', findings | length) }} findings{% if aud_str %} · {{ aud_str }}{% endif %}):\n"
         "{% for f in findings -%}\n"
         "- {{ f.summary }}"
         "{% if f.potential_savings_year %} (**~{{ sym }}{{ f.potential_savings_year | round(0) | int }}/yr**{% if f.potential_kwh_year %}, {{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr{% endif %}){% elif f.potential_kwh_year %} (~{{ f.potential_kwh_year | round(0) | int }}\u00a0kWh/yr){% endif %}\n"
@@ -456,9 +456,9 @@ def build_wattology_dashboard_config(
         "{% elif aud_upd -%}\n"
         "**AI Energy Audit** ({{ aud_str }}): No notable waste detected.\n"
         "{% elif st.attributes.get('ai_task_available') -%}\n"
-        "_Press **Run AI Audit** above to analyze recent consumption for potential savings._\n"
+        "_Press **Run Audit** above to analyze recent consumption for potential savings._\n"
         "{% else -%}\n"
-        "_Configure an AI Task integration (e.g. Google AI or OpenAI) in Home Assistant to enable **Run AI Audit**._\n"
+        "_Configure an AI Task integration (e.g., Google AI or OpenAI) in Home Assistant to enable **Run Audit**._\n"
         "{% endif -%}\n"
         "{% endif -%}\n"
         "{% endif -%}"
@@ -474,7 +474,7 @@ def build_wattology_dashboard_config(
                 "badges": [
                     {
                         "type": "button",
-                        "text": "Run AI Audit",
+                        "text": "Run Audit",
                         "icon": "mdi:creation",
                         "visibility": [
                             {
