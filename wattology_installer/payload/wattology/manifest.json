@@ -2,8 +2,12 @@
   "domain": "wattology",
   "name": "Wattology",
   "after_dependencies": [
+    "energy",
     "frontend",
     "lovelace"
+  ],
+  "categories": [
+    "energy.meters_monitoring"
   ],
   "codeowners": [
     "@davidswelt"
@@ -16,10 +20,11 @@
   ],
   "documentation": "https://github.com/davidswelt/wattology",
   "integration_type": "service",
-  "iot_class": "local_polling",
+  "iot_class": "calculated",
   "issue_tracker": "https://github.com/davidswelt/wattology/issues",
   "requirements": [
     "numpy>=1.24.0"
   ],
-  "version": "0.1.17"
+  "single_config_entry": true,
+  "version": "0.1.18"
 }

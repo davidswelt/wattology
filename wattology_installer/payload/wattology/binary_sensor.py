@@ -102,6 +102,7 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
     """Virtual live ON/OFF entity for a user-defined unmonitored ("dark") appliance."""
 
     _attr_device_class = BinarySensorDeviceClass.POWER
+    _attr_translation_key = "dark_load"
     _attr_should_poll = False
     _unrecorded_attributes = frozenset(
         {

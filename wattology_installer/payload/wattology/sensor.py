@@ -243,6 +243,7 @@ class _LivePowerSensorBase(CoordinatorEntity[WattologyCoordinator], SensorEntity
 class RoomEstimatedPowerSensor(_LivePowerSensorBase):
     """Live estimated power (W) for a single Home Assistant area/room."""
 
+    _attr_translation_key = "room_power"
     _unrecorded_attributes = frozenset({"learned_devices", "wattology_role", "area_slug"})
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str, area: str) -> None:
@@ -284,7 +285,7 @@ class ChannelResidualPowerSensor(_LivePowerSensorBase):
     """Live unexplained residual power (W) for a single AC phase or monitored circuit."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:delta"
+    _attr_translation_key = "channel_residual"
     _write_deadband_w = RESIDUAL_POWER_DEADBAND_W
     _unrecorded_attributes = frozenset(
         {"pre_dark_residual_w", "wattology_role", "channel_entity_id", "channel_label"}
@@ -344,6 +345,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         self._field_key = field_key
         self._uid_suffix = uid_suffix
         self._attr_unique_id = f"{entry_id}_{uid_suffix}"
+        self._attr_translation_key = uid_suffix
         self._attr_name = name
         if uid_suffix == "unaccounted_power":
             self._write_deadband_w = RESIDUAL_POWER_DEADBAND_W
@@ -413,10 +415,12 @@ class CumulativeEnergySensor(CoordinatorEntity[WattologyCoordinator], RestoreSen
         self._attr_device_info = _device_info(entry_id)
         if area is None:
             self._attr_unique_id = f"{entry_id}_house_baseline_energy"
+            self._attr_translation_key = "house_baseline_energy"
             self._attr_name = "House Baseline Energy"
         else:
             slug = slugify_area(area)
             self._attr_unique_id = f"{entry_id}_room_{slug}_estimated_energy"
+            self._attr_translation_key = "room_energy"
             self._attr_name = f"{area} Estimated Energy"
 
         self._energy_kwh: float = 0.0
@@ -525,6 +529,7 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
     """Diagnostic status sensor reporting detected meter topology, fit quality, and cold-start state."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "status"
     _unrecorded_attributes = frozenset({"audit_ai_report", "audit_top_findings", "wattology_role"})
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:

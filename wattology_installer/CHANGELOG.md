@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.18
+
+- **Adaptive timing fix on downsampled fast meters (#1)**:
+  - Fixed `build_event_dataset()` measuring meter reporting period *after* memory-safeguard downsampling, so 1–2 s meters with long histories retain their true reporting cadence, transient guard window, and 0.5 s phase skew instead of inflating with `downsample_stride`.
+- **Home Assistant Marketplace & HACS polish**:
+  - Added `single_config_entry: true`, `iot_class: calculated`, `categories: ["energy.meters_monitoring"]`, `icons.json`, dark-mode brand icons, and canonical Apache 2.0 `LICENSE` text for full HACS & hassfest validation.
+- **Settings UI wording**:
+  - Clarified the topology validation banner to say `"sum to"` instead of `"match"`.
+
 ## 0.1.17
 
 - **Home Assistant Energy Dashboard integration**:

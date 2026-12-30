@@ -1641,14 +1641,14 @@ class WattologySettingsCard extends HTMLElement {
 
               ${
                 this._validatingTopo
-                  ? `<div style="border:1px solid var(--divider-color,rgba(127,127,127,0.28));background:rgba(127,127,127,0.06);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--secondary-text-color)">⏳ Checking whether configured phases/circuits match whole-house meter…</div>`
+                  ? `<div style="border:1px solid var(--divider-color,rgba(127,127,127,0.28));background:rgba(127,127,127,0.06);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--secondary-text-color)">⏳ Checking whether configured phases/circuits sum to whole-house meter…</div>`
                   : this._topoWarnings.length
                   ? `<div style="border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.10);border-radius:10px;padding:10px 14px;font-size:13px;line-height:1.45;display:flex;flex-direction:column;gap:6px">
                       <div style="font-weight:600;color:var(--warning-color, #b45309)">⚠️ Sensor Configuration Warning</div>
                       ${this._topoWarnings.map((w) => `<div>• ${this._esc(w)}</div>`).join("")}
                     </div>`
                   : this._topoValidated && draft.total_sensor && (draft.phase_sensors.length > 0 || circuitIds.length > 0)
-                  ? `<div style="border:1px solid rgba(34,197,94,.40);background:rgba(34,197,94,.08);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--success-color, #15803d)">✓ Configured phase/circuit sensors match <code>${this._esc(draft.total_sensor)}</code>.</div>`
+                  ? `<div style="border:1px solid rgba(34,197,94,.40);background:rgba(34,197,94,.08);border-radius:10px;padding:9px 14px;font-size:13px;color:var(--success-color, #15803d)">✓ Configured phase/circuit sensors sum to <code>${this._esc(draft.total_sensor)}</code>.</div>`
                   : ""
               }
 

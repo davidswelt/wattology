@@ -602,6 +602,17 @@ def build_event_dataset(
         raise ValueError(f"No history samples found for meter sensor {total_sensor}")
 
     n_d = len(device_ids)
+    # Measure true meter reporting cadence BEFORE downsampling so guard and
+    # phase-skew windows automatically adapt to 1s, 15s, and 60s meters rather
+    # than scaling up with downsample_stride on long histories.
+    meter_period_s = estimate_sensor_period_s(total_ts)
+    eff_guard_s = float(guard_seconds)
+    phase_skew_s = 0.5
+    if adaptive_timing and meter_period_s > 0.0:
+        if eff_guard_s > 0.0:
+            eff_guard_s = max(eff_guard_s, min(60.0, 0.85 * meter_period_s))
+        phase_skew_s = min(5.0, max(0.5, 0.10 * meter_period_s))
+
     # Memory safeguard: stride-downsample ultra-high-frequency meter series so
     # the aligned (N × D) matrix stays within available RAM while preserving the
     # full time span (critical for 1-2s meters on 2 GB Raspberry Pi / HA Green).
@@ -616,16 +627,6 @@ def build_event_dataset(
         downsample_stride = int(math.ceil(len(total_ts) / eff_max_rows))
         total_ts = total_ts[::downsample_stride]
         total_vals = total_vals[::downsample_stride]
-
-    # Measure true meter reporting cadence before downsampling so guard and
-    # phase-skew windows automatically adapt to 1s, 15s, and 60s meters.
-    meter_period_s = estimate_sensor_period_s(total_ts)
-    eff_guard_s = float(guard_seconds)
-    phase_skew_s = 0.5
-    if adaptive_timing and meter_period_s > 0.0:
-        if eff_guard_s > 0.0:
-            eff_guard_s = max(eff_guard_s, min(60.0, 0.85 * meter_period_s))
-        phase_skew_s = min(5.0, max(0.5, 0.10 * meter_period_s))
 
     m_rows = len(total_ts)
     # 1. Blackout mask (auto-detected momentary high-power triggers)
@@ -729,6 +730,7 @@ def build_event_dataset(
         "memory_budget_mb": budget_mb,
         "meter_period_s": round(meter_period_s, 1),
         "effective_guard_s": round(eff_guard_s, 1),
+        "phase_skew_s": round(phase_skew_s, 2),
     }
     return kept_t, X_mat, kept_ph, kept_tot, stats, kept_m
 
