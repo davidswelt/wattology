@@ -6,6 +6,9 @@
     "frontend",
     "lovelace"
   ],
+  "categories": [
+    "energy.meters_monitoring"
+  ],
   "codeowners": [
     "@davidswelt"
   ],
