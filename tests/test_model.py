@@ -2187,6 +2187,61 @@ class TestPowerModel(unittest.TestCase):
         )
         self.assertAlmostEqual(g[0].watts_total, 120.0, delta=5.0)
 
+    def test_adaptive_timing_measures_period_before_downsampling(self) -> None:
+        """Issue #1: 1s meters that trigger downsampling must keep raw 1s cadence, guard, and 0.5s phase skew."""
+        from custom_components.wattology.core import model as _model_mod
+
+        base_dt = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _iso(sec: float) -> str:
+            return (base_dt + dt.timedelta(seconds=sec)).isoformat()
+
+        # 1s meter with 1,200 samples; max_rows=50 forces downsample_stride=24.
+        # Phase value equals exact timestamp index so any future lookahead >0.5s is immediately visible.
+        tot_rows = []
+        ph_rows = []
+        for s in range(1200):
+            ts_str = _iso(float(s))
+            tot_rows.append({
+                "entity_id": "sensor.total_1s",
+                "state": str(100 + s),
+                "last_changed": ts_str,
+                "attributes": {"unit_of_measurement": "W"},
+            })
+            ph_rows.append({
+                "entity_id": "sensor.phase_a_1s",
+                "state": str(100 + s),
+                "last_changed": ts_str,
+                "attributes": {"unit_of_measurement": "W"},
+            })
+        # Light toggles at t=240 (one stride boundary); t=240..243 should be guarded (4s),
+        # while t=264 (24s later) is kept and must align to phase reading at t=264 (not t=266).
+        light_rows = [
+            {"entity_id": "light.hall", "state": "off", "last_changed": _iso(0.0)},
+            {"entity_id": "light.hall", "state": "on", "last_changed": _iso(240.0)},
+            {"entity_id": "light.hall", "state": "off", "last_changed": _iso(480.0)},
+        ]
+        history = {
+            "sensor.total_1s": tot_rows,
+            "sensor.phase_a_1s": ph_rows,
+            "light.hall": light_rows,
+        }
+        ts, _X, y_ph, y_tot, stats, _m = _model_mod.build_event_dataset(
+            history,
+            ["light.hall"],
+            "sensor.total_1s",
+            ["sensor.phase_a_1s"],
+            guard_seconds=4.0,
+            max_rows=50,
+        )
+        self.assertEqual(stats["downsample_stride"], 24)
+        self.assertAlmostEqual(stats["meter_period_s"], 1.0, delta=0.1)
+        self.assertAlmostEqual(stats["effective_guard_s"], 4.0, delta=0.1)
+        self.assertAlmostEqual(stats["phase_skew_s"], 0.5, delta=0.01)
+        # Every aligned phase sample must match its exact same-second total sample (no +2s skew!)
+        np.testing.assert_allclose(y_ph["sensor.phase_a_1s"], y_tot, atol=1e-9)
+        self.assertGreater(len(ts), 40)
+
 
 if __name__ == "__main__":
     unittest.main()
