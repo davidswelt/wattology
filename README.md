@@ -16,8 +16,9 @@ Passive whole-house power disaggregation, room-level power estimation, and energ
 - Automatically detects your meter topology (`single`, `2-phase` split-phase, `3-phase`, `hybrid` phases + partial circuits, or `per-circuit` full/partial panel) from recorder history and `device_registry`.
 - Creates native live power (`W`) and cumulative energy (`kWh`, trapezoidal + `RestoreSensor`) sensors for every discovered room plus `House Baseline`, `Estimated Total`, `Unaccounted Power`, `Wattology Status`, a dual-axis `Long-Term Energy` SVG chart (auto Light/Dark mode), `Show AC Phases` switch, and **Learn Power Loads**, **Reset Cumulative Energy**, **Run AI Audit**, and **Create or Refresh Dashboard** buttons.
 - Auto-creates and syncs a **Wattology** Lovelace sidebar dashboard (`/wattology-power`) with two tabs:
-  - **Overview:** `1-day Power Profile`, expandable `AC Phases / Circuits`, `Rooms`, `Top Consumers`, `Long-Term Analysis`, and `AI Energy Audit`.
-  - **Settings:** Multi-device **Device Wattage Overrides** (clamp known devices to fixed wattages and click **Re-learn Loads** to re-fit the remaining loads with those wattages held fixed) plus a **Configure Topology…** screen for manual meter selection, tracked domains, lookback window, electricity tariff, and **Reset & Re-Detect Topology**.
+  - **Overview:** `1-day Power Profile`, expandable `Mains / Circuits` (with a temporary **Residuals / Measured** diagnostic toggle), `Rooms`, `Top Consumers` (including last-hour **Unidentified Loads** with 1-click `+ Track`), `Long-Term Analysis`, and `AI Energy Audit`.
+  - **Settings:** **Energy Sensors** configuration (with live validation & optional **⚡ Add to Energy Dashboard** export for room & baseline kWh sensors), **Device Power** overrides (clamp known devices to fixed wattages and click **Re-learn Loads**), and **Unmetered Appliances** (multi-wattage live tracking of unswitched loads ≥ 300 W as virtual HA `binary_sensor` entities).
+- **HA Energy Dashboard awareness:** Automatically excludes `solar` and `battery` power sensors configured in Home Assistant's Energy Dashboard from meter/consumer discovery, uses configured `grid` meters as setup hints when history is empty, and offers one-click opt-in export of Wattology's room & baseline kWh sensors to Energy Dashboard's Individual Devices list.
 - Learns automatically on initial install, persists the model, long-term chart, and audit in HA `.storage` for instant boot across restarts (manual **Learn Power Loads** afterwards), and automatically retries if a fresh install starts in `warming_up` (insufficient history yet).
 
 **Optional features & privacy:**
@@ -40,29 +41,35 @@ wattology/
 ├── README.md
 ├── custom_components/
 │   └── wattology/                              # Installable HA integration (HACS root)
-│       ├── manifest.json                       # Integration metadata (numpy, recorder, http, websocket_api)
+│       ├── manifest.json                       # Integration metadata (calculated, single_config_entry, numpy)
+│       ├── icons.json & brand/                 # Entity/state MDI icons & light/dark brand PNGs
 │       ├── const.py                            # Domain & zero-conf defaults
 │       ├── __init__.py                         # Persisted boot, WS/frontend registration, uninstall cleanup
 │       ├── config_flow.py                      # 1-click zero-conf ConfigFlow, Reconfigure & OptionsFlow
 │       ├── websocket_api.py                    # Admin WebSocket API for the Settings tab
+│       ├── energy_dashboard.py                 # HA Energy Dashboard hints & opt-in room energy export
 │       ├── dashboard.py                        # Auto-created /wattology-power Overview & Settings views
 │       ├── frontend/
-│       │   └── wattology-settings-card.js      # Custom Lovelace card for Wattology Settings tab
+│       │   └── wattology-settings-card.js      # Custom Lovelace cards (Settings, Rooms, Top Consumers)
 │       ├── ha_native.py                        # NativeHAInterface (recorder) & .storage bridge
 │       ├── coordinator.py                      # Background refits, cold-start retries, live cache, audits
-│       ├── sensor.py                           # Native live power (W) & cumulative energy (kWh) sensors
+│       ├── sensor.py                           # Native live power (W), residuals, & cumulative energy (kWh) sensors
+│       ├── binary_sensor.py                    # Dynamic virtual ON/OFF sensors for Unmetered Appliances
 │       ├── button.py                           # Learn Power Loads, AI Audit, Reset Energy & Refresh Dashboard
-│       ├── switch.py                           # Show AC Phases / Circuits toggle
+│       ├── switch.py                           # Show Mains / Circuits & temporary Residuals toggles
 │       ├── image.py                            # Dual-axis Long-Term Energy & Outside Temp SVG entity
+│       ├── repairs.py                          # Restart-required Repairs issue flow
 │       ├── diagnostics.py                      # Anonymized Download Diagnostics
 │       ├── strings.json & translations/en.json
 │       └── core/                               # Pure stdlib + NumPy core (shared by HA & CLI)
-│           ├── model.py                        # NNLS disaggregation, dimmers, Tukey IRLS, inference
+│           ├── model.py                        # NNLS disaggregation, dimmers, thermostatic & delayed-start recovery
 │           ├── topology.py                     # Physics/history + device_id meter topology detection
+│           ├── dark_loads.py                   # Multi-wattage unmetered appliance matching, clustering & hints
 │           ├── audit.py                        # Deterministic energy audit + location/rate + AI coach
 │           ├── trends.py                       # Long-term monthly kWh + Open-Meteo SVG generator
+│           ├── replay.py                       # Anonymized .json.gz debug snapshot recording & replay
 │           ├── backends.py                     # Abstract HAInterface, ModelStore, RestHAInterface, PowerEstimator
-│           ├── ha_integration.py               # REST client, Template helper sync, YAML export
+│           ├── ha_integration.py               # REST client, multi-LLM failover, Template helper sync
 │           ├── cli.py                          # CLI entry point
 │           └── __main__.py
 ├── wattology/                                  # Compatibility shim re-exporting core (zero duplication)
@@ -102,9 +109,10 @@ python3 cli.py --regression delta --hours 240 --half-life-hours 0 --apply-ha
 ```
 
 ### Key Capabilities
-- **Physics-based meter topology auto-detection** (`topology.py`): Uses historical conservation of energy (`sum(channels) ≈ total`, upper-bound dominance, recursive nested sub-panel expansion) and HA `device_id` groupings to recognize single-meter, 2-phase split-phase (120/240 V), 3-phase (208/400 V), and per-circuit breaker-panel monitors—even when circuits have arbitrary renamed entity IDs.
-- **Non-negative disaggregation with dimmer support** (`model.py`): Delta-mode Huber-robust NNLS with collinearity grouping, automation-linked group merging, momentary spike blackouts, single-phase sparsity, and upper-tail 100%-brightness estimation without requiring extra HA recorder logging.
-- **Direct HA integration & dashboard generation** (`ha_integration.py`): Creates/updates UI-editable Template helpers in Home Assistant, exports YAML sensor definitions, and builds a dynamic Lovelace sections dashboard config (`build_power_dashboard_config`).
+- **Physics-based meter topology auto-detection** (`topology.py`): Uses historical conservation of energy (`sum(channels) ≈ total`, upper-bound dominance, indoor device-toggle responsiveness, recursive nested sub-panel expansion) and HA `device_id` groupings to recognize single-meter, 2-phase split-phase (120/240 V), 3-phase (208/400 V), hybrid, and per-circuit breaker-panel monitors—even when circuits have arbitrary renamed entity IDs.
+- **Non-negative disaggregation for real-world appliances** (`model.py`): Delta-mode Huber→Tukey IRLS NNLS with collinearity grouping, automation-linked group merging, adaptive sensor-rate timing (1 s local clamps through 60 s cloud/1-minute meters), dimmer upper-tail recovery, thermostatic duty-cycle averaging (e.g., espresso machines, towel warmers), and physics-based delayed-start / ramping recovery (e.g., inverter A/Cs and heat-pump compressors).
+- **Unmetered Appliances ("Dark Loads")** (`dark_loads.py`): Tracks unswitched/hardwired loads ≥ 300 W via multi-wattage residual signatures with conservation clamping, pulse-train collapsing, duration-band splitting, and running-device correlation hints—exposing live virtual `binary_sensor` entities in Home Assistant.
+- **Direct HA integration, Energy Dashboard & Lovelace UI** (`dashboard.py`, `energy_dashboard.py`): Auto-creates the `/wattology-power` dashboard, reads HA Energy Dashboard hints, optionally exports room & baseline kWh sensors to Energy Dashboard, and supports anonymized `.json.gz` debug replay snapshots.
 
 ## Running Tests
 
@@ -129,6 +137,14 @@ Measured with `benchmark.py` on an **80-device smart home** (mix of dimmers, swi
 *\**The local AMPds2 validation window spans 19 days (reaching 97.4% / 1.9 W MAE on 2-phase); 30-day synthetic runs reach 100.0% (~0.7 W MAE). Wattology automatically reads up to **30 days** of recorder history (capped at **20,000 transition events**); Home Assistant's default `recorder.purge_keep_days` is 10 days.*
 
 > **Tip for 2-phase / 3-phase setups:** To reach ≥99% accuracy, simply raise `recorder: purge_keep_days: 21` (or `30`) in your Home Assistant `configuration.yaml` — Wattology will automatically use the longer history with no extra configuration needed.
+
+### Additional Evaluations (Slow Meters & Lagging/Ramping Compressors)
+
+| Evaluation Scenario | Configuration | Accuracy / Recovery | MAE | Median % Error |
+|---|---|---|---:|---:|
+| **Slow 60 s averaged meter** *(e.g. Emporia Vue `1MIN`)* | 20 devices, 3 days, arbitrary sub-minute toggles (adaptive `51 s` guard vs fixed `10 s` guard) | 20/20 (100% within ±15%/5 W) | **0.50 W** *(down from 3.20 W)* | **0.29%** *(down from 2.84%)* |
+| **Lagging & ramping inverter A/C** *(3-phase house, 5 seeds)* | 340 W A/C with 7–60 s random compressor lag + 60 s half-power ramp (`~283.6 W` true running avg) on quiet phase while sibling phases carry 12 unrelated 300–1,800 W loads | 5/5 correct phase isolation | **11.8 W** *(down from 242.8 W)* | **4.2%** |
+| **Multi-device joint disaggregation** *(80 devices, 7 days, synthetic background)* | Mix of 12–1,400 W loads + paired/collinear fixture groups across `single`, `3-phase`, and `per-circuit` meters | **97.3%–100.0%** across all observed groups (zero double-counting on paired fixtures) | **0.4–2.2 W** | **0.3%–2.1%** |
 
 ### Dataset Attribution
 

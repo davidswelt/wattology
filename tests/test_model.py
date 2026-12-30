@@ -2242,6 +2242,93 @@ class TestPowerModel(unittest.TestCase):
         np.testing.assert_allclose(y_ph["sensor.phase_a_1s"], y_tot, atol=1e-9)
         self.assertGreater(len(ts), 40)
 
+    def test_delayed_start_and_ramping_compressor_recovered_on_quiet_phase(self) -> None:
+        """A ramping inverter A/C with 25-55s compressor lag is recovered on its true phase despite noisy sibling phases."""
+        rng = np.random.default_rng(123)
+        dt_s = 2.0
+        n = 1200  # 40 minutes at 2s cadence
+        ts = np.arange(n, dtype=float) * dt_s
+
+        x_ac = np.zeros(n, dtype=float)
+        p_ac = np.zeros(n, dtype=float)
+        # 5 cycles: 3 min ON / 3 min OFF, with 25-55s compressor startup & shutdown lag + 60s half-power ramp
+        t_cur = 240.0
+        for _ in range(5):
+            t_on, t_off = t_cur, t_cur + 180.0
+            x_ac[(ts >= t_on) & (ts < t_off)] = 1.0
+            start = t_on + float(rng.uniform(25.0, 55.0))
+            end = t_off + float(rng.uniform(25.0, 55.0))
+            p_ac[(ts >= start) & (ts < min(start + 60.0, end))] += 170.0
+            p_ac[(ts >= start + 60.0) & (ts < end)] += 340.0
+            t_cur += 360.0
+
+        y_a = 1400.0 + rng.normal(0.0, 25.0, n)
+        y_b = 150.0 + rng.normal(0.0, 4.0, n) + p_ac
+        y_c = 1200.0 + rng.normal(0.0, 25.0, n)
+        # Unrelated heavy 300-1500W loads on phases A and C
+        for _ in range(12):
+            s_a = float(rng.uniform(0.0, ts[-1] - 180.0))
+            y_a[(ts >= s_a) & (ts < s_a + float(rng.uniform(60.0, 180.0)))] += float(rng.uniform(300.0, 1500.0))
+            s_c = float(rng.uniform(0.0, ts[-1] - 180.0))
+            y_c[(ts >= s_c) & (ts < s_c + float(rng.uniform(60.0, 180.0)))] += float(rng.uniform(300.0, 1500.0))
+
+        y_ph = {"sensor.phase_a": y_a, "sensor.phase_b": y_b, "sensor.phase_c": y_c}
+        y_tot = y_a + y_b + y_c
+        g = [pnf.FeatureGroup(name="switch.office_air_conditioner", members=["switch.office_air_conditioner"], area="Office")]
+        pnf.fit_nnls_model(
+            x_ac[:, None], g, y_ph, y_tot, ["sensor.phase_a", "sensor.phase_b", "sensor.phase_c"],
+            timestamps=ts, regression="delta", test_fraction=0.0,
+        )
+        # Settled running average across the ramp is ~280-320 W; Phase B only!
+        self.assertGreaterEqual(g[0].watts_total, 240.0)
+        self.assertLessEqual(g[0].watts_total, 360.0)
+        self.assertEqual(g[0].dominant_phases, ["B"])
+
+    def test_delayed_start_switch_ignores_dummy_switches_and_preserves_instant_switches(self) -> None:
+        """Delayed-start pass recovers a 50s-delayed compressor while leaving instant switches exact and dummy switches at 0 W."""
+        rng = np.random.default_rng(42)
+        dt_s = 10.0
+        n = 720  # 2 hours at 10s cadence
+        ts = np.arange(n, dtype=float) * dt_s
+
+        x_inst = np.zeros(n, dtype=float)
+        x_delay = np.zeros(n, dtype=float)
+        x_dummy = np.zeros(n, dtype=float)
+        p_delay = np.zeros(n, dtype=float)
+
+        for k in range(5):
+            # Instant 1000W heater: 4 min ON
+            t0 = 300.0 + k * 1300.0
+            x_inst[(ts >= t0) & (ts < t0 + 240.0)] = 1.0
+            # Delayed 800W compressor: starts 50s after switch ON, stops 30s after OFF
+            t1 = 700.0 + k * 1300.0
+            x_delay[(ts >= t1) & (ts < t1 + 240.0)] = 1.0
+            p_delay[(ts >= t1 + 50.0) & (ts < t1 + 270.0)] = 800.0
+            # Dummy 0W switch: toggles 5 times with no real load
+            t2 = 1050.0 + k * 1300.0
+            x_dummy[(ts >= t2) & (ts < t2 + 180.0)] = 1.0
+
+        y_pa = 200.0 + 1000.0 * x_inst + p_delay + rng.normal(0.0, 3.0, n)
+        y_pb = 150.0 + rng.normal(0.0, 3.0, n)
+        # Inject one random unmonitored 600W burst overlapping dummy episode 0 only (should NOT trigger dummy!)
+        y_pb[(ts >= 1100.0) & (ts < 1200.0)] += 600.0
+
+        X = np.column_stack([x_inst, x_delay, x_dummy])
+        groups = [
+            pnf.FeatureGroup(name="switch.instant_heater", members=["switch.instant_heater"], area="Garage"),
+            pnf.FeatureGroup(name="switch.garage_compressor", members=["switch.garage_compressor"], area="Garage"),
+            pnf.FeatureGroup(name="switch.dummy_flag", members=["switch.dummy_flag"], area="Office"),
+        ]
+        pnf.fit_nnls_model(
+            X, groups, {"sensor.phase_a": y_pa, "sensor.phase_b": y_pb}, y_pa + y_pb,
+            ["sensor.phase_a", "sensor.phase_b"], timestamps=ts, regression="delta", test_fraction=0.0,
+        )
+        self.assertAlmostEqual(groups[0].watts_total, 1000.0, delta=15.0)
+        self.assertGreaterEqual(groups[1].watts_total, 740.0)
+        self.assertLessEqual(groups[1].watts_total, 850.0)
+        self.assertEqual(groups[1].dominant_phases, ["A"])
+        self.assertLess(groups[2].watts_total, 25.0)
+
 
 if __name__ == "__main__":
     unittest.main()
