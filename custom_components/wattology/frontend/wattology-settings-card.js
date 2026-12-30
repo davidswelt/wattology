@@ -50,7 +50,8 @@ class WattologySettingsCard extends HTMLElement {
             el.id === "dd-phase-btn" ||
             el.id === "dd-circ-btn" ||
             el.id === "dd-metered-btn" ||
-            el.id === "dd-dom-btn")
+            el.id === "dd-dom-btn" ||
+            el.id === "dd-dark-trig-btn")
       );
       if (!insidePicker) {
         this._openDropdown = null;
@@ -428,6 +429,12 @@ class WattologySettingsCard extends HTMLElement {
     }, immediate ? 0 : 250);
   }
 
+  _triggerName(eid) {
+    if (!eid) return "";
+    const found = (this._data?.trigger_entities || []).find((x) => x.entity_id === eid);
+    return found ? found.name : eid;
+  }
+
   _formatDarkLoadSigs(dl) {
     const rawSigs = Array.isArray(dl?.signatures) && dl.signatures.length
       ? dl.signatures
@@ -492,6 +499,7 @@ class WattologySettingsCard extends HTMLElement {
         phases: primary.phases,
         watts_by_phase: primary.watts_by_phase,
         signatures: cleanSigs,
+        start_triggers: Array.isArray(dr.start_triggers) ? dr.start_triggers : [],
       };
       if (dr.id) payload.dark_load_id = dr.id;
       if (dr.dismiss_sig) payload.dismiss_sig = dr.dismiss_sig;
@@ -1235,6 +1243,10 @@ class WattologySettingsCard extends HTMLElement {
                           const dotColor = dl.active ? "var(--success-color, #16a34a)" : "var(--secondary-text-color, #9e9e9e)";
                           const statusTxt = dl.active ? `Active · ${Math.round(dl.watts_live)} W` : "Idle";
                           const sigTxt = this._formatDarkLoadSigs(dl);
+                          const trigList = Array.isArray(dl.start_triggers) ? dl.start_triggers : [];
+                          const trigTxt = trigList.length
+                            ? ` · Trigger: ${trigList.map((t) => this._triggerName(t)).join(", ")}`
+                            : "";
                           return `
                             <div class="dev-row" style="border:1px solid var(--divider-color,rgba(127,127,127,0.22));border-radius:10px;padding:10px 12px">
                               <div style="min-width:0;flex:1">
@@ -1244,7 +1256,7 @@ class WattologySettingsCard extends HTMLElement {
                                   <span class="muted" style="font-size:12px;font-weight:400">· ${this._esc(dl.area)}</span>
                                 </div>
                                 <div class="dev-sub" style="margin-top:2px">
-                                  ${this._esc(sigTxt)} · ${this._esc(statusTxt)}${dl.entity_id ? ` · <code>${this._esc(dl.entity_id)}</code>` : ""}
+                                  ${this._esc(sigTxt)} · ${this._esc(statusTxt)}${this._esc(trigTxt)}${dl.entity_id ? ` · <code>${this._esc(dl.entity_id)}</code>` : ""}
                                 </div>
                               </div>
                               <div class="btn-row">
@@ -1370,6 +1382,74 @@ class WattologySettingsCard extends HTMLElement {
                             <button type="button" id="dark-add-sig" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px;font-size:12.5px">+ Add wattage</button>
                           </div>
                         </div>
+                        ${(() => {
+                          const curTrigs = Array.isArray(dr.start_triggers) ? dr.start_triggers : [];
+                          const allTrigs = Array.isArray(d.trigger_entities) ? d.trigger_entities : [];
+                          const remTrigs = allTrigs.filter((x) => !curTrigs.includes(x.entity_id));
+                          const tq = (this._sensorSearch || "").toLowerCase();
+                          const filteredTrigs = (
+                            tq
+                              ? remTrigs.filter(
+                                  (x) =>
+                                    x.name.toLowerCase().includes(tq) ||
+                                    x.entity_id.toLowerCase().includes(tq)
+                                )
+                              : remTrigs
+                          ).slice(0, 40);
+                          return `
+                            <div class="field">
+                              <label>Start trigger(s) (optional — script, button, relay, or switch)</label>
+                              <div class="input-box" style="flex-direction:column;align-items:flex-start;gap:6px">
+                                <div class="chips">
+                                  ${
+                                    curTrigs
+                                      .map(
+                                        (tid) => `
+                                        <span class="chip">
+                                          <span>⚡ ${this._esc(this._triggerName(tid))}</span>
+                                          <button type="button" data-rm-dark-trig="${this._esc(tid)}">×</button>
+                                        </span>
+                                      `
+                                      )
+                                      .join("") || `<span class="muted" style="font-size:12px">None (detected purely from power; manual starts always work)</span>`
+                                  }
+                                </div>
+                                ${
+                                  remTrigs.length
+                                    ? `<button type="button" id="dd-dark-trig-btn" class="btn-ghost" style="color:var(--primary-color);padding:2px 4px;font-size:12.5px">+ Add start trigger</button>`
+                                    : ""
+                                }
+                              </div>
+                              <div class="dev-sub">Helps disambiguate colliding wattages when started via HA. Appliance is still detected automatically if switched on manually.</div>
+                              ${
+                                this._openDropdown === "dark_trig"
+                                  ? `
+                                  <div class="dropdown">
+                                    <div style="padding:8px;border-bottom:1px solid var(--divider-color,rgba(127,127,127,0.2))">
+                                      <input id="dd-dark-trig-search" type="text" value="${this._esc(this._sensorSearch)}" placeholder="Search scripts, buttons, switches…"
+                                        style="width:100%;padding:6px 8px;border-radius:6px;border:1px solid var(--divider-color,rgba(127,127,127,0.3));background:transparent;color:var(--primary-text-color);outline:none" />
+                                    </div>
+                                    ${
+                                      filteredTrigs.length
+                                        ? filteredTrigs
+                                            .map(
+                                              (t) => `
+                                              <button type="button" class="dd-item" data-add-dark-trig="${this._esc(t.entity_id)}">
+                                                <div><div>${this._esc(t.name)}</div><div class="dd-sub">${this._esc(t.entity_id)}</div></div>
+                                                <span class="dd-sub">${this._esc(t.domain)}</span>
+                                              </button>
+                                            `
+                                            )
+                                            .join("")
+                                        : `<div class="muted" style="padding:10px 12px;font-size:12px">No matching entities</div>`
+                                    }
+                                  </div>
+                                `
+                                  : ""
+                              }
+                            </div>
+                          `;
+                        })()}
                         ${this._darkCaptureMsg ? `<div style="font-size:12.5px;color:var(--primary-color)">${this._esc(this._darkCaptureMsg)}</div>` : ""}
                         <div class="btn-row" style="justify-content:flex-end">
                           <button type="button" id="dark-cancel" class="btn-ghost">Cancel</button>
@@ -1816,6 +1896,7 @@ class WattologySettingsCard extends HTMLElement {
         name: "",
         area: "Kitchen",
         signatures: [{ watts_total: "", phases: [], watts_by_phase: {} }],
+        start_triggers: [],
       };
       this._darkCaptureIdx = null;
       this._darkCaptureMsg = null;
@@ -1838,6 +1919,7 @@ class WattologySettingsCard extends HTMLElement {
             phases: [...(s.phases || [])],
             watts_by_phase: { ...(s.watts_by_phase || {}) },
           })),
+          start_triggers: Array.isArray(dl.start_triggers) ? [...dl.start_triggers] : [],
         };
         this._darkCaptureIdx = null;
         this._darkCaptureMsg = null;
@@ -1864,6 +1946,7 @@ class WattologySettingsCard extends HTMLElement {
           name: "",
           area: "Kitchen",
           signatures: [hypSig],
+          start_triggers: [],
           _hyp_sig_item: { ...hypSig, phases: [...hypSig.phases], watts_by_phase: { ...hypSig.watts_by_phase } },
           dismiss_sig: h.sig,
         };
@@ -1887,6 +1970,7 @@ class WattologySettingsCard extends HTMLElement {
         this._darkDraft.name = "";
         this._darkDraft.area = "Kitchen";
         this._darkDraft.signatures = [hypCopy];
+        this._darkDraft.start_triggers = [];
       } else {
         const dl = (this._data?.dark_loads || []).find((x) => x.id === targetId);
         if (dl) {
@@ -1902,6 +1986,7 @@ class WattologySettingsCard extends HTMLElement {
           this._darkDraft.name = dl.name;
           this._darkDraft.area = dl.area || "Unassigned";
           this._darkDraft.signatures = [...existingSigs, hypCopy];
+          this._darkDraft.start_triggers = Array.isArray(dl.start_triggers) ? [...dl.start_triggers] : [];
         }
       }
       this._render();
@@ -1965,10 +2050,52 @@ class WattologySettingsCard extends HTMLElement {
       const newInp = this.shadowRoot.querySelector(`[data-dark-watts="${sigs.length - 1}"]`);
       newInp?.focus();
     });
+    root.getElementById("dd-dark-trig-btn")?.addEventListener("click", () => {
+      this._openDropdown = this._openDropdown === "dark_trig" ? null : "dark_trig";
+      this._sensorSearch = "";
+      this._render();
+      if (this._openDropdown === "dark_trig") {
+        this.shadowRoot.getElementById("dd-dark-trig-search")?.focus();
+      }
+    });
+    const darkTrigSearch = root.getElementById("dd-dark-trig-search");
+    if (darkTrigSearch) {
+      darkTrigSearch.addEventListener("input", (e) => {
+        this._sensorSearch = e.target.value;
+        this._render();
+        const next = this.shadowRoot.getElementById("dd-dark-trig-search");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(next.value.length, next.value.length);
+        }
+      });
+    }
+    root.querySelectorAll("[data-add-dark-trig]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!this._darkDraft) return;
+        const tid = btn.dataset.addDarkTrig;
+        const cur = Array.isArray(this._darkDraft.start_triggers) ? this._darkDraft.start_triggers : [];
+        if (tid && !cur.includes(tid)) {
+          this._darkDraft.start_triggers = [...cur, tid];
+        }
+        this._openDropdown = null;
+        this._sensorSearch = "";
+        this._render();
+      });
+    });
+    root.querySelectorAll("[data-rm-dark-trig]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!this._darkDraft) return;
+        const tid = btn.dataset.rmDarkTrig;
+        this._darkDraft.start_triggers = (this._darkDraft.start_triggers || []).filter((x) => x !== tid);
+        this._render();
+      });
+    });
     root.getElementById("dark-cancel")?.addEventListener("click", () => {
       this._darkDraft = null;
       this._darkCaptureIdx = null;
       this._darkCaptureMsg = null;
+      this._openDropdown = null;
       this._render();
     });
     root.getElementById("dark-save")?.addEventListener("click", () => this._saveDarkLoad());

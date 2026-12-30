@@ -3642,6 +3642,155 @@ class TestHAComponent(unittest.TestCase):
             else:
                 sys.modules["homeassistant.components.websocket_api"] = prev_ws
 
+    def test_dark_load_optional_start_triggers_disambiguate_without_requiring_trigger(self) -> None:
+        """Optional start triggers softly disambiguate colliding dark loads without ever blocking manual starts."""
+        import custom_components.wattology.websocket_api as ws_mod
+        from custom_components.wattology.const import CONF_DARK_LOADS, DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+        from custom_components.wattology.core.dark_loads import (
+            detect_recent_dark_triggers,
+            find_dark_load_collisions,
+            match_dark_loads_live,
+            normalize_dark_loads_list,
+        )
+
+        # Two colliding ~1,400-1,480 W appliances on Phase A: Coffee Machine has an optional relay trigger; Kettle has none
+        raw_dls = [
+            {
+                "name": "Coffee Machine",
+                "area": "Kitchen",
+                "watts_total": 1400.0,
+                "phases": ["sensor.pa"],
+                "start_triggers": ["light.coffee_relay"],
+            },
+            {
+                "name": "Kettle",
+                "area": "Kitchen",
+                "watts_total": 1480.0,
+                "phases": ["sensor.pa"],
+            },
+            {
+                "name": "Office AC",
+                "area": "Office",
+                "watts_total": 1200.0,
+                "phases": ["sensor.pb"],
+                "start_triggers": ["script.send_ac_command"],
+            },
+            {
+                "name": "Space Heater",
+                "area": "Office",
+                "watts_total": 1240.0,
+                "phases": ["sensor.pb"],
+            },
+        ]
+        dls = normalize_dark_loads_list(raw_dls)
+        self.assertEqual(dls[0]["start_triggers"], ["light.coffee_relay"])
+        self.assertEqual(dls[1]["start_triggers"], [])
+
+        # Collision note acknowledges partial disambiguation by start trigger
+        colls = find_dark_load_collisions(dls)
+        self.assertEqual(len(colls), 2)
+        self.assertTrue(all(c.get("disambiguated_by_trigger") for c in colls))
+
+        # 1. Manual start (NO trigger fired): Coffee Machine STILL activates when residual matches ~1,390 W!
+        m_manual = match_dark_loads_live([dls[0]], {"sensor.pa": 1390.0, "sensor.pb": 0.0}, 1390.0)
+        self.assertIn("coffee_machine", m_manual)
+
+        # 2. Collision at 1,460 W on Phase A:
+        #    - Without trigger: Kettle (1,480 W) wins on pure L1 closeness (20 W vs 60 W)
+        m_no_trig = match_dark_loads_live(dls, {"sensor.pa": 1460.0, "sensor.pb": 0.0}, 1460.0)
+        self.assertEqual(set(m_no_trig.keys()), {"kettle"})
+        #    - With Coffee Machine trigger recently fired: Coffee Machine wins cleanly!
+        m_with_trig = match_dark_loads_live(
+            dls, {"sensor.pa": 1460.0, "sensor.pb": 0.0}, 1460.0, triggered_ids={"coffee_machine"}
+        )
+        self.assertEqual(set(m_with_trig.keys()), {"coffee_machine"})
+
+        # 3. Strict conservation: firing a trigger with no residual NEVER invents phantom watts!
+        m_empty = match_dark_loads_live(
+            dls, {"sensor.pa": 50.0, "sensor.pb": 0.0}, 50.0, triggered_ids={"coffee_machine"}
+        )
+        self.assertEqual(m_empty, {})
+
+        # 4. Script `last_triggered` timestamp detection within 180 s window
+        now_dt = dt.datetime(2026, 6, 1, 8, 30, 0, tzinfo=dt.timezone.utc)
+        now_ts = now_dt.timestamp()
+        recent_iso = (now_dt - dt.timedelta(seconds=45)).isoformat()
+        stale_iso = (now_dt - dt.timedelta(seconds=600)).isoformat()
+        recent_map = detect_recent_dark_triggers(
+            dls,
+            {
+                "script.send_ac_command": {
+                    "entity_id": "script.send_ac_command",
+                    "state": "off",
+                    "attributes": {"last_triggered": recent_iso},
+                }
+            },
+            now_ts=now_ts,
+        )
+        self.assertIn("office_ac", recent_map)
+        stale_map = detect_recent_dark_triggers(
+            dls,
+            {
+                "script.send_ac_command": {
+                    "entity_id": "script.send_ac_command",
+                    "state": "off",
+                    "attributes": {"last_triggered": stale_iso},
+                }
+            },
+            now_ts=now_ts,
+        )
+        self.assertNotIn("office_ac", stale_map)
+
+        # 5. End-to-end Coordinator: 300ms relay flash (`off -> on`, then back to `off`) disambiguates
+        #    Coffee Machine vs Kettle at 1,460 W; `reject_dark_load` clears the trigger boost immediately!
+        hass = _FakeHass([
+            {"entity_id": "sensor.tot", "state": "1660", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.pa", "state": "1560", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.pb", "state": "100", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.coffee_relay", "state": "off", "attributes": {"friendly_name": "Coffee Relay"}},
+            {"entity_id": "script.send_ac_command", "state": "off", "attributes": {"friendly_name": "Send AC Command"}},
+        ])
+        entry = types.SimpleNamespace(
+            entry_id="trig_1", data={}, options={CONF_DARK_LOADS: dls}, async_on_unload=lambda _cb: None
+        )
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": ["sensor.pa", "sensor.pb"],
+            "baseline_total": 200.0,
+            "baseline_by_phase": {"sensor.pa": 100.0, "sensor.pb": 100.0},
+            "features": [],
+            "metered_consumers": [],
+        }
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+
+        # Tracked entity IDs include configured start_triggers automatically
+        tracked = coord.get_tracked_entity_ids()
+        self.assertIn("light.coffee_relay", tracked)
+        self.assertIn("script.send_ac_command", tracked)
+
+        # Settings payload exposes trigger_entities
+        payload = ws_mod.build_settings_payload(hass)
+        trig_eids = {t["entity_id"] for t in payload["trigger_entities"]}
+        self.assertIn("light.coffee_relay", trig_eids)
+        self.assertIn("script.send_ac_command", trig_eids)
+
+        # Simulate 300ms relay flash event (`off -> on`), followed by relay already back to `off` 40s later
+        flash_ev = types.SimpleNamespace(data={
+            "entity_id": "light.coffee_relay",
+            "old_state": {"state": "off", "attributes": {}},
+            "new_state": {"state": "on", "attributes": {}},
+        })
+        coord._record_dark_trigger_event(flash_ev, now_ts=now_ts - 40.0)
+        live = coord.compute_live_rooms(force=True, now_ts=now_ts)
+        self.assertIn("coffee_machine", live["active_dark_loads"])
+        self.assertNotIn("kettle", live["active_dark_loads"])
+
+        # Rejecting Coffee Machine clears its trigger boost so Kettle/unidentified takes over cleanly
+        coord.reject_dark_load("coffee_machine", now_ts=now_ts + 5.0)
+        self.assertNotIn("coffee_machine", coord._dark_trigger_fired_ts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -374,7 +374,7 @@ def detect_momentary_power_triggers(
         events.sort(key=lambda x: x[0])
 
         pulse_times: list[float] = []
-        if eid.startswith("button."):
+        if eid.startswith(("button.", "input_button.", "event.")):
             for ts, st in events:
                 if st not in ("unavailable", "unknown", ""):
                     pulse_times.append(ts)
@@ -971,6 +971,7 @@ def estimate_current_room_power(
     prev_active_dark_ids: set[str] | None = None,
     dark_entity_ids: dict[str, str] | None = None,
     excluded_dark_ids: set[str] | None = None,
+    triggered_dark_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -1258,6 +1259,7 @@ def estimate_current_room_power(
             unaccounted_pre_dark,
             prev_active_ids=prev_active_dark_ids,
             excluded_ids=excluded_dark_ids,
+            triggered_ids=triggered_dark_ids,
         )
         if active_dark_loads:
             dl_by_id = {str(d.get("id") or ""): d for d in dark_loads if isinstance(d, dict)}

@@ -512,7 +512,14 @@ class PowerEstimator:
             for r in virtual_phase_residuals.values()
             if isinstance(r, dict) and r.get("parent") and not str(r.get("parent")).startswith("virtual:")
         ]
-        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + recipe_parents + metered_sensors + device_ids))
+        dark_trigger_ids = [
+            str(tid)
+            for dl in (cfg.dark_loads or [])
+            if isinstance(dl, dict)
+            for tid in (dl.get("start_triggers") or [])
+            if "." in str(tid)
+        ]
+        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + recipe_parents + metered_sensors + device_ids + dark_trigger_ids))
         all_id_set = set(all_ids)
         if prefetched_full_window:
             # Reuse only the sensors we actually need; drop unused candidate power sensors.
@@ -544,8 +551,9 @@ class PowerEstimator:
         momentary_triggers: list[dict[str, Any]] = []
         blackout_windows: list[tuple[float, float]] = []
         if not cfg.no_auto_blackout:
+            trigger_candidates = list(dict.fromkeys(device_ids + dark_trigger_ids))
             momentary_triggers, blackout_windows = detect_momentary_power_triggers(
-                history_by_entity, device_ids, total_sensor,
+                history_by_entity, trigger_candidates, total_sensor,
                 blackout_seconds=cfg.blackout_seconds,
             )
             if momentary_triggers:
