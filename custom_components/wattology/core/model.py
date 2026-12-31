@@ -211,12 +211,22 @@ def _parse_ts(ts: str) -> float | None:
     except (TypeError, ValueError):
         return None
 
+_CLIMATE_ACTIVE_ACTIONS = frozenset({"heating", "cooling", "drying", "preheating", "defrosting", "fan"})
+_CLIMATE_INACTIVE_STATES = frozenset({"off", "idle"})
+
+
 def _state_to_feature(entity_id: str, row: dict[str, Any]) -> float | None:
     st = str(row.get("state", "")).lower()
     if st in ("unavailable", "unknown", ""):
         return None
     if entity_id.startswith("media_player."):
         return 1.0 if st in _MEDIA_PLAYER_ACTIVE_STATES else 0.0
+    if entity_id.startswith("climate."):
+        attrs = row.get("attributes") or {}
+        hvac_action = str(attrs.get("hvac_action") or "").strip().lower()
+        if hvac_action:
+            return 1.0 if hvac_action in _CLIMATE_ACTIVE_ACTIONS else 0.0
+        return 0.0 if st in _CLIMATE_INACTIVE_STATES else 1.0
     if st != "on":
         return 0.0
     attrs = row.get("attributes") or {}
@@ -610,7 +620,7 @@ def build_event_dataset(
     phase_skew_s = 0.5
     if adaptive_timing and meter_period_s > 0.0:
         if eff_guard_s > 0.0:
-            eff_guard_s = max(eff_guard_s, min(60.0, 0.85 * meter_period_s))
+            eff_guard_s = max(eff_guard_s, min(120.0, 0.85 * meter_period_s))
         phase_skew_s = min(5.0, max(0.5, 0.10 * meter_period_s))
 
     # Memory safeguard: stride-downsample ultra-high-frequency meter series so
@@ -994,6 +1004,13 @@ def estimate_current_room_power(
         state_val = str(st.get("state", "")).lower()
         if eid.startswith("media_player."):
             return 1.0 if state_val in _MEDIA_PLAYER_ACTIVE_STATES else 0.0
+        if eid.startswith("climate."):
+            if state_val in ("unavailable", "unknown", ""):
+                return 0.0
+            hvac_action = str((st.get("attributes") or {}).get("hvac_action") or "").strip().lower()
+            if hvac_action:
+                return 1.0 if hvac_action in _CLIMATE_ACTIVE_ACTIONS else 0.0
+            return 0.0 if state_val in _CLIMATE_INACTIVE_STATES else 1.0
         if state_val != "on":
             return 0.0
         if use_brightness and eid.startswith("light."):
@@ -1807,10 +1824,11 @@ def build_transition_dataset(
         else:
             clusters[-1] = (clusters[-1][0], int(idx))
 
-    def _plateau_spread(vals: np.ndarray) -> float:
+    def _plateau_spread(vals: np.ndarray) -> float | None:
         if len(vals) < 2:
-            # Single-sample plateau carries higher uncertainty than multi-sample steady window
-            return 15.0
+            # Single-sample plateau: uncertainty is filled from the channel's observed
+            # multi-sample spread below so noisy/slow meters never overweight 1-sample rows.
+            return None
         med = float(np.median(vals))
         return 1.4826 * float(np.median(np.abs(vals - med)))
 
@@ -1821,8 +1839,8 @@ def build_transition_dataset(
     rows_t: list[float] = []
     rows_dph: dict[str, list[float]] = {ps: [] for ps in phase_sensors}
     rows_dm: dict[str, list[float]] = {ms: [] for ms in metered_power}
-    rows_nph: dict[str, list[float]] = {ps: [] for ps in phase_sensors}
-    rows_ntot: list[float] = []
+    rows_nph_raw: dict[str, list[tuple[float | None, float | None]]] = {ps: [] for ps in phase_sensors}
+    rows_ntot_raw: list[tuple[float | None, float | None]] = []
 
     for c_idx, (i_start, i_end) in enumerate(clusters):
         prev_bound = clusters[c_idx - 1][1] if c_idx > 0 else 0
@@ -1851,22 +1869,34 @@ def build_transition_dataset(
         rows_t.append(float(0.5 * (t[i_start] + t[i_end])))
         rows_dtot.append(float(np.median(y_total[post]) - np.median(y_total[pre])))
         if return_noise:
-            s_pre_t = _plateau_spread(y_total[pre])
-            s_post_t = _plateau_spread(y_total[post])
-            rows_ntot.append(s_pre_t * s_pre_t + s_post_t * s_post_t)
+            rows_ntot_raw.append((_plateau_spread(y_total[pre]), _plateau_spread(y_total[post])))
         for ps in phase_sensors:
             if ps in y_phases and len(y_phases[ps]) == n:
                 rows_dph[ps].append(float(np.median(y_phases[ps][post]) - np.median(y_phases[ps][pre])))
                 if return_noise:
-                    s_pre_p = _plateau_spread(y_phases[ps][pre])
-                    s_post_p = _plateau_spread(y_phases[ps][post])
-                    rows_nph[ps].append(s_pre_p * s_pre_p + s_post_p * s_post_p)
+                    rows_nph_raw[ps].append((_plateau_spread(y_phases[ps][pre]), _plateau_spread(y_phases[ps][post])))
         for ms, arr in metered_power.items():
             if len(arr) == n:
                 rows_dm[ms].append(float(np.median(arr[post]) - np.median(arr[pre])))
 
     if not rows_dX:
         return _empty_result()
+
+    def _resolve_noise_vars(pairs: list[tuple[float | None, float | None]]) -> list[float]:
+        if not pairs:
+            return []
+        obs = [s for pair in pairs for s in pair if s is not None]
+        fallback = max(15.0, 1.5 * float(np.median(obs))) if obs else 15.0
+        return [
+            (s0 if s0 is not None else fallback) ** 2 + (s1 if s1 is not None else fallback) ** 2
+            for s0, s1 in pairs
+        ]
+
+    rows_ntot = _resolve_noise_vars(rows_ntot_raw) if return_noise else []
+    rows_nph = {
+        ps: _resolve_noise_vars(v) if return_noise else []
+        for ps, v in rows_nph_raw.items()
+    }
 
     # Cap to the most recent `max_transitions` events (default 20,000) to bound fit time & memory
     if max_transitions > 0 and len(rows_dX) > max_transitions:

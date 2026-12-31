@@ -326,6 +326,24 @@ def compile_manual_topology(
     }
 
 
+def check_net_solar_meter_warnings(
+    total_sensor: str,
+    y_total: np.ndarray,
+) -> list[str]:
+    """Warn when the whole-house total meter regularly goes negative (net grid export with PV/battery)."""
+    if not total_sensor or total_sensor.startswith("virtual:") or len(y_total) < 20:
+        return []
+    neg_frac = float(np.mean(y_total < -50.0))
+    min_w = float(np.min(y_total))
+    if neg_frac >= 0.05 and min_w <= -100.0:
+        return [
+            f"{total_sensor} reports negative power ({neg_frac * 100:.0f}% of readings, down to {min_w:.0f} W), "
+            "indicating net grid import/export with solar or battery. "
+            "Solar swings add noise to modeled device wattages; if available, select a whole-house consumption sensor instead of net grid power."
+        ]
+    return []
+
+
 def check_phase_sum_warnings(
     total_sensor: str,
     phase_sensors: list[str],
@@ -401,12 +419,12 @@ def validate_topology_from_history(
             + [str(c).strip() for c in (circuit_sensors or {}).keys() if str(c).strip() and not str(c).strip().startswith("virtual:")]
         )
     )
-    if not real_channels:
-        return []
-
     t_tot, w_tot = _extract_watts_arrays(history_by_entity.get(tot, []))
     if len(t_tot) < 20:
         return []
+
+    if not real_channels:
+        return check_net_solar_meter_warnings(tot, w_tot)
 
     warnings: list[str] = []
     tot_n = len(t_tot)
@@ -473,6 +491,7 @@ def validate_topology_from_history(
             y_phases[ch] = y_real[ch]
             eval_channels.append(ch)
 
+    warnings.extend(check_net_solar_meter_warnings(tot, y_tot_eval))
     warnings.extend(check_phase_sum_warnings(tot, eval_channels, y_tot_eval, y_phases))
     return warnings
 
@@ -1668,6 +1687,7 @@ VIRTUAL_POWER_PLATFORMS = frozenset({
 })
 
 AGGREGATE_HELPER_PLATFORMS = frozenset({"group", "min_max"})
+NON_APPLIANCE_POWER_PLATFORMS = frozenset({"mobile_app"})
 
 
 def is_virtual_power_sensor(
@@ -1740,10 +1760,11 @@ def discover_metered_power_sensors(
         attrs = st.get("attributes") or {}
         if is_virtual_power_sensor(eid, attrs, platform_map):
             continue
-        if total_sensor:
-            plat = str((platform_map or {}).get(eid) or "").strip().lower()
-            if plat in AGGREGATE_HELPER_PLATFORMS:
-                continue
+        plat = str((platform_map or {}).get(eid) or "").strip().lower()
+        if plat in NON_APPLIANCE_POWER_PLATFORMS:
+            continue
+        if total_sensor and plat in AGGREGATE_HELPER_PLATFORMS:
+            continue
         if str(st.get("state", "")).lower() in ("unavailable", "unknown", ""):
             continue
         fname = str(attrs.get("friendly_name") or "")

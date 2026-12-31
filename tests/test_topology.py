@@ -1313,6 +1313,58 @@ class TestPowerTopology(unittest.TestCase):
         )
         self.assertEqual(metered, ["sensor.fridge_plug"])
 
+    def test_excludes_mobile_app_and_warns_on_net_solar_total_meter(self) -> None:
+        """mobile_app phone battery power sensors must be excluded from discovery, and net-solar negative total meters emit a warning."""
+        states = [
+            {"entity_id": "sensor.vue_net", "state": "1200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.fridge_plug", "state": "120", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.phone_battery_power", "state": "-7.5", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "sensor.tablet_battery_power", "state": "8.2", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+        ]
+        pmap = {
+            "sensor.vue_net": "emporia_vue",
+            "sensor.fridge_plug": "zha",
+            "sensor.phone_battery_power": "mobile_app",
+            "sensor.tablet_battery_power": "mobile_app",
+        }
+        metered = pnf.discover_metered_power_sensors(
+            states, "sensor.vue_net", [], platform_map=pmap
+        )
+        self.assertEqual(metered, ["sensor.fridge_plug"])
+
+        # Net-solar meter exporting -2000 W on 20% of readings triggers warning in validate_topology_from_history
+        t0 = dt.datetime(2026, 6, 1, 0, 0, tzinfo=dt.timezone.utc)
+        rows = [
+            {
+                "state": "-2000.0" if i < 10 else "1500.0",
+                "last_changed": (t0 + dt.timedelta(minutes=i * 2)).isoformat(),
+                "attributes": {"unit_of_measurement": "W"},
+            }
+            for i in range(50)
+        ]
+        from custom_components.wattology.core.topology import validate_topology_from_history
+
+        warns = validate_topology_from_history(
+            "sensor.vue_net", [], {}, {"sensor.vue_net": rows}
+        )
+        self.assertEqual(len(warns), 1)
+        self.assertIn("negative power", warns[0])
+        self.assertIn("-2000 W", warns[0])
+
+        # Pure positive house consumption meter triggers no warning
+        pos_rows = [
+            {
+                "state": "1200.0",
+                "last_changed": (t0 + dt.timedelta(minutes=i * 2)).isoformat(),
+                "attributes": {"unit_of_measurement": "W"},
+            }
+            for i in range(50)
+        ]
+        self.assertEqual(
+            validate_topology_from_history("sensor.vue_net", [], {}, {"sensor.vue_net": pos_rows}),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

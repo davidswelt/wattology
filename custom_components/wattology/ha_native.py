@@ -210,11 +210,17 @@ def _compact_sensor_rows(
     return CompactSeries(ts_arr, val_arr, unit="W")
 
 
-def _trim_control_row(row: Any, keep_brightness: bool) -> dict[str, Any]:
-    """Convert a controllable-entity State/dict into a minimal dict (only brightness if light).
+def _trim_control_row(
+    row: Any,
+    keep_brightness: bool,
+    keep_hvac_action: bool = False,
+) -> dict[str, Any]:
+    """Convert a controllable-entity State/dict into a minimal dict.
 
+    Retains `brightness` for `light.*` and `hvac_action` for `climate.*`.
     Prioritizes `last_updated` over `last_changed` so mid-session attribute changes
-    (such as dimming a light while it stays `on`) retain their actual event timestamp.
+    (dimming a light or a thermostat cycling `idle` <-> `heating` while staying in
+    `heat` mode) retain their actual event timestamp.
     """
     if isinstance(row, dict):
         ts_val = row.get("last_updated") or row.get("last_changed") or ""
@@ -222,10 +228,15 @@ def _trim_control_row(row: Any, keep_brightness: bool) -> dict[str, Any]:
             "state": str(row.get("state") or ""),
             "last_changed": str(ts_val),
         }
-        if keep_brightness:
-            attrs = row.get("attributes")
-            if isinstance(attrs, dict) and attrs.get("brightness") is not None:
-                out["attributes"] = {"brightness": attrs["brightness"]}
+        attrs = row.get("attributes")
+        if isinstance(attrs, dict):
+            kept: dict[str, Any] = {}
+            if keep_brightness and attrs.get("brightness") is not None:
+                kept["brightness"] = attrs["brightness"]
+            if keep_hvac_action and attrs.get("hvac_action") is not None:
+                kept["hvac_action"] = str(attrs["hvac_action"])
+            if kept:
+                out["attributes"] = kept
         return out
     ts_obj = getattr(row, "last_updated", None) or getattr(row, "last_changed", None)
     ts_str = ts_obj.isoformat() if isinstance(ts_obj, dt.datetime) else str(ts_obj or "")
@@ -233,12 +244,15 @@ def _trim_control_row(row: Any, keep_brightness: bool) -> dict[str, Any]:
         "state": str(getattr(row, "state", "")),
         "last_changed": ts_str,
     }
-    if keep_brightness:
-        attrs = getattr(row, "attributes", None)
-        if attrs is not None:
-            br = attrs.get("brightness")
-            if br is not None:
-                out["attributes"] = {"brightness": br}
+    attrs = getattr(row, "attributes", None)
+    if attrs is not None:
+        kept = {}
+        if keep_brightness and attrs.get("brightness") is not None:
+            kept["brightness"] = attrs["brightness"]
+        if keep_hvac_action and attrs.get("hvac_action") is not None:
+            kept["hvac_action"] = str(attrs["hvac_action"])
+        if kept:
+            out["attributes"] = kept
     return out
 
 
@@ -309,13 +323,22 @@ class NativeHAInterface(HAInterface):
                 if seid.startswith("sensor."):
                     out[seid] = _compact_sensor_rows(rows, default_unit=self._unit_by_eid.get(seid, "W"))
                 else:
-                    out[seid] = [_trim_control_row(r, keep_brightness=seid.startswith("light.")) for r in rows]
+                    out[seid] = [
+                        _trim_control_row(
+                            r,
+                            keep_brightness=seid.startswith("light."),
+                            keep_hvac_action=seid.startswith("climate."),
+                        )
+                        for r in rows
+                    ]
             return out
 
         from homeassistant.components.recorder import history as rec_history
 
         for idx, eid in enumerate(entity_ids, 1):
             is_light = eid.startswith("light.")
+            is_climate = eid.startswith("climate.")
+            need_attrs = is_light or is_climate
             raw_one = rec_history.get_significant_states(
                 self.hass,
                 start,
@@ -323,14 +346,21 @@ class NativeHAInterface(HAInterface):
                 entity_ids=[eid],
                 include_start_time_state=True,
                 significant_changes_only=False,
-                minimal_response=not is_light,
-                no_attributes=not is_light,
+                minimal_response=not need_attrs,
+                no_attributes=not need_attrs,
             )
             rows = (raw_one or {}).get(eid) or []
             if eid.startswith("sensor."):
                 out[eid] = _compact_sensor_rows(rows, default_unit=self._unit_by_eid.get(eid, "W"))
             else:
-                out[eid] = [_trim_control_row(r, keep_brightness=is_light) for r in rows]
+                out[eid] = [
+                    _trim_control_row(
+                        r,
+                        keep_brightness=is_light,
+                        keep_hvac_action=is_climate,
+                    )
+                    for r in rows
+                ]
             # Drop transient State list immediately before querying the next entity
             del raw_one, rows
             if progress_cb is not None:

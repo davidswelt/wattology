@@ -331,6 +331,80 @@ class TestReplayBundle(unittest.TestCase):
         )
         self.assertEqual(out_u2["sensor.tot"][0]["state"], "200.0")
 
+    def test_anonymize_redacts_group_feature_names_and_preserves_hvac_action(self) -> None:
+        """Anonymization must redact real names inside `group:...` feature names/overrides and keep climate hvac_action."""
+        raw_bundle = {
+            "schema_version": 2,
+            "anonymized": False,
+            "now": "2026-06-01T12:00:00+00:00",
+            "fit_config": {
+                "total_sensor": "sensor.main_meter",
+                "device_overrides": {
+                    "group:secret_study_light+secret_study_switch": 42.0,
+                },
+            },
+            "states": [
+                {
+                    "entity_id": "light.secret_study_light",
+                    "state": "on",
+                    "attributes": {"friendly_name": "Secret Study Light"},
+                },
+                {
+                    "entity_id": "switch.secret_study_switch",
+                    "state": "on",
+                    "attributes": {"friendly_name": "Secret Study Switch"},
+                },
+                {
+                    "entity_id": "climate.upstairs_heatpump",
+                    "state": "heat",
+                    "attributes": {"friendly_name": "Upstairs Heat Pump", "hvac_action": "heating"},
+                },
+            ],
+            "area_map": {"light.secret_study_light": "Secret Study"},
+            "device_map": {},
+            "entity_category_map": {},
+            "linked_groups": [],
+            "history": {
+                "climate.upstairs_heatpump": [
+                    {"state": "heat", "last_changed": "2026-06-01T11:00:00+00:00", "attributes": {"hvac_action": "idle"}},
+                    {"state": "heat", "last_changed": "2026-06-01T11:30:00+00:00", "attributes": {"hvac_action": "heating"}},
+                ]
+            },
+            "fitted_model": {
+                "features": [
+                    {
+                        "name": "group:secret_study_light+secret_study_switch",
+                        "area": "Secret Study",
+                        "members": ["light.secret_study_light", "switch.secret_study_switch"],
+                        "watts_total": 42.0,
+                    }
+                ],
+                "uncertain_devices": [
+                    {"key": "group:secret_study_light+secret_study_switch", "name": "Secret Study Lamp"}
+                ],
+                "fit": {
+                    "train_device_watts": [
+                        {"name": "group:secret_study_light+secret_study_switch", "watts_total": 40.0}
+                    ]
+                },
+            },
+        }
+        anon = anonymize_recording(raw_bundle)
+        raw_json = json.dumps(anon)
+        self.assertNotIn("secret_study", raw_json)
+        self.assertNotIn("Secret Study", raw_json)
+        self.assertNotIn("upstairs_heatpump", raw_json)
+        # Group feature name deterministically rewritten to group:ent_XXX+ent_YYY
+        feat_name = anon["fitted_model"]["features"][0]["name"]
+        self.assertTrue(feat_name.startswith("group:ent_"), feat_name)
+        self.assertIn(feat_name, anon["fit_config"]["device_overrides"])
+        self.assertEqual(anon["fitted_model"]["uncertain_devices"][0]["name"], feat_name)
+        # Climate hvac_action preserved in states & history
+        clim_state = next(s for s in anon["states"] if s["entity_id"].startswith("climate."))
+        self.assertEqual(clim_state["attributes"].get("hvac_action"), "heating")
+        clim_hist = anon["history"][clim_state["entity_id"]]
+        self.assertEqual([r["attributes"]["hvac_action"] for r in clim_hist], ["idle", "heating"])
+
 
 if __name__ == "__main__":
     unittest.main()

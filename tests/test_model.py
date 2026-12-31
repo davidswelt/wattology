@@ -2329,6 +2329,121 @@ class TestPowerModel(unittest.TestCase):
         self.assertEqual(groups[1].dominant_phases, ["A"])
         self.assertLess(groups[2].watts_total, 25.0)
 
+    def test_climate_hvac_action_training_and_live_evaluation(self) -> None:
+        """climate.* thermostats must track active hvac_action (heating/cooling) in training, ha_native trimming, and live eval."""
+        from custom_components.wattology.core import model as _model_mod
+        from custom_components.wattology.ha_native import _trim_control_row
+
+        # 1. _trim_control_row preserves hvac_action for climate.* and strips unrelated attrs
+        trimmed = _trim_control_row(
+            {
+                "state": "heat",
+                "last_updated": "2026-06-01T12:00:00+00:00",
+                "attributes": {"hvac_action": "heating", "current_temperature": 20.5},
+            },
+            keep_brightness=False,
+            keep_hvac_action=True,
+        )
+        self.assertEqual(trimmed["attributes"], {"hvac_action": "heating"})
+
+        # 2. _state_to_feature uses hvac_action when present, and falls back to mode != off/idle when absent
+        self.assertEqual(_model_mod._state_to_feature("climate.furnace", {"state": "heat", "attributes": {"hvac_action": "heating"}}), 1.0)
+        self.assertEqual(_model_mod._state_to_feature("climate.furnace", {"state": "heat", "attributes": {"hvac_action": "idle"}}), 0.0)
+        self.assertEqual(_model_mod._state_to_feature("climate.simple", {"state": "heat"}), 1.0)
+        self.assertEqual(_model_mod._state_to_feature("climate.simple", {"state": "off"}), 0.0)
+
+        # 3. Full training + live evaluation recovers 4500 W HVAC load while state stays 'heat'
+        base_dt = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _iso(sec: float) -> str:
+            return (base_dt + dt.timedelta(seconds=sec)).isoformat()
+
+        hvac_on = [(60, 240), (420, 600), (780, 960), (1140, 1320)]
+        clim_rows = [{"entity_id": "climate.main", "state": "heat", "last_changed": _iso(0), "attributes": {"hvac_action": "idle"}}]
+        for a, b in hvac_on:
+            clim_rows.append({"entity_id": "climate.main", "state": "heat", "last_changed": _iso(a), "attributes": {"hvac_action": "heating"}})
+            clim_rows.append({"entity_id": "climate.main", "state": "heat", "last_changed": _iso(b), "attributes": {"hvac_action": "idle"}})
+
+        tot_rows = []
+        for s in range(0, 1500, 10):
+            active = any(a <= s < b for a, b in hvac_on)
+            w = 500.0 + (4500.0 if active else 0.0)
+            tot_rows.append({"entity_id": "sensor.tot", "state": f"{w:.1f}", "last_changed": _iso(s), "attributes": {"unit_of_measurement": "W"}})
+
+        ts, X, y_ph, y_tot, _stats, _m = _model_mod.build_event_dataset(
+            {"sensor.tot": tot_rows, "climate.main": clim_rows},
+            ["climate.main"],
+            "sensor.tot",
+            [],
+            guard_seconds=5.0,
+        )
+        g = [pnf.FeatureGroup(name="climate.main", members=["climate.main"], area="Hall")]
+        pnf.fit_nnls_model(X, g, y_ph, y_tot, [], timestamps=ts, regression="delta", test_fraction=0.0)
+        self.assertAlmostEqual(g[0].watts_total, 4500.0, delta=50.0)
+
+        model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": [],
+            "baseline_total": 500.0,
+            "baseline_by_phase": {},
+            "features": [{"name": "climate.main", "members": ["climate.main"], "area": "Hall", "watts_total": 4500.0, "watts_by_phase": {}}],
+            "metered_consumers": [],
+        }
+        live_heat = _model_mod.estimate_current_room_power(
+            model,
+            {
+                "sensor.tot": {"state": "5000", "attributes": {"unit_of_measurement": "W"}},
+                "climate.main": {"state": "heat", "attributes": {"hvac_action": "heating"}},
+            },
+        )
+        live_idle = _model_mod.estimate_current_room_power(
+            model,
+            {
+                "sensor.tot": {"state": "500", "attributes": {"unit_of_measurement": "W"}},
+                "climate.main": {"state": "heat", "attributes": {"hvac_action": "idle"}},
+            },
+        )
+        self.assertAlmostEqual(live_heat["rooms"]["Hall"], 4500.0, delta=1.0)
+        self.assertAlmostEqual(live_idle["rooms"].get("Hall", 0.0), 0.0, delta=1.0)
+
+    def test_single_sample_plateau_noise_scales_with_channel_spread_and_120s_guard(self) -> None:
+        """Single-sample plateaus must not get tiny hardcoded 15 W spread on noisy meters, and 120s meters scale guard up to ~102s."""
+        from custom_components.wattology.core import model as _model_mod
+
+        base_dt = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _iso(sec: float) -> str:
+            return (base_dt + dt.timedelta(seconds=sec)).isoformat()
+
+        # 120s meter cadence -> effective_guard_s should be ~102s (0.85 * 120), not capped at 60s
+        tot_rows = [
+            {"entity_id": "sensor.vue_2min", "state": "1000.0", "last_changed": _iso(float(s)), "attributes": {"unit_of_measurement": "W"}}
+            for s in range(0, 120 * 30, 120)
+        ]
+        sw_rows = [
+            {"entity_id": "switch.a", "state": "off", "last_changed": _iso(0.0)},
+            {"entity_id": "switch.a", "state": "on", "last_changed": _iso(300.0)},
+        ]
+        _, _, _, _, stats, _ = _model_mod.build_event_dataset(
+            {"sensor.vue_2min": tot_rows, "switch.a": sw_rows},
+            ["switch.a"],
+            "sensor.vue_2min",
+            [],
+            guard_seconds=4.0,
+        )
+        self.assertAlmostEqual(stats["meter_period_s"], 120.0, delta=1.0)
+        self.assertAlmostEqual(stats["effective_guard_s"], 102.0, delta=1.0)
+
+        # Noisy multi-sample plateaus (spread ~200 W) vs a 1-sample plateau: 1-sample noise_var must be >= multi-sample median!
+        t = np.array([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100], dtype=float)
+        X = np.array([[0], [0], [0], [1], [1], [1], [1], [0], [1], [1], [1]], dtype=float)
+        y = np.array([1000, 1200, 800, 2000, 2250, 1750, 2000, 900, 2100, 1900, 2300], dtype=float)
+        _dX, _dph, _dtot, _dm, _nph, ntot = _model_mod.build_transition_dataset(
+            t, X, {}, y, {}, [], look_window_s=35.0, group_window_s=5.0, return_noise=True
+        )
+        self.assertGreaterEqual(len(ntot), 3)
+        self.assertGreater(float(np.max(ntot)), 40000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

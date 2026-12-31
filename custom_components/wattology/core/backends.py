@@ -59,6 +59,7 @@ from .model import (
     synthesize_virtual_total_series,
 )
 from .topology import (
+    check_net_solar_meter_warnings,
     check_phase_sum_warnings,
     compile_manual_topology,
     discover_dimmable_entities,
@@ -678,8 +679,11 @@ class PowerEstimator:
         history_by_entity.clear()
         history_span = summarize_history_span(ts, effective_hours)
 
-        # #6: Warn when configured phase/circuit sensors do not add up to total_sensor
-        # (e.g. grid import/export phases on a PV+battery home where total is net house load).
+        # #6: Warn when total_sensor goes negative (net grid export with PV/battery)
+        # or when configured phase/circuit sensors do not add up to total_sensor.
+        for msg in check_net_solar_meter_warnings(total_sensor, y_total):
+            model_warnings.append(msg)
+            self._log(f"Warning: {msg}")
         for msg in check_phase_sum_warnings(total_sensor, phase_sensors, y_total, y_phases):
             model_warnings.append(msg)
             self._log(f"Warning: {msg}")
