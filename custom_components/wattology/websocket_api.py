@@ -42,6 +42,7 @@ from .core.dark_loads import (
     normalize_dark_loads_list,
 )
 from .core.topology import (
+    check_recorder_config_warnings,
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
@@ -53,7 +54,7 @@ from .energy_dashboard import (
     async_read_energy_dashboard_prefs,
     get_energy_dashboard_status_sync,
 )
-from .ha_native import NativeHAInterface, snapshot_ha_context
+from .ha_native import NativeHAInterface, get_recorder_info_sync, snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -324,6 +325,15 @@ def build_settings_payload(
         effective_warnings = list(model.get("warnings") or []) if saved_sig == model_sig else []
     else:
         effective_warnings = []
+
+    # Surface live HA recorder configuration issues immediately (even while warming_up)
+    rec_warnings = check_recorder_config_warnings(
+        get_recorder_info_sync(hass),
+        cur_total,
+        cur_phases + list(cur_circuits.keys()),
+    )
+    if rec_warnings:
+        effective_warnings = list(dict.fromkeys([*rec_warnings, *effective_warnings]))
 
     # Configured dark loads (enriched with live state + virtual binary_sensor entity_id)
     dark_loads_norm = normalize_dark_loads_list(opts.get(CONF_DARK_LOADS))

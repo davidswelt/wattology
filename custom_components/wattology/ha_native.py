@@ -50,6 +50,79 @@ def state_obj_to_dict(st: Any) -> dict[str, Any]:
     }
 
 
+_RECORDER_CHECK_DOMAINS = frozenset({
+    "light",
+    "switch",
+    "fan",
+    "climate",
+    "media_player",
+    "humidifier",
+    "water_heater",
+    "vacuum",
+})
+
+
+def get_recorder_info_sync(
+    hass: Any,
+    states: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Read in-memory Home Assistant recorder retention (`keep_days`) and `entity_filter` exclusions.
+
+    Purely inspects in-memory attributes on the Recorder instance (no DB query, safe on event loop).
+    Returns `{}` when the recorder component is unavailable (e.g., headless tests).
+    """
+    if hass is None:
+        return {}
+    rec = None
+    try:
+        from homeassistant.components.recorder import get_instance
+
+        rec = get_instance(hass)
+    except Exception:
+        rec = None
+    if rec is None:
+        hdata = getattr(hass, "data", None)
+        if isinstance(hdata, dict):
+            rec = hdata.get("recorder_instance")
+    if rec is None:
+        return {}
+
+    info: dict[str, Any] = {"available": True}
+    raw_days = getattr(rec, "keep_days", None)
+    if raw_days is not None:
+        try:
+            info["keep_days"] = int(raw_days)
+        except (TypeError, ValueError):
+            pass
+
+    entity_filter = getattr(rec, "entity_filter", None)
+    if callable(entity_filter):
+        st_list = states
+        if st_list is None and getattr(hass, "states", None) is not None:
+            st_list = [state_obj_to_dict(s) for s in hass.states.async_all()]
+        excluded: list[str] = []
+        for st in st_list or ():
+            eid = str(st.get("entity_id") or "")
+            if "." not in eid:
+                continue
+            dom = eid.split(".", 1)[0]
+            relevant = dom in _RECORDER_CHECK_DOMAINS
+            if not relevant and dom == "sensor":
+                attrs = st.get("attributes") or {}
+                dc = str(attrs.get("device_class") or "").lower()
+                unit = str(attrs.get("unit_of_measurement") or "").strip()
+                relevant = dc == "power" or unit in _POWER_UNIT_TO_W
+            if not relevant:
+                continue
+            try:
+                if not entity_filter(eid):
+                    excluded.append(eid)
+            except Exception:
+                continue
+        info["excluded_entities"] = sorted(set(excluded))
+    return info
+
+
 def snapshot_ha_context(hass: Any) -> dict[str, Any]:
     """Capture a thread-safe snapshot of states, area_map, device_map, and config on the event loop."""
     states = [state_obj_to_dict(s) for s in hass.states.async_all()]
@@ -114,6 +187,7 @@ def snapshot_ha_context(hass: Any) -> dict[str, Any]:
         "entity_category_map": entity_category_map,
         "platform_map": platform_map,
         "energy_hints": extract_energy_dashboard_hints(get_energy_prefs_sync(hass)),
+        "recorder_info": get_recorder_info_sync(hass, states),
         "ha_config": ha_config,
     }
 
@@ -291,6 +365,9 @@ class NativeHAInterface(HAInterface):
 
     def get_energy_hints(self) -> dict[str, list[str]]:
         return dict(self._snapshot.get("energy_hints") or {})
+
+    def get_recorder_info(self) -> dict[str, Any]:
+        return dict(self._snapshot.get("recorder_info") or {})
 
     def get_config(self) -> dict[str, Any]:
         return dict(self._snapshot.get("ha_config") or {})

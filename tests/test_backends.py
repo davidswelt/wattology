@@ -559,6 +559,97 @@ class TestBackends(unittest.TestCase):
         lamp_feat = [f for f in m["features"] if "light.living_lamp" in f["members"]][0]
         self.assertAlmostEqual(lamp_feat["watts_total"], 110.0, delta=5.0)
 
+    def test_recorder_short_history_and_low_r2_warnings(self) -> None:
+        """Surface actionable UI warnings for recorder exclusions/retention, short (<48h) history, and low held-out R²."""
+        from types import SimpleNamespace
+        from custom_components.wattology.core.topology import check_recorder_config_warnings
+        from custom_components.wattology.ha_native import get_recorder_info_sync
+
+        # 1. get_recorder_info_sync + check_recorder_config_warnings
+        fake_rec = SimpleNamespace(
+            keep_days=3,
+            entity_filter=lambda eid: eid not in ("sensor.home_tot", "light.a", "light.b"),
+        )
+        fake_hass = SimpleNamespace(
+            data={"recorder_instance": fake_rec},
+            states=SimpleNamespace(
+                async_all=lambda: [
+                    {"entity_id": "sensor.home_tot", "state": "500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+                    {"entity_id": "light.a", "state": "on", "attributes": {}},
+                    {"entity_id": "light.b", "state": "off", "attributes": {}},
+                    {"entity_id": "sensor.temp", "state": "21", "attributes": {"device_class": "temperature"}},
+                ]
+            ),
+        )
+        rinfo = get_recorder_info_sync(fake_hass)
+        self.assertEqual(rinfo["keep_days"], 3)
+        self.assertEqual(rinfo["excluded_entities"], ["light.a", "light.b", "sensor.home_tot"])
+
+        r_warns = check_recorder_config_warnings(
+            rinfo, "sensor.home_tot", ["sensor.ph_a"], ["light.a", "light.b"]
+        )
+        joined_r = " | ".join(r_warns)
+        self.assertIn("sensor.home_tot is excluded from Home Assistant's recorder", joined_r)
+        self.assertIn("2 of 2 tracked controllable devices are excluded", joined_r)
+        self.assertIn("purge_keep_days=3", joined_r)
+
+        # Healthy recorder (keep_days=10, nothing excluded) emits zero warnings
+        self.assertEqual(
+            check_recorder_config_warnings(
+                {"available": True, "keep_days": 10, "excluded_entities": []},
+                "sensor.home_tot",
+                [],
+                ["light.a", "light.b"],
+            ),
+            [],
+        )
+
+        # 2. PowerEstimator.fit() surfaces short history (<48h when >=48h requested), recorder warning, and low R² (<0.30)
+        class RecorderFakeHA(FakeHAInterface):
+            def get_recorder_info(self) -> dict[str, Any]:
+                return {"available": True, "keep_days": 2, "excluded_entities": []}
+
+        rng = np.random.default_rng(7)
+        t0 = dt.datetime(2026, 6, 15, 0, 0, tzinfo=dt.timezone.utc)
+        n = 150  # 12.5 hours at 5-minute intervals
+        ts_iso = [(t0 + dt.timedelta(minutes=5 * i)).isoformat() for i in range(n)]
+        lamp = np.array([1.0 if (i % 10) < 4 else 0.0 for i in range(n)], dtype=float)
+        # Huge unmonitored random swings -> held-out test R² < 0.30
+        noisy_tot = np.maximum(50.0, 1500.0 + 10.0 * lamp + rng.normal(0.0, 900.0, n))
+        states = [
+            {"entity_id": "sensor.home_tot", "state": "1500", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.k", "state": "off", "attributes": {}},
+        ]
+        hist = {
+            "sensor.home_tot": [
+                {"state": f"{float(v):.1f}", "last_changed": ts_iso[i], "attributes": {"unit_of_measurement": "W"}}
+                for i, v in enumerate(noisy_tot)
+            ],
+            "light.k": [
+                {"state": "on" if lamp[i] > 0.5 else "off", "last_changed": ts_iso[i], "attributes": {}}
+                for i in range(n)
+            ],
+        }
+        m = pe.PowerEstimator(
+            ha=RecorderFakeHA(states, {"light.k": "Kitchen"}, {}, hist),
+            store=pe.MemoryModelStore(),
+        ).fit(
+            pe.FitConfig(
+                total_sensor="sensor.home_tot",
+                phase_sensors="none",
+                metered_sensors="none",
+                hours=720.0,
+                guard_seconds=0.0,
+                no_auto_blackout=True,
+                fresh_start=True,
+            ),
+            now=t0 + dt.timedelta(minutes=5 * n),
+        )
+        warns_txt = " | ".join(m["warnings"])
+        self.assertIn("purge_keep_days=2", warns_txt)
+        self.assertIn("meter history is available so far", warns_txt)
+        self.assertIn("Low model fit", warns_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

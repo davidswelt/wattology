@@ -326,6 +326,58 @@ def compile_manual_topology(
     }
 
 
+def check_recorder_config_warnings(
+    recorder_info: dict[str, Any] | None,
+    total_sensor: str,
+    phase_sensors: list[str] | None = None,
+    device_ids: list[str] | None = None,
+) -> list[str]:
+    """Return actionable warnings when HA recorder retention or filters starve Wattology of history."""
+    if not isinstance(recorder_info, dict) or not recorder_info:
+        return []
+    warnings: list[str] = []
+    excluded = {str(e) for e in (recorder_info.get("excluded_entities") or []) if e}
+
+    tot = str(total_sensor or "").strip()
+    if tot and tot.lower() != "auto" and not tot.startswith("virtual:") and tot in excluded:
+        warnings.append(
+            f"{tot} is excluded from Home Assistant's recorder — Wattology cannot learn loads until it is recorded in your recorder configuration."
+        )
+
+    real_phases = [
+        str(p).strip()
+        for p in (phase_sensors or [])
+        if str(p).strip() and not str(p).strip().startswith("virtual:")
+    ]
+    excl_phases = [p for p in real_phases if p in excluded]
+    if excl_phases:
+        preview = ", ".join(excl_phases[:4]) + (f" (+{len(excl_phases) - 4} more)" if len(excl_phases) > 4 else "")
+        warnings.append(
+            f"Configured phase/circuit sensor(s) ({preview}) are excluded from Home Assistant's recorder."
+        )
+
+    devs = [str(d) for d in (device_ids or []) if d]
+    if devs and excluded:
+        n_excl = sum(1 for d in devs if d in excluded)
+        if n_excl > 0 and ((n_excl / len(devs)) >= 0.50 and (len(devs) >= 5 or n_excl == len(devs))):
+            warnings.append(
+                f"{n_excl} of {len(devs)} tracked controllable devices are excluded from Home Assistant's recorder — check your recorder include/exclude rules."
+            )
+
+    raw_days = recorder_info.get("keep_days")
+    if raw_days is not None:
+        try:
+            keep_days = int(raw_days)
+            if 0 < keep_days < 7:
+                warnings.append(
+                    f"Home Assistant recorder retention (purge_keep_days={keep_days}) is under 7 days. "
+                    "Increasing it to at least 10 days improves modeled wattage accuracy for rarely used devices."
+                )
+        except (TypeError, ValueError):
+            pass
+    return warnings
+
+
 def check_net_solar_meter_warnings(
     total_sensor: str,
     y_total: np.ndarray,
