@@ -44,7 +44,7 @@ class ShowACPhasesSwitch(SwitchEntity):
         self._coordinator = coordinator
         self._residuals_switch = residuals_switch
         self._attr_unique_id = f"{entry_id}_show_ac_phases"
-        self._attr_name = "Show AC Phases"
+        self._attr_name = "Show Mains"
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry_id)},
             name="Wattology",

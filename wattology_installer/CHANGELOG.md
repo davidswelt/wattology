@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.19
+
+- **Thermostat (`climate.*`) `hvac_action` tracking**:
+  - Preserves `hvac_action` from Home Assistant recorder history and live states so `climate.*` entities track actual active heating/cooling (`heating`, `cooling`, `drying`, `preheating`, `defrosting`, `fan`) instead of staying constant in `heat`/`cool` mode.
+- **Delayed-start / ramping load recovery & noisy-meter robustness**:
+  - Added physics-based recovery for loads that ramp up or start shortly after their HA switch toggles.
+  - Scaled single-sample plateau uncertainty from each channel's observed multi-sample spread so unverified 1-sample rows no longer dominate slow or noisy meters.
+- **Start triggers for Unmetered Appliances**:
+  - Added optional HA start triggers (scripts, buttons, switches, relays) in Settings to softly disambiguate unmetered appliances with similar wattages while still detecting manual starts automatically.
+- **Actionable health warnings & sensor hygiene**:
+  - Surfaces Settings warnings for Home Assistant `recorder` configuration issues (`purge_keep_days < 7` or excluded meters/tracked entities, even while `warming_up`), short (`< 48 h`) history, negative net-solar total meters, and low held-out `R²`.
+  - Excluded `mobile_app` phone/tablet battery power sensors from metered-consumer auto-discovery.
+- **UI terminology consistency & Debug Snapshot privacy**:
+  - Unified UI copy across Overview, Settings, config/options flows, and entities (`Modeled`, `Mains`, `Unexplained`, `Learn Loads`, `Observed in the last hour` / `+ Track`, `Run Audit` / `AI Energy Audit`).
+  - Redacted real entity/room names inside `group:...` feature names and overrides when exporting anonymized Debug Snapshots.
+
 ## 0.1.18
 
 - **Adaptive timing fix on downsampled fast meters (#1)**:

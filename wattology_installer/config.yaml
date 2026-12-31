@@ -1,5 +1,5 @@
 name: Wattology Installer
-version: "0.1.18"
+version: "0.1.19"
 slug: wattology_installer
 stage: deprecated
 description: "DEPRECATED: Install and update Wattology directly via Home Assistant Marketplace / HACS instead."

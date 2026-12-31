@@ -29,11 +29,14 @@ from .model import CompactSeries, _channel_short_label, _parse_ts, estimate_curr
 
 MIN_DARK_LOAD_WATTS = 300.0
 TURN_ON_RATIO = 0.85
+TRIGGER_TURN_ON_RATIO = 0.75
 STAY_ON_RATIO = 0.72
 OVERALLOC_TOL_MIN_W = 90.0
 OVERALLOC_TOL_FRAC = 0.15
 UNDERALLOC_TOL_MIN_W = 250.0
 UNDERALLOC_TOL_FRAC = 0.25
+START_TRIGGER_WINDOW_S = 180.0
+TRIGGER_MATCH_BONUS_W = 150.0
 HYPOTHESIS_WINDOW_S = 3600.0
 HYPOTHESIS_MIN_DURATION_S = 20.0
 HYPOTHESIS_MIN_CLUSTER_DURATION_S = 30.0
@@ -173,6 +176,15 @@ def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> di
             idx += 1
 
     all_phases = sorted({p for s in sigs for p in s["phases"]})
+    raw_triggers = raw.get("start_triggers")
+    if isinstance(raw_triggers, str):
+        raw_triggers = [x.strip() for x in raw_triggers.split(",")]
+    start_triggers: list[str] = []
+    if isinstance(raw_triggers, (list, tuple, set)):
+        for item in raw_triggers:
+            tid = str(item or "").strip()
+            if "." in tid and tid not in start_triggers:
+                start_triggers.append(tid)
     return {
         "id": dl_id,
         "name": name[:60],
@@ -183,6 +195,7 @@ def normalize_dark_load(raw: Any, *, existing_ids: set[str] | None = None) -> di
         "phase_label": primary["phase_label"],
         "all_phases": all_phases,
         "signatures": sigs,
+        "start_triggers": start_triggers,
     }
 
 
@@ -229,15 +242,87 @@ def find_dark_load_collisions(dark_loads: list[dict[str, Any]], *, rel_tol: floa
             if matched_pair is not None:
                 sa, sb = matched_pair
                 scope_lbl = sa.get("phase_label") or sb.get("phase_label") or "whole-house total"
+                tr_a = set(a.get("start_triggers") or [])
+                tr_b = set(b.get("start_triggers") or [])
+                has_disambig = bool((tr_a or tr_b) and tr_a != tr_b)
+                if has_disambig:
+                    msg = (
+                        f"{a['name']} ({sa['watts_total']:.0f} W) and {b['name']} ({sb['watts_total']:.0f} W) share {scope_lbl} "
+                        "with similar wattage (start trigger disambiguates HA-started runs; manual starts may still be ambiguous)."
+                    )
+                else:
+                    msg = (
+                        f"{a['name']} ({sa['watts_total']:.0f} W) and {b['name']} ({sb['watts_total']:.0f} W) share {scope_lbl} "
+                        "with similar wattage and may be ambiguous when running."
+                    )
                 collisions.append({
                     "ids": [a["id"], b["id"]],
                     "names": [a["name"], b["name"]],
-                    "message": (
-                        f"{a['name']} ({sa['watts_total']:.0f} W) and {b['name']} ({sb['watts_total']:.0f} W) share {scope_lbl} "
-                        "with similar wattage and may be ambiguous when running."
-                    ),
+                    "disambiguated_by_trigger": has_disambig,
+                    "message": msg,
                 })
     return collisions
+
+
+def detect_recent_dark_triggers(
+    dark_loads: list[dict[str, Any]],
+    states_by_id: dict[str, dict[str, Any]],
+    *,
+    now_ts: float,
+    prev_trigger_ts: dict[str, float] | None = None,
+    window_s: float = START_TRIGGER_WINDOW_S,
+) -> dict[str, float]:
+    """Return `{dark_load_id: last_fired_ts}` for appliances whose optional start trigger fired recently.
+
+    Start triggers are strictly an optional soft disambiguation signal: an appliance
+    without a recent trigger still matches normally via residual power whenever it is
+    turned on manually.
+    """
+    active: dict[str, float] = {}
+    valid_ids = {str(d.get("id") or "") for d in dark_loads if isinstance(d, dict) and d.get("id")}
+    for dl_id, ts in (prev_trigger_ts or {}).items():
+        if dl_id in valid_ids and 0.0 <= (now_ts - float(ts)) <= window_s:
+            active[dl_id] = float(ts)
+
+    for dl in dark_loads:
+        if not isinstance(dl, dict):
+            continue
+        dl_id = str(dl.get("id") or "")
+        triggers = dl.get("start_triggers") or []
+        if not dl_id or not triggers:
+            continue
+        for tid in triggers:
+            st = states_by_id.get(str(tid))
+            if not isinstance(st, dict):
+                continue
+            state_str = str(st.get("state") or "").strip().lower()
+            if state_str in ("unknown", "unavailable", ""):
+                continue
+            attrs = st.get("attributes") or {}
+            dom = str(tid).split(".", 1)[0].lower()
+            cand_ts: float | None = None
+            if dom in ("script", "automation", "remote"):
+                lt = attrs.get("last_triggered")
+                if lt:
+                    cand_ts = _parse_ts(str(lt))
+                if cand_ts is None and state_str == "on":
+                    lc = st.get("last_changed") or st.get("last_updated")
+                    cand_ts = _parse_ts(str(lc)) if lc else None
+            elif dom in ("button", "input_button", "event"):
+                cand_ts = _parse_ts(str(st.get("state") or ""))
+                if cand_ts is None:
+                    lc = st.get("last_changed") or st.get("last_updated")
+                    cand_ts = _parse_ts(str(lc)) if lc else None
+            else:
+                # switch / light / input_boolean: only an ON state counts as a start trigger
+                # (live event listener captures sub-second relay flashes into `prev_trigger_ts`).
+                if state_str == "on":
+                    lc = st.get("last_changed") or st.get("last_updated")
+                    cand_ts = _parse_ts(str(lc)) if lc else None
+            if cand_ts is not None and 0.0 <= (now_ts - cand_ts) <= window_s:
+                if cand_ts > active.get(dl_id, -1.0):
+                    active[dl_id] = cand_ts
+    return active
 
 
 def match_dark_loads_live(
@@ -246,17 +331,21 @@ def match_dark_loads_live(
     resid_total: float | None,
     prev_active_ids: set[str] | None = None,
     excluded_ids: set[str] | None = None,
+    triggered_ids: set[str] | None = None,
 ) -> dict[str, float]:
     """Match configured dark loads against live post-HA residuals with hysteresis & conservation.
 
     Ranks valid subsets within lower/upper guards by closest symmetric L1 power match
-    (plus a small parsimony penalty favoring single-device explanations and mild hysteresis).
+    (plus a small parsimony penalty favoring single-device explanations, mild hysteresis,
+    and a soft disambiguation bonus for appliances whose optional HA start trigger fired
+    recently—without ever requiring a trigger for manually started appliances).
     Returns `{dark_load_id: attributed_watts}` for currently active dark loads.
     """
     if not dark_loads:
         return {}
     prev_set = prev_active_ids or set()
     excl_set = excluded_ids or set()
+    trig_set = triggered_ids or set()
     has_phases = bool(resid_by_phase)
     avail_tot = max(0.0, float(resid_total)) if resid_total is not None else (
         sum(max(0.0, float(v)) for v in resid_by_phase.values()) if has_phases else 0.0
@@ -270,7 +359,12 @@ def match_dark_loads_live(
         dl_id = str(dl.get("id") or "")
         if not dl_id or dl_id in excl_set:
             continue
-        ratio_req = STAY_ON_RATIO if dl_id in prev_set else TURN_ON_RATIO
+        if dl_id in prev_set:
+            ratio_req = STAY_ON_RATIO
+        elif dl_id in trig_set:
+            ratio_req = TRIGGER_TURN_ON_RATIO
+        else:
+            ratio_req = TURN_ON_RATIO
         for sig in dark_load_signatures(dl):
             wt = float(sig.get("watts_total") or 0.0)
             if wt < MIN_DARK_LOAD_WATTS:
@@ -294,7 +388,7 @@ def match_dark_loads_live(
     # Exact subset search (up to 3 simultaneous distinct appliances when <= 12 candidates; greedy otherwise)
     max_k = min(3, len({c["id"] for c in candidates}))
 
-    def _score_subset(sub: tuple[dict[str, Any], ...]) -> tuple[float, int, float] | None:
+    def _score_subset(sub: tuple[dict[str, Any], ...]) -> tuple[float, float, int, int] | None:
         sum_by_p: dict[str, float] = {}
         tol_by_p: dict[str, float] = {}
         has_prev_by_p: dict[str, bool] = {}
@@ -372,15 +466,16 @@ def match_dark_loads_live(
             unexplained = max(0.0, avail_tot - sum_all)
 
         # Rank valid subsets by symmetric L1 closeness |r_p - assigned_p|, with a small
-        # parsimony penalty (35 W per extra simultaneous device) and mild hysteresis (40 W)
-        # so the closest matching single appliance always wins.
+        # parsimony penalty (35 W per extra simultaneous device), mild hysteresis (40 W),
+        # and a soft disambiguation bonus (150 W) for recently fired optional start triggers.
         kept_prev = sum(1 for dl in sub if dl["id"] in prev_set)
+        trig_hits = sum(1 for dl in sub if dl["id"] in trig_set)
         l1_err = unexplained + overalloc
-        cost = l1_err + 35.0 * (len(sub) - 1) - 40.0 * kept_prev
-        return (cost, l1_err, -kept_prev)
+        cost = l1_err + 35.0 * (len(sub) - 1) - 40.0 * kept_prev - TRIGGER_MATCH_BONUS_W * trig_hits
+        return (cost, l1_err, -trig_hits, -kept_prev)
 
     best_sub: tuple[dict[str, Any], ...] = ()
-    best_score: tuple[float, int, float] | None = None
+    best_score: tuple[float, float, int, int] | None = None
 
     if len(candidates) <= 12:
         for k in range(1, max_k + 1):
@@ -400,14 +495,19 @@ def match_dark_loads_live(
         chosen_ids: set[str] = set()
         ordered = sorted(
             candidates,
-            key=lambda d: (d["id"] not in prev_set, -float(d["watts_total"])),
+            key=lambda d: (d["id"] not in prev_set, d["id"] not in trig_set, -float(d["watts_total"])),
         )
         for dl in ordered:
             if dl["id"] in chosen_ids:
                 continue
             wt = float(dl["watts_total"])
             bp = dl.get("watts_by_phase") or {}
-            ratio_req = STAY_ON_RATIO if dl["id"] in prev_set else TURN_ON_RATIO
+            if dl["id"] in prev_set:
+                ratio_req = STAY_ON_RATIO
+            elif dl["id"] in trig_set:
+                ratio_req = TRIGGER_TURN_ON_RATIO
+            else:
+                ratio_req = TURN_ON_RATIO
             if has_phases and bp and all(ps in rem_p for ps in bp):
                 if all(rem_p[ps] >= ratio_req * w_p for ps, w_p in bp.items()):
                     chosen.append(dl)

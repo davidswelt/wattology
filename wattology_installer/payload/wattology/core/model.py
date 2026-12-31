@@ -211,12 +211,22 @@ def _parse_ts(ts: str) -> float | None:
     except (TypeError, ValueError):
         return None
 
+_CLIMATE_ACTIVE_ACTIONS = frozenset({"heating", "cooling", "drying", "preheating", "defrosting", "fan"})
+_CLIMATE_INACTIVE_STATES = frozenset({"off", "idle"})
+
+
 def _state_to_feature(entity_id: str, row: dict[str, Any]) -> float | None:
     st = str(row.get("state", "")).lower()
     if st in ("unavailable", "unknown", ""):
         return None
     if entity_id.startswith("media_player."):
         return 1.0 if st in _MEDIA_PLAYER_ACTIVE_STATES else 0.0
+    if entity_id.startswith("climate."):
+        attrs = row.get("attributes") or {}
+        hvac_action = str(attrs.get("hvac_action") or "").strip().lower()
+        if hvac_action:
+            return 1.0 if hvac_action in _CLIMATE_ACTIVE_ACTIONS else 0.0
+        return 0.0 if st in _CLIMATE_INACTIVE_STATES else 1.0
     if st != "on":
         return 0.0
     attrs = row.get("attributes") or {}
@@ -374,7 +384,7 @@ def detect_momentary_power_triggers(
         events.sort(key=lambda x: x[0])
 
         pulse_times: list[float] = []
-        if eid.startswith("button."):
+        if eid.startswith(("button.", "input_button.", "event.")):
             for ts, st in events:
                 if st not in ("unavailable", "unknown", ""):
                     pulse_times.append(ts)
@@ -971,6 +981,7 @@ def estimate_current_room_power(
     prev_active_dark_ids: set[str] | None = None,
     dark_entity_ids: dict[str, str] | None = None,
     excluded_dark_ids: set[str] | None = None,
+    triggered_dark_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Calculate each room's current estimated power consumption (W) from live HA states.
 
@@ -993,6 +1004,13 @@ def estimate_current_room_power(
         state_val = str(st.get("state", "")).lower()
         if eid.startswith("media_player."):
             return 1.0 if state_val in _MEDIA_PLAYER_ACTIVE_STATES else 0.0
+        if eid.startswith("climate."):
+            if state_val in ("unavailable", "unknown", ""):
+                return 0.0
+            hvac_action = str((st.get("attributes") or {}).get("hvac_action") or "").strip().lower()
+            if hvac_action:
+                return 1.0 if hvac_action in _CLIMATE_ACTIVE_ACTIONS else 0.0
+            return 0.0 if state_val in _CLIMATE_INACTIVE_STATES else 1.0
         if state_val != "on":
             return 0.0
         if use_brightness and eid.startswith("light."):
@@ -1258,6 +1276,7 @@ def estimate_current_room_power(
             unaccounted_pre_dark,
             prev_active_ids=prev_active_dark_ids,
             excluded_ids=excluded_dark_ids,
+            triggered_ids=triggered_dark_ids,
         )
         if active_dark_loads:
             dl_by_id = {str(d.get("id") or ""): d for d in dark_loads if isinstance(d, dict)}
@@ -1805,10 +1824,11 @@ def build_transition_dataset(
         else:
             clusters[-1] = (clusters[-1][0], int(idx))
 
-    def _plateau_spread(vals: np.ndarray) -> float:
+    def _plateau_spread(vals: np.ndarray) -> float | None:
         if len(vals) < 2:
-            # Single-sample plateau carries higher uncertainty than multi-sample steady window
-            return 15.0
+            # Single-sample plateau: uncertainty is filled from the channel's observed
+            # multi-sample spread below so noisy/slow meters never overweight 1-sample rows.
+            return None
         med = float(np.median(vals))
         return 1.4826 * float(np.median(np.abs(vals - med)))
 
@@ -1819,8 +1839,8 @@ def build_transition_dataset(
     rows_t: list[float] = []
     rows_dph: dict[str, list[float]] = {ps: [] for ps in phase_sensors}
     rows_dm: dict[str, list[float]] = {ms: [] for ms in metered_power}
-    rows_nph: dict[str, list[float]] = {ps: [] for ps in phase_sensors}
-    rows_ntot: list[float] = []
+    rows_nph_raw: dict[str, list[tuple[float | None, float | None]]] = {ps: [] for ps in phase_sensors}
+    rows_ntot_raw: list[tuple[float | None, float | None]] = []
 
     for c_idx, (i_start, i_end) in enumerate(clusters):
         prev_bound = clusters[c_idx - 1][1] if c_idx > 0 else 0
@@ -1849,22 +1869,34 @@ def build_transition_dataset(
         rows_t.append(float(0.5 * (t[i_start] + t[i_end])))
         rows_dtot.append(float(np.median(y_total[post]) - np.median(y_total[pre])))
         if return_noise:
-            s_pre_t = _plateau_spread(y_total[pre])
-            s_post_t = _plateau_spread(y_total[post])
-            rows_ntot.append(s_pre_t * s_pre_t + s_post_t * s_post_t)
+            rows_ntot_raw.append((_plateau_spread(y_total[pre]), _plateau_spread(y_total[post])))
         for ps in phase_sensors:
             if ps in y_phases and len(y_phases[ps]) == n:
                 rows_dph[ps].append(float(np.median(y_phases[ps][post]) - np.median(y_phases[ps][pre])))
                 if return_noise:
-                    s_pre_p = _plateau_spread(y_phases[ps][pre])
-                    s_post_p = _plateau_spread(y_phases[ps][post])
-                    rows_nph[ps].append(s_pre_p * s_pre_p + s_post_p * s_post_p)
+                    rows_nph_raw[ps].append((_plateau_spread(y_phases[ps][pre]), _plateau_spread(y_phases[ps][post])))
         for ms, arr in metered_power.items():
             if len(arr) == n:
                 rows_dm[ms].append(float(np.median(arr[post]) - np.median(arr[pre])))
 
     if not rows_dX:
         return _empty_result()
+
+    def _resolve_noise_vars(pairs: list[tuple[float | None, float | None]]) -> list[float]:
+        if not pairs:
+            return []
+        obs = [s for pair in pairs for s in pair if s is not None]
+        fallback = max(15.0, 1.5 * float(np.median(obs))) if obs else 15.0
+        return [
+            (s0 if s0 is not None else fallback) ** 2 + (s1 if s1 is not None else fallback) ** 2
+            for s0, s1 in pairs
+        ]
+
+    rows_ntot = _resolve_noise_vars(rows_ntot_raw) if return_noise else []
+    rows_nph = {
+        ps: _resolve_noise_vars(v) if return_noise else []
+        for ps, v in rows_nph_raw.items()
+    }
 
     # Cap to the most recent `max_transitions` events (default 20,000) to bound fit time & memory
     if max_transitions > 0 and len(rows_dX) > max_transitions:
@@ -2307,7 +2339,243 @@ def _refine_thermostatic_loads(
                     )
         w_tot_m[0] = max(0.0, float(np.median(ytot_res - (X_m @ w_tot_m[1:]))))
 
+    delayed_info = _refine_delayed_start_loads(
+        ts_m,
+        X_m,
+        yp_resid_map,
+        ytot_res,
+        p_weights,
+        w_tot_m,
+        present_phases,
+        groups,
+        already_refined=set(thermo_info.keys()),
+    )
+    if delayed_info:
+        thermo_info.update(delayed_info)
+
     return thermo_info
+
+
+def _refine_delayed_start_loads(
+    ts_m: np.ndarray,
+    X_m: np.ndarray,
+    yp_resid_map: dict[str, np.ndarray],
+    ytot_res: np.ndarray,
+    p_weights: dict[str, np.ndarray],
+    w_tot_m: np.ndarray,
+    present_phases: list[str],
+    groups: list[FeatureGroup],
+    already_refined: set[int] | None = None,
+    min_episodes: int = 3,
+    min_episode_s: float = 120.0,
+    skip_s: float = 50.0,
+    post_skip_s: float = 60.0,
+    bg_window_s: float = 180.0,
+    fallback_bg_window_s: float = 600.0,
+    min_settled_watts: float = 40.0,
+    min_z: float = 4.5,
+    min_consistency: float = 0.70,
+    max_step_dt_s: float = 3600.0,
+) -> dict[int, dict[str, Any]]:
+    """Recover non-light loads whose power lags or ramps after HA turns them ON.
+
+    Compressors, inverter A/Cs, heat pumps, and dehumidifiers frequently wait
+    15–90 s after HA switches them `on` before drawing load (or ramp slowly),
+    so Stage 1 delta regression right around the toggle sees ~0 W.
+
+    For each non-light binary feature not already refined as immediate-peak
+    thermostatic, this pass evaluates each channel independently over the
+    settled mid-run window `[t_on + skip_s, t_off]` against local pre-ON and
+    post-shutdown (`t_off + post_skip_s`) baselines. A channel is accepted only
+    when signed excess power is statistically clear (`med >= 40 W`, `z >= 4.5`,
+    `consistency >= 70%` across `>= 3` episodes) AND substantially larger than
+    Stage 1's delta estimate (`w_delta < 0.70 * w_settled`, gap `>= 40 W`),
+    preserving instant-step switches untouched.
+    """
+    n_m, n_feat = X_m.shape
+    if n_feat == 0 or n_m < 10:
+        return {}
+
+    has_all_phases = len(p_weights) == len(present_phases) and len(present_phases) > 0
+    eval_channels: list[tuple[str | None, np.ndarray, np.ndarray]] = []
+    if has_all_phases:
+        for ps in present_phases:
+            if ps in yp_resid_map and ps in p_weights:
+                eval_channels.append((ps, yp_resid_map[ps], p_weights[ps][1:]))
+    if not eval_channels:
+        eval_channels = [(None, ytot_res, w_tot_m[1:])]
+
+    skip_set = set(already_refined or ())
+    delayed_info: dict[int, dict[str, Any]] = {}
+    any_updated = False
+
+    for j, grp in enumerate(groups):
+        if j in skip_set:
+            continue
+        if grp.brightness_members or grp.unrecorded_brightness:
+            continue
+        if grp.members and all(str(m).startswith("light.") for m in grp.members):
+            continue
+
+        x_on = X_m[:, j] >= 0.85
+        x_off = X_m[:, j] < 0.10
+
+        # Extract contiguous ON episodes with their bounding next-ON timestamps
+        raw_eps: list[tuple[int, int, float, float]] = []
+        idx = 0
+        while idx < n_m:
+            if not x_on[idx]:
+                idx += 1
+                continue
+            i0 = idx
+            while idx < n_m and x_on[idx]:
+                idx += 1
+            i1 = idx - 1
+            t_on = float(ts_m[i0])
+            t_off = float(ts_m[i1 + 1]) if (i1 + 1) < n_m else float(ts_m[i1])
+            if (t_off - t_on) >= min_episode_s:
+                raw_eps.append((i0, i1, t_on, t_off))
+
+        if len(raw_eps) < min_episodes:
+            continue
+
+        involved: list[tuple[str | None, float, float, float, int]] = []
+        for ch_key, ch_y, ch_w in eval_channels:
+            ch_w_j = float(ch_w[j])
+            r_ch = ch_y - ((X_m @ ch_w) - (X_m[:, j] * ch_w_j))
+            off_vals = r_ch[x_off]
+            b_global = max(0.0, float(np.median(off_vals))) if len(off_vals) > 0 else 0.0
+
+            ep_diffs: list[float] = []
+            ep_peaks: list[float] = []
+            ep_durs: list[float] = []
+            for ep_idx, (i0, i1, t_on, t_off) in enumerate(raw_eps):
+                ep_span = t_off - t_on
+                eff_skip = min(skip_s, 0.30 * ep_span)
+                t_settle = t_on + eff_skip
+
+                # Pre-ON local baseline (prefer tight 180s window, fallback 600s)
+                pre_t = ts_m[:i0]
+                pre_off = x_off[:i0]
+                pre_mask = pre_off & (pre_t >= (t_on - bg_window_s)) & (pre_t < (t_on - 1.0))
+                if not np.any(pre_mask):
+                    pre_mask = pre_off & (pre_t >= (t_on - fallback_bg_window_s)) & (pre_t < (t_on - 1.0))
+                b_pre = float(np.median(r_ch[:i0][pre_mask])) if np.any(pre_mask) else None
+
+                # Post-OFF baseline skipping shutdown lag (`t_off + post_skip_s`) and stopping before next ON
+                b_post: float | None = None
+                if (i1 + 1) < n_m:
+                    next_on_t = raw_eps[ep_idx + 1][2] if (ep_idx + 1) < len(raw_eps) else float("inf")
+                    post_lo = t_off + post_skip_s
+                    post_hi = min(next_on_t - 1.0, post_lo + bg_window_s)
+                    if post_hi > post_lo + 10.0:
+                        post_t = ts_m[i1 + 1 :]
+                        post_off = x_off[i1 + 1 :]
+                        post_mask = post_off & (post_t >= post_lo) & (post_t <= post_hi)
+                        if np.any(post_mask):
+                            b_post = float(np.median(r_ch[i1 + 1 :][post_mask]))
+
+                ep_t = ts_m[i0 : i1 + 1]
+                ep_r = r_ch[i0 : i1 + 1]
+                t_next = np.empty(len(ep_t), dtype=float)
+                if len(ep_t) > 1:
+                    t_next[:-1] = ep_t[1:]
+                t_next[-1] = t_off
+                dts_full = np.clip(t_next - ep_t, 0.0, max_step_dt_s)
+
+                # Keep samples strictly in the settled post-startup region
+                settled_mask = ep_t >= t_settle
+                if not np.any(settled_mask):
+                    continue
+                st_t = ep_t[settled_mask]
+                st_r = ep_r[settled_mask]
+                st_dt = dts_full[settled_mask]
+                settled_dur = float(np.sum(st_dt))
+                if settled_dur < 30.0:
+                    continue
+
+                if b_pre is not None and b_post is not None:
+                    frac = np.clip((st_t - t_on) / max(ep_span, 1.0), 0.0, 1.0)
+                    b_loc = b_pre + (b_post - b_pre) * frac
+                elif b_pre is not None:
+                    b_loc = np.full(len(st_t), b_pre, dtype=float)
+                elif b_post is not None:
+                    b_loc = np.full(len(st_t), b_post, dtype=float)
+                else:
+                    b_loc = np.full(len(st_t), b_global, dtype=float)
+
+                signed_excess = st_r - b_loc
+                w_ep = float(np.sum(signed_excess * st_dt) / settled_dur)
+                ep_diffs.append(w_ep)
+                ep_peaks.append(float(np.percentile(signed_excess, 90)))
+                ep_durs.append(settled_dur)
+
+            if len(ep_diffs) < min_episodes or float(np.sum(ep_durs)) < 180.0:
+                continue
+
+            diff_arr = np.asarray(ep_diffs, dtype=float)
+            dur_arr = np.asarray(ep_durs, dtype=float)
+            med = float(np.median(diff_arr))
+            if med < min_settled_watts:
+                continue
+            scatter = 1.4826 * float(np.median(np.abs(diff_arr - med)))
+            se = 1.25 * max(scatter, 2.0) / math.sqrt(len(diff_arr))
+            z_score = med / se
+            consistency = float(np.mean(diff_arr >= 0.50 * med))
+            if z_score < min_z or consistency < min_consistency:
+                continue
+
+            w_ch_est = max(0.0, _weighted_median(np.maximum(0.0, diff_arr), dur_arr))
+            peak_ch = max(w_ch_est, float(np.median(ep_peaks)))
+            w_norm = dur_arr / max(float(np.sum(dur_arr)), 1e-9)
+            ep_mean = float(np.sum(w_norm * diff_arr))
+            ep_var = float(np.sum(w_norm * ((diff_arr - ep_mean) ** 2))) / max(1, len(diff_arr) - 1)
+            involved.append((ch_key, w_ch_est, peak_ch, ep_var, len(diff_arr)))
+
+        if not involved:
+            continue
+
+        w_settled_tot = sum(item[1] for item in involved)
+        w_delta_tot = (
+            sum(float(p_weights[ps][j + 1]) for ps in present_phases)
+            if has_all_phases
+            else float(w_tot_m[j + 1])
+        )
+        # Only override Stage 1 when delta regression clearly missed a delayed/ramping load
+        if w_delta_tot >= 0.70 * w_settled_tot or (w_settled_tot - w_delta_tot) < min_settled_watts:
+            continue
+
+        if has_all_phases:
+            inv_map = {ch_key: w_est for ch_key, w_est, *_ in involved if ch_key is not None}
+            for ps in present_phases:
+                p_weights[ps][j + 1] = float(inv_map.get(ps, 0.0))
+            w_tot_m[j + 1] = sum(float(p_weights[ps][j + 1]) for ps in present_phases)
+        else:
+            w_tot_m[j + 1] = w_settled_tot
+
+        peak_tot = max(w_settled_tot, sum(item[2] for item in involved))
+        ep_var_tot = sum(item[3] for item in involved)
+        duty = min(1.0, max(0.05, w_settled_tot / max(peak_tot, 1.0)))
+        delayed_info[j] = {
+            "thermostatic": duty < 0.85,
+            "delayed_start": True,
+            "peak_watts": round(peak_tot, 1),
+            "duty_cycle": round(duty, 3),
+            "episodes": min(item[4] for item in involved),
+            "episode_var": round(min(1e6, max(4.0, ep_var_tot)), 2),
+        }
+        any_updated = True
+
+    if any_updated:
+        if has_all_phases:
+            for ps in present_phases:
+                if ps in yp_resid_map:
+                    p_weights[ps][0] = max(
+                        0.0, float(np.median(yp_resid_map[ps] - (X_m @ p_weights[ps][1:])))
+                    )
+        w_tot_m[0] = max(0.0, float(np.median(ytot_res - (X_m @ w_tot_m[1:]))))
+
+    return delayed_info
 
 
 def fit_nnls_model(
@@ -3110,7 +3378,7 @@ def fit_nnls_model(
         grp.watts_by_phase = w_by_p
         grp.watts_total = w_sum
         t_info = (final_fit_ctx.get("thermo_info") or {}).get(j)
-        if t_info is not None:
+        if t_info is not None and t_info.get("thermostatic", True):
             grp.thermostatic = True
             grp.peak_watts = float(t_info["peak_watts"])
             grp.duty_cycle = float(t_info["duty_cycle"])

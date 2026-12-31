@@ -82,6 +82,7 @@ _KEEP_STATE_ATTRS = frozenset({
     "group_entities",
     "supported_color_modes",
     "brightness",
+    "hvac_action",
     "wattology_role",
     "integration",
     "calculation_mode",
@@ -90,6 +91,7 @@ _KEEP_STATE_ATTRS = frozenset({
 _KEEP_HISTORY_ATTRS = frozenset({
     "unit_of_measurement",
     "brightness",
+    "hvac_action",
 })
 
 # Strict allowlist of non-identifying HA core config fields
@@ -491,6 +493,32 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
             sanitized_rows.append(sr)
         anon_history[_map_eid(k)] = sanitized_rows
 
+    # Pre-index real `group:...` feature names -> deterministic anonymized aliases
+    # so group names never leak real room/entity names anywhere inside `fitted_model`
+    # or `fit_config["device_overrides"]`.
+    group_name_map: dict[str, str] = {}
+    fitted_raw = bundle.get("fitted_model")
+    if isinstance(fitted_raw, dict):
+        for feat in fitted_raw.get("features") or []:
+            if not isinstance(feat, dict):
+                continue
+            fname = str(feat.get("name") or "")
+            members = feat.get("members") or []
+            if fname.startswith("group:") and isinstance(members, list) and members:
+                anon_parts = [_map_eid(str(m)).split(".", 1)[-1] for m in members]
+                group_name_map[fname] = "group:" + "+".join(anon_parts)
+
+    def _map_group_name(raw_name: str, members: list[Any] | None = None) -> str:
+        if raw_name in group_name_map:
+            return group_name_map[raw_name]
+        if isinstance(members, list) and members:
+            anon = "group:" + "+".join(_map_eid(str(m)).split(".", 1)[-1] for m in members)
+            group_name_map[raw_name] = anon
+            return anon
+        anon = f"group:grp_{len(group_name_map) + 1:03d}"
+        group_name_map[raw_name] = anon
+        return anon
+
     anon_cfg: dict[str, Any] | None = None
     if isinstance(bundle.get("fit_config"), dict):
         anon_cfg = copy.deepcopy(bundle["fit_config"])
@@ -511,7 +539,9 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
             anon_ov: dict[str, Any] = {}
             for k, v in anon_cfg["device_overrides"].items():
                 sk = str(k)
-                if " + " in sk:
+                if sk.startswith("group:"):
+                    anon_ov[_map_group_name(sk)] = v
+                elif " + " in sk:
                     anon_ov[" + ".join(_map_eid(p.strip()) for p in sk.split(" + "))] = v
                 elif "." in sk:
                     anon_ov[_map_eid(sk)] = v
@@ -527,7 +557,11 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
     def _redact_text(text: str) -> str:
-        out = _ENTITY_ID_RE.sub(lambda m: _map_eid(m.group(0)), text)
+        out = text
+        for real_grp in sorted(group_name_map.keys(), key=len, reverse=True):
+            if real_grp:
+                out = out.replace(real_grp, group_name_map[real_grp])
+        out = _ENTITY_ID_RE.sub(lambda m: _map_eid(m.group(0)), out)
         out = _IPV4_RE.sub("<ip>", out)
         for real_area in sorted(area_alias.keys(), key=len, reverse=True):
             if real_area and real_area != "Unassigned":
@@ -544,7 +578,12 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                 # Never export private/cached keys (e.g. _last_audit AI advice text)
                 if sk.startswith("_"):
                     continue
-                new_k = _map_eid(sk) if (sk in eid_map or sk.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(sk)) else sk
+                if sk.startswith("group:"):
+                    new_k = _map_group_name(sk)
+                elif sk in eid_map or sk.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(sk):
+                    new_k = _map_eid(sk)
+                else:
+                    new_k = sk
                 if sk == "area" and isinstance(v, str):
                     res[new_k] = _map_area(v)
                 elif sk == "friendly_name" and isinstance(v, str):
@@ -554,7 +593,11 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                     res[new_k] = _redact_text(v)
                 elif sk == "name" and isinstance(v, str):
                     eid_ref = obj.get("entity_id") or obj.get("key") or ""
-                    if isinstance(eid_ref, str) and eid_ref and ("." in eid_ref or eid_ref in eid_map):
+                    if v.startswith("group:"):
+                        res[new_k] = _map_group_name(v, obj.get("members") if isinstance(obj.get("members"), list) else None)
+                    elif isinstance(eid_ref, str) and eid_ref.startswith("group:"):
+                        res[new_k] = _map_group_name(eid_ref, obj.get("members") if isinstance(obj.get("members"), list) else None)
+                    elif isinstance(eid_ref, str) and eid_ref and ("." in eid_ref or eid_ref in eid_map):
                         res[new_k] = _friendly_alias(eid_ref)
                     elif " + " in v:
                         res[new_k] = " + ".join(_map_eid(p.strip()) for p in v.split(" + "))
@@ -572,6 +615,8 @@ def anonymize_recording(bundle: dict[str, Any]) -> dict[str, Any]:
                 return _redact_text(obj)
             if parent_key == "dominant_phases":
                 return _map_phase_label(obj)
+            if obj.startswith("group:"):
+                return _map_group_name(obj)
             if obj in eid_map or obj.startswith("virtual:") or _ENTITY_ID_RE.fullmatch(obj):
                 return _map_eid(obj)
             if obj in area_alias:

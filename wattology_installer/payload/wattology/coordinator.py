@@ -52,6 +52,7 @@ from .core.dark_loads import (
     MIN_DARK_LOAD_WATTS,
     _active_non_light_device_ids,
     build_residual_samples_from_history,
+    detect_recent_dark_triggers,
     detect_unidentified_loads,
     format_phase_labels,
     normalize_dark_loads_list,
@@ -134,6 +135,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._device_on_history: deque[tuple[float, frozenset[str]]] = deque(maxlen=1200)
         self._dismissed_hypotheses: dict[str, float] = {}
         self._rejected_dark_loads: dict[str, tuple[float, list[str]]] = {}
+        self._dark_trigger_fired_ts: dict[str, float] = {}
         self._dark_capture_baseline: tuple[float, dict[str, float], float | None] | None = None
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
@@ -1210,8 +1212,52 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._unsub_live_throttle = None
         self._dispatch_live_update()
 
+    def _record_dark_trigger_event(self, event: Any, now_ts: float | None = None) -> None:
+        """Record a live firing of any Unmetered Appliance's optional `start_triggers` entity."""
+        data = getattr(event, "data", None)
+        if not isinstance(data, dict):
+            return
+        eid = str(data.get("entity_id") or "")
+        if not eid:
+            return
+        dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
+        matched_ids = [dl["id"] for dl in dark_loads if eid in (dl.get("start_triggers") or [])]
+        if not matched_ids:
+            return
+        new_st = data.get("new_state")
+        old_st = data.get("old_state")
+        if new_st is None:
+            return
+        new_val = str(
+            new_st.get("state") if isinstance(new_st, dict) else getattr(new_st, "state", "")
+        ).strip().lower()
+        old_val = str(
+            old_st.get("state") if isinstance(old_st, dict) else getattr(old_st, "state", "")
+        ).strip().lower() if old_st is not None else ""
+        if new_val in ("unknown", "unavailable", ""):
+            return
+        dom = eid.split(".", 1)[0].lower()
+        fired = False
+        if dom in ("button", "input_button", "event"):
+            fired = new_val != old_val
+        elif dom in ("script", "automation", "remote"):
+            new_attrs = (new_st.get("attributes") if isinstance(new_st, dict) else getattr(new_st, "attributes", None)) or {}
+            old_attrs = (old_st.get("attributes") if isinstance(old_st, dict) else getattr(old_st, "attributes", None)) or {} if old_st is not None else {}
+            new_lt = new_attrs.get("last_triggered")
+            old_lt = old_attrs.get("last_triggered")
+            fired = (new_val == "on" and old_val != "on") or (bool(new_lt) and new_lt != old_lt)
+        else:
+            # switch / light / input_boolean: catch transition to ON (incl. sub-second relay flashes)
+            fired = new_val == "on" and old_val != "on"
+        if fired:
+            cur_ts = float(now_ts) if now_ts is not None else time.time()
+            for dl_id in matched_ids:
+                self._dark_trigger_fired_ts[dl_id] = cur_ts
+
     @callback
     def _on_live_tick(self, _event_or_now: Any = None) -> None:
+        if _event_or_now is not None and hasattr(_event_or_now, "data"):
+            self._record_dark_trigger_event(_event_or_now)
         now = time.monotonic()
         elapsed = now - self._last_live_dispatch
         if self._last_live_dispatch <= 0.0 or elapsed >= LIVE_MIN_UPDATE_INTERVAL_S:
@@ -1260,6 +1306,10 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for ov_key in (self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}).keys():
             if "." in str(ov_key):
                 tracked.add(str(ov_key))
+        for dl in normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None)):
+            for tid in dl.get("start_triggers") or []:
+                if "." in str(tid):
+                    tracked.add(str(tid))
         return tracked
 
     def get_dark_load_entity_ids(self) -> dict[str, str]:
@@ -1314,6 +1364,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         phases = list(dl.get("all_phases") or dl.get("phases") or []) if dl else []
         self._rejected_dark_loads[key] = (cur_ts + max(30.0, float(ttl_s)), phases)
         self._active_dark_ids.discard(key)
+        self._dark_trigger_fired_ts.pop(key, None)
         self._live_rooms_cache = None
         live = self.compute_live_rooms(force=True, now_ts=cur_ts)
         if live:
@@ -1486,6 +1537,16 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         overrides = self._get_opt(CONF_DEVICE_OVERRIDES, None) or {}
         dark_loads = normalize_dark_loads_list(self._get_opt(CONF_DARK_LOADS, None))
         dark_eids = self.get_dark_load_entity_ids() if dark_loads else {}
+        if dark_loads:
+            self._dark_trigger_fired_ts = detect_recent_dark_triggers(
+                dark_loads,
+                states_by_id,
+                now_ts=cur_ts,
+                prev_trigger_ts=self._dark_trigger_fired_ts,
+            )
+        else:
+            self._dark_trigger_fired_ts.clear()
+        triggered_dark_ids = set(self._dark_trigger_fired_ts.keys()) - active_rejected_ids
         live = estimate_current_room_power(
             self.model,
             states_by_id,
@@ -1494,6 +1555,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             prev_active_dark_ids=self._active_dark_ids,
             dark_entity_ids=dark_eids,
             excluded_dark_ids=active_rejected_ids,
+            triggered_dark_ids=triggered_dark_ids,
         )
         self._active_dark_ids = set((live.get("active_dark_loads") or {}).keys())
 

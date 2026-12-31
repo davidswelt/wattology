@@ -59,7 +59,9 @@ from .model import (
     synthesize_virtual_total_series,
 )
 from .topology import (
+    check_net_solar_meter_warnings,
     check_phase_sum_warnings,
+    check_recorder_config_warnings,
     compile_manual_topology,
     discover_dimmable_entities,
     discover_entity_ids,
@@ -119,6 +121,10 @@ class HAInterface(ABC):
 
     def get_energy_hints(self) -> dict[str, list[str]]:
         """Return HA Energy Dashboard power-sensor hints (`grid_power`, `solar_power`, `battery_power`)."""
+        return {}
+
+    def get_recorder_info(self) -> dict[str, Any]:
+        """Return HA recorder retention (`keep_days`) and `excluded_entities` diagnostics, if available."""
         return {}
 
     @abstractmethod
@@ -512,7 +518,14 @@ class PowerEstimator:
             for r in virtual_phase_residuals.values()
             if isinstance(r, dict) and r.get("parent") and not str(r.get("parent")).startswith("virtual:")
         ]
-        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + recipe_parents + metered_sensors + device_ids))
+        dark_trigger_ids = [
+            str(tid)
+            for dl in (cfg.dark_loads or [])
+            if isinstance(dl, dict)
+            for tid in (dl.get("start_triggers") or [])
+            if "." in str(tid)
+        ]
+        all_ids = list(dict.fromkeys([total_sensor] + phase_sensors + parent_phase_sensors + recipe_parents + metered_sensors + device_ids + dark_trigger_ids))
         all_id_set = set(all_ids)
         if prefetched_full_window:
             # Reuse only the sensors we actually need; drop unused candidate power sensors.
@@ -544,8 +557,9 @@ class PowerEstimator:
         momentary_triggers: list[dict[str, Any]] = []
         blackout_windows: list[tuple[float, float]] = []
         if not cfg.no_auto_blackout:
+            trigger_candidates = list(dict.fromkeys(device_ids + dark_trigger_ids))
             momentary_triggers, blackout_windows = detect_momentary_power_triggers(
-                history_by_entity, device_ids, total_sensor,
+                history_by_entity, trigger_candidates, total_sensor,
                 blackout_seconds=cfg.blackout_seconds,
             )
             if momentary_triggers:
@@ -670,15 +684,41 @@ class PowerEstimator:
         history_by_entity.clear()
         history_span = summarize_history_span(ts, effective_hours)
 
-        # #6: Warn when configured phase/circuit sensors do not add up to total_sensor
-        # (e.g. grid import/export phases on a PV+battery home where total is net house load).
+        # Check Home Assistant recorder retention & entity_filter exclusions
+        for msg in check_recorder_config_warnings(
+            self.ha.get_recorder_info(), total_sensor, phase_sensors, device_ids
+        ):
+            model_warnings.append(msg)
+            self._log(f"Warning: {msg}")
+
+        # #6: Warn when total_sensor goes negative (net grid export with PV/battery)
+        # or when configured phase/circuit sensors do not add up to total_sensor.
+        meter_topo_warned = False
+        for msg in check_net_solar_meter_warnings(total_sensor, y_total):
+            model_warnings.append(msg)
+            meter_topo_warned = True
+            self._log(f"Warning: {msg}")
         for msg in check_phase_sum_warnings(total_sensor, phase_sensors, y_total, y_phases):
             model_warnings.append(msg)
+            meter_topo_warned = True
             self._log(f"Warning: {msg}")
         self._log(f"Dataset stats: {json.dumps(dstats)}")
         span_warn = format_history_span_warning(history_span)
         if span_warn:
             self._log(span_warn)
+        actual_hours = float(history_span.get("actual_hours") or 0.0)
+        if effective_hours >= 48.0 and actual_hours < 48.0:
+            if actual_hours < 24.0:
+                short_msg = (
+                    f"Only {actual_hours:.1f} h of meter history is available so far. "
+                    "Accuracy will improve automatically over the next few days as more on/off events accumulate."
+                )
+            else:
+                short_msg = (
+                    f"Only {actual_hours:.0f} h ({actual_hours / 24.0:.1f} days) of meter history is available so far. "
+                    "Allow a few more days of history for rarely used devices to settle."
+                )
+            model_warnings.append(short_msg)
 
         X_feat, groups, unobserved = build_features(
             X, device_ids, area_map, mode=cfg.mode, colinearity_threshold=cfg.colinearity,
@@ -812,6 +852,40 @@ class PowerEstimator:
             )
 
         uncertain_devices = extract_uncertain_devices(groups, states_by_id)
+
+        # Low held-out R² guidance (skip when a more specific phase-sum or net-solar warning already explains it)
+        tot_test = (
+            (fit.get("total_metrics_sum_of_phases") or {}).get("test")
+            or (fit.get("total_metrics_direct") or {}).get("test")
+            or {}
+        )
+        test_n = int(fit.get("test_samples") or 0)
+        test_r2 = tot_test.get("r2")
+        test_mae = tot_test.get("mae_w")
+        if (
+            not meter_topo_warned
+            and test_n >= 20
+            and test_r2 is not None
+            and float(test_r2) < 0.30
+        ):
+            r2_val = float(test_r2)
+            mae_val = float(test_mae or 0.0)
+            if actual_hours < 168.0:
+                low_r2_msg = (
+                    f"Low model fit (R² = {r2_val:.2f}, ±{mae_val:.0f} W). "
+                    "Verify your meter selection in Configure, wait for more history to accumulate, "
+                    "or add large unmonitored loads (e.g., HVAC, EV charger, oven) under Unmetered Appliances."
+                )
+            else:
+                low_r2_msg = (
+                    f"Low model fit (R² = {r2_val:.2f}, ±{mae_val:.0f} W). "
+                    "Verify your meter selection in Configure or add large unmonitored loads "
+                    "(e.g., HVAC, EV charger, oven, water heater) under Unmetered Appliances."
+                )
+            model_warnings.append(low_r2_msg)
+            self._log(f"Warning: {low_r2_msg}")
+
+        model_warnings = list(dict.fromkeys(model_warnings))
 
         metered_consumers = build_metered_consumers_summary(
             metered_sensors, metered_power, states_by_id, area_map, fit,

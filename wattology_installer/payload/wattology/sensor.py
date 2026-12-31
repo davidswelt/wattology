@@ -137,7 +137,7 @@ async def async_setup_entry(
         WattologyStatusSensor(coordinator, entry.entry_id),
         AggregatePowerSensor(coordinator, entry.entry_id, "baseline_w", "House Baseline Power", "house_baseline_power"),
         AggregatePowerSensor(coordinator, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power"),
-        AggregatePowerSensor(coordinator, entry.entry_id, "unaccounted_w", "Unaccounted Power", "unaccounted_power"),
+        AggregatePowerSensor(coordinator, entry.entry_id, "unaccounted_w", "Unexplained Power", "unaccounted_power"),
         CumulativeEnergySensor(coordinator, entry.entry_id, area=None),
     ]
 

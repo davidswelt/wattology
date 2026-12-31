@@ -110,6 +110,7 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
             "watts_signatures",
             "watts_by_phase",
             "all_phases",
+            "start_triggers",
             "wattology_role",
             "dark_load_id",
             "phase_label",
@@ -174,6 +175,7 @@ class DarkLoadBinarySensor(CoordinatorEntity[WattologyCoordinator], BinarySensor
             "watts_by_phase": dict(self._dl.get("watts_by_phase") or {}),
             "phase_label": str(self._dl.get("phase_label") or ""),
             "all_phases": list(self._dl.get("all_phases") or self._dl.get("phases") or []),
+            "start_triggers": list(self._dl.get("start_triggers") or []),
         }
 
     def _state_write_key(self) -> Any:

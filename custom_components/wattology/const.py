@@ -5,7 +5,7 @@ from __future__ import annotations
 DOMAIN = "wattology"
 PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch", "binary_sensor")
 # Kept in sync with manifest.json by scripts/sync_addon.sh (avoids blocking file I/O at import time)
-INTEGRATION_VERSION = "0.1.18"
+INTEGRATION_VERSION = "0.1.19"
 
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"

@@ -42,6 +42,7 @@ from .core.dark_loads import (
     normalize_dark_loads_list,
 )
 from .core.topology import (
+    check_recorder_config_warnings,
     discover_metered_power_sensors,
     discover_power_meter_topology,
     extract_circuit_phase_map,
@@ -53,7 +54,7 @@ from .energy_dashboard import (
     async_read_energy_dashboard_prefs,
     get_energy_dashboard_status_sync,
 )
-from .ha_native import NativeHAInterface, snapshot_ha_context
+from .ha_native import NativeHAInterface, get_recorder_info_sync, snapshot_ha_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,6 +112,41 @@ def _list_power_sensors(hass: Any) -> list[dict[str, str]]:
         state_disp = f"{raw_state} {unit}" if raw_state not in ("unknown", "unavailable", "") else raw_state
         out.append({"entity_id": eid, "name": name, "state": state_disp})
     out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
+_TRIGGER_ENTITY_DOMAINS = frozenset({
+    "automation",
+    "button",
+    "event",
+    "input_boolean",
+    "input_button",
+    "light",
+    "remote",
+    "script",
+    "switch",
+})
+
+
+def _list_trigger_entities(hass: Any) -> list[dict[str, str]]:
+    """Return candidate HA entities that can serve as optional dark-load start triggers."""
+    out: list[dict[str, str]] = []
+    if hass is None or getattr(hass, "states", None) is None:
+        return out
+    for st in hass.states.async_all():
+        eid = str(getattr(st, "entity_id", st.get("entity_id", "") if isinstance(st, dict) else ""))
+        if "." not in eid:
+            continue
+        dom = eid.split(".", 1)[0].lower()
+        if dom not in _TRIGGER_ENTITY_DOMAINS:
+            continue
+        attrs = getattr(st, "attributes", None) if not isinstance(st, dict) else st.get("attributes")
+        attrs = attrs or {}
+        if attrs.get("wattology_role") or eid.endswith(("_show_ac_phases", "_show_phase_residuals")):
+            continue
+        name = str(attrs.get("friendly_name") or eid.split(".", 1)[-1].replace("_", " ").title())
+        out.append({"entity_id": eid, "name": name, "domain": dom})
+    out.sort(key=lambda x: (x["name"].lower(), x["entity_id"]))
     return out
 
 
@@ -246,7 +282,7 @@ def build_settings_payload(
             "items": [
                 {
                     "key": it["key"],
-                    "name": it["label"].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
+                    "name": it["label"].split(" (modeled ", 1)[0].split(" (inferred ", 1)[0].split(" (unobserved)", 1)[0],
                     "subtext": group_member_preview.get(it["key"]) or (it["key"] if "." in str(it["key"]) else ""),
                     "inferred": round(float(it.get("watts_inferred") or 0.0), 1),
                     "ci95": ci95_by_key.get(it["key"]),
@@ -289,6 +325,15 @@ def build_settings_payload(
         effective_warnings = list(model.get("warnings") or []) if saved_sig == model_sig else []
     else:
         effective_warnings = []
+
+    # Surface live HA recorder configuration issues immediately (even while warming_up)
+    rec_warnings = check_recorder_config_warnings(
+        get_recorder_info_sync(hass),
+        cur_total,
+        cur_phases + list(cur_circuits.keys()),
+    )
+    if rec_warnings:
+        effective_warnings = list(dict.fromkeys([*rec_warnings, *effective_warnings]))
 
     # Configured dark loads (enriched with live state + virtual binary_sensor entity_id)
     dark_loads_norm = normalize_dark_loads_list(opts.get(CONF_DARK_LOADS))
@@ -339,6 +384,7 @@ def build_settings_payload(
             "device_overrides": overrides,
         },
         "power_sensors": _list_power_sensors(hass),
+        "trigger_entities": _list_trigger_entities(hass),
         "all_domains": list(_CONTROLLABLE_DOMAIN_OPTIONS),
         "rooms": rooms_out,
         "available_areas": available_areas,
@@ -674,6 +720,7 @@ def async_register_websocket_commands(hass: Any) -> None:
             vol.Optional("watts_by_phase", default={}): {str: vol.Coerce(float)},
             vol.Optional("phases", default=[]): [str],
             vol.Optional("signatures"): [dict],
+            vol.Optional("start_triggers"): [str],
             vol.Optional("dismiss_sig"): str,
         }
     )
@@ -714,6 +761,7 @@ def async_register_websocket_commands(hass: Any) -> None:
                     "name": target["name"],
                     "area": target["area"],
                     "signatures": list(dark_load_signatures(target)) + incoming_sigs,
+                    "start_triggers": target.get("start_triggers") or [],
                 },
                 existing_ids=other_ids,
             )
@@ -729,6 +777,7 @@ def async_register_websocket_commands(hass: Any) -> None:
                     "watts_by_phase": msg.get("watts_by_phase"),
                     "phases": msg.get("phases"),
                     "signatures": msg.get("signatures"),
+                    "start_triggers": msg.get("start_triggers"),
                 },
                 existing_ids=other_ids,
             )

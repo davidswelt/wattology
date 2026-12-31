@@ -326,6 +326,76 @@ def compile_manual_topology(
     }
 
 
+def check_recorder_config_warnings(
+    recorder_info: dict[str, Any] | None,
+    total_sensor: str,
+    phase_sensors: list[str] | None = None,
+    device_ids: list[str] | None = None,
+) -> list[str]:
+    """Return actionable warnings when HA recorder retention or filters starve Wattology of history."""
+    if not isinstance(recorder_info, dict) or not recorder_info:
+        return []
+    warnings: list[str] = []
+    excluded = {str(e) for e in (recorder_info.get("excluded_entities") or []) if e}
+
+    tot = str(total_sensor or "").strip()
+    if tot and tot.lower() != "auto" and not tot.startswith("virtual:") and tot in excluded:
+        warnings.append(
+            f"{tot} is excluded from Home Assistant's recorder — Wattology cannot learn loads until it is recorded in your recorder configuration."
+        )
+
+    real_phases = [
+        str(p).strip()
+        for p in (phase_sensors or [])
+        if str(p).strip() and not str(p).strip().startswith("virtual:")
+    ]
+    excl_phases = [p for p in real_phases if p in excluded]
+    if excl_phases:
+        preview = ", ".join(excl_phases[:4]) + (f" (+{len(excl_phases) - 4} more)" if len(excl_phases) > 4 else "")
+        warnings.append(
+            f"Configured phase/circuit sensor(s) ({preview}) are excluded from Home Assistant's recorder."
+        )
+
+    devs = [str(d) for d in (device_ids or []) if d]
+    if devs and excluded:
+        n_excl = sum(1 for d in devs if d in excluded)
+        if n_excl > 0 and ((n_excl / len(devs)) >= 0.50 and (len(devs) >= 5 or n_excl == len(devs))):
+            warnings.append(
+                f"{n_excl} of {len(devs)} tracked controllable devices are excluded from Home Assistant's recorder — check your recorder include/exclude rules."
+            )
+
+    raw_days = recorder_info.get("keep_days")
+    if raw_days is not None:
+        try:
+            keep_days = int(raw_days)
+            if 0 < keep_days < 7:
+                warnings.append(
+                    f"Home Assistant recorder retention (purge_keep_days={keep_days}) is under 7 days. "
+                    "Increasing it to at least 10 days improves modeled wattage accuracy for rarely used devices."
+                )
+        except (TypeError, ValueError):
+            pass
+    return warnings
+
+
+def check_net_solar_meter_warnings(
+    total_sensor: str,
+    y_total: np.ndarray,
+) -> list[str]:
+    """Warn when the whole-house total meter regularly goes negative (net grid export with PV/battery)."""
+    if not total_sensor or total_sensor.startswith("virtual:") or len(y_total) < 20:
+        return []
+    neg_frac = float(np.mean(y_total < -50.0))
+    min_w = float(np.min(y_total))
+    if neg_frac >= 0.05 and min_w <= -100.0:
+        return [
+            f"{total_sensor} reports negative power ({neg_frac * 100:.0f}% of readings, down to {min_w:.0f} W), "
+            "indicating net grid import/export with solar or battery. "
+            "Solar swings add noise to modeled device wattages; if available, select a whole-house consumption sensor instead of net grid power."
+        ]
+    return []
+
+
 def check_phase_sum_warnings(
     total_sensor: str,
     phase_sensors: list[str],
@@ -401,12 +471,12 @@ def validate_topology_from_history(
             + [str(c).strip() for c in (circuit_sensors or {}).keys() if str(c).strip() and not str(c).strip().startswith("virtual:")]
         )
     )
-    if not real_channels:
-        return []
-
     t_tot, w_tot = _extract_watts_arrays(history_by_entity.get(tot, []))
     if len(t_tot) < 20:
         return []
+
+    if not real_channels:
+        return check_net_solar_meter_warnings(tot, w_tot)
 
     warnings: list[str] = []
     tot_n = len(t_tot)
@@ -473,6 +543,7 @@ def validate_topology_from_history(
             y_phases[ch] = y_real[ch]
             eval_channels.append(ch)
 
+    warnings.extend(check_net_solar_meter_warnings(tot, y_tot_eval))
     warnings.extend(check_phase_sum_warnings(tot, eval_channels, y_tot_eval, y_phases))
     return warnings
 
@@ -1668,6 +1739,7 @@ VIRTUAL_POWER_PLATFORMS = frozenset({
 })
 
 AGGREGATE_HELPER_PLATFORMS = frozenset({"group", "min_max"})
+NON_APPLIANCE_POWER_PLATFORMS = frozenset({"mobile_app"})
 
 
 def is_virtual_power_sensor(
@@ -1740,10 +1812,11 @@ def discover_metered_power_sensors(
         attrs = st.get("attributes") or {}
         if is_virtual_power_sensor(eid, attrs, platform_map):
             continue
-        if total_sensor:
-            plat = str((platform_map or {}).get(eid) or "").strip().lower()
-            if plat in AGGREGATE_HELPER_PLATFORMS:
-                continue
+        plat = str((platform_map or {}).get(eid) or "").strip().lower()
+        if plat in NON_APPLIANCE_POWER_PLATFORMS:
+            continue
+        if total_sensor and plat in AGGREGATE_HELPER_PLATFORMS:
+            continue
         if str(st.get("state", "")).lower() in ("unavailable", "unknown", ""):
             continue
         fname = str(attrs.get("friendly_name") or "")
