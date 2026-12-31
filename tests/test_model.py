@@ -2406,8 +2406,8 @@ class TestPowerModel(unittest.TestCase):
         self.assertAlmostEqual(live_heat["rooms"]["Hall"], 4500.0, delta=1.0)
         self.assertAlmostEqual(live_idle["rooms"].get("Hall", 0.0), 0.0, delta=1.0)
 
-    def test_single_sample_plateau_noise_scales_with_channel_spread_and_120s_guard(self) -> None:
-        """Single-sample plateaus must not get tiny hardcoded 15 W spread on noisy meters, and 120s meters scale guard up to ~102s."""
+    def test_single_sample_plateau_noise_scales_with_channel_spread_and_60s_guard_cap(self) -> None:
+        """Single-sample plateaus must not get tiny hardcoded 15 W spread on noisy meters, and 120s-polled meters cap guard at 60s."""
         from custom_components.wattology.core import model as _model_mod
 
         base_dt = dt.datetime(2026, 6, 1, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -2415,7 +2415,7 @@ class TestPowerModel(unittest.TestCase):
         def _iso(sec: float) -> str:
             return (base_dt + dt.timedelta(seconds=sec)).isoformat()
 
-        # 120s meter cadence -> effective_guard_s should be ~102s (0.85 * 120), not capped at 60s
+        # 120s-polled 1-minute average meter (e.g., Vue Utility Connect) -> effective_guard_s stays capped at 60s
         tot_rows = [
             {"entity_id": "sensor.vue_2min", "state": "1000.0", "last_changed": _iso(float(s)), "attributes": {"unit_of_measurement": "W"}}
             for s in range(0, 120 * 30, 120)
@@ -2432,7 +2432,7 @@ class TestPowerModel(unittest.TestCase):
             guard_seconds=4.0,
         )
         self.assertAlmostEqual(stats["meter_period_s"], 120.0, delta=1.0)
-        self.assertAlmostEqual(stats["effective_guard_s"], 102.0, delta=1.0)
+        self.assertAlmostEqual(stats["effective_guard_s"], 60.0, delta=1.0)
 
         # Noisy multi-sample plateaus (spread ~200 W) vs a 1-sample plateau: 1-sample noise_var must be >= multi-sample median!
         t = np.array([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100], dtype=float)

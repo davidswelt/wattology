@@ -620,7 +620,7 @@ def build_event_dataset(
     phase_skew_s = 0.5
     if adaptive_timing and meter_period_s > 0.0:
         if eff_guard_s > 0.0:
-            eff_guard_s = max(eff_guard_s, min(120.0, 0.85 * meter_period_s))
+            eff_guard_s = max(eff_guard_s, min(60.0, 0.85 * meter_period_s))
         phase_skew_s = min(5.0, max(0.5, 0.10 * meter_period_s))
 
     # Memory safeguard: stride-downsample ultra-high-frequency meter series so
