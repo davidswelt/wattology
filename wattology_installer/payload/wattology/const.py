@@ -5,12 +5,12 @@ from __future__ import annotations
 DOMAIN = "wattology"
 PLATFORMS: tuple[str, ...] = ("sensor", "button", "image", "switch", "binary_sensor")
 # Kept in sync with manifest.json by scripts/sync_addon.sh (avoids blocking file I/O at import time)
-INTEGRATION_VERSION = "0.1.19"
+INTEGRATION_VERSION = "0.1.20"
 
 DASHBOARD_URL_PATH = "wattology-power"
 DASHBOARD_TITLE = "Wattology"
 DASHBOARD_ICON = "mdi:flash"
-DASHBOARD_SCHEMA_VERSION = 18
+DASHBOARD_SCHEMA_VERSION = 19
 SETTINGS_CARD_URL = f"/{DOMAIN}/wattology-settings-card.js"
 
 STORAGE_VERSION = 1

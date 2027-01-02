@@ -137,6 +137,12 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._rejected_dark_loads: dict[str, tuple[float, list[str]]] = {}
         self._dark_trigger_fired_ts: dict[str, float] = {}
         self._dark_capture_baseline: tuple[float, dict[str, float], float | None] | None = None
+        # In-memory per-consumer cumulative kWh (persisted in model._consumer_energy, zero extra HA entities)
+        self._consumer_energy: dict[str, dict[str, Any]] = {}
+        self._consumer_last_watts: dict[str, float] = {}
+        self._consumer_last_ts: float | None = None
+        self._consumer_last_saved_ts: float = 0.0
+        self._consumer_energy_dirty: bool = False
 
         refit_h = float(self._get_opt(CONF_REFIT_INTERVAL_HOURS, DEFAULT_REFIT_INTERVAL_HOURS))
         super().__init__(
@@ -281,6 +287,7 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if isinstance(audit_saved, dict) and "findings" in audit_saved:
                 self.last_audit = audit_saved
                 self.audit_updated_at = saved.get("_audit_updated_at")
+            self._load_consumer_energy(saved.get("_consumer_energy"))
             self.status = "ready"
             self._refresh_live_subscription()
             self.data = self._build_payload()
@@ -407,9 +414,16 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return None
 
     async def async_shutdown(self) -> None:
-        """Mark coordinator shut down and cancel all timers/listeners."""
+        """Mark coordinator shut down, flush pending consumer kWh, and cancel all timers/listeners."""
         self._shutdown = True
         self.async_shutdown_listeners()
+        if self._consumer_energy_dirty and isinstance(self.model, dict):
+            try:
+                self.model["_consumer_energy"] = self._export_consumer_energy()
+                self._consumer_energy_dirty = False
+                await self.async_save_model()
+            except Exception as exc:
+                _LOGGER.debug("Shutdown flush of consumer energy skipped: %s", exc)
         parent_shutdown = getattr(super(), "async_shutdown", None)
         if callable(parent_shutdown):
             await parent_shutdown()
@@ -492,9 +506,12 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "_dashboard_version",
                 "_ai_group_names",
                 "_ai_group_names_v",
+                "_consumer_energy",
             ):
                 if carry_key in cur_model and carry_key not in new_model:
                     new_model[carry_key] = copy.deepcopy(cur_model[carry_key])
+            if self._consumer_energy:
+                new_model["_consumer_energy"] = self._export_consumer_energy()
 
             self.model = new_model
             self._pending_topology_warnings = None
@@ -1147,11 +1164,165 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return _unsub
 
+    @staticmethod
+    def _consumer_key(c: dict[str, Any]) -> str:
+        dl_id = str(c.get("dark_load_id") or "").strip()
+        if dl_id:
+            return f"dark:{dl_id}"
+        eid = str(c.get("entity_id") or "").strip()
+        if eid:
+            return f"ent:{eid}"
+        return f"grp:{str(c.get('area_slug') or '')}:{str(c.get('name') or '')}"
+
+    def _load_consumer_energy(self, raw: Any) -> None:
+        self._consumer_energy.clear()
+        if not isinstance(raw, dict):
+            return
+        for k, v in raw.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                kwh = max(0.0, float(v.get("kwh") or 0.0))
+            except (TypeError, ValueError):
+                continue
+            if not (kwh == kwh and kwh < 1e9):
+                continue
+            self._consumer_energy[str(k)] = {
+                "key": str(k),
+                "name": str(v.get("name") or k),
+                "area": str(v.get("area") or "Unassigned"),
+                "area_slug": str(v.get("area_slug") or ""),
+                "kind": str(v.get("kind") or "modeled"),
+                "entity_id": str(v.get("entity_id") or ""),
+                "dark_load_id": str(v.get("dark_load_id") or ""),
+                "group_details": str(v.get("group_details") or ""),
+                "kwh": kwh,
+            }
+
+    def _export_consumer_energy(self, max_entries: int = 100) -> dict[str, dict[str, Any]]:
+        ranked = sorted(
+            (v for v in self._consumer_energy.values() if float(v.get("kwh") or 0.0) >= 0.001),
+            key=lambda x: -float(x.get("kwh") or 0.0),
+        )[:max_entries]
+        return {
+            str(item["key"]): {
+                "name": item["name"],
+                "area": item["area"],
+                "area_slug": item["area_slug"],
+                "kind": item["kind"],
+                "entity_id": item["entity_id"],
+                "dark_load_id": item["dark_load_id"],
+                "group_details": item["group_details"],
+                "kwh": round(float(item["kwh"]), 4),
+            }
+            for item in ranked
+        }
+
+    def _integrate_consumer_energy(self, live: dict[str, Any], now_ts: float) -> None:
+        """Integrate active consumer power (left-Riemann kWh) in memory and attach kWh to live payload."""
+        if self._consumer_last_ts is not None:
+            dt_s = float(now_ts) - self._consumer_last_ts
+            if 0.0 < dt_s <= 3600.0:
+                for ckey, prev_w in self._consumer_last_watts.items():
+                    if prev_w > 0.0 and ckey in self._consumer_energy:
+                        self._consumer_energy[ckey]["kwh"] += prev_w * dt_s / 3_600_000.0
+                        self._consumer_energy_dirty = True
+        self._consumer_last_ts = float(now_ts)
+
+        next_last_watts: dict[str, float] = {}
+        active_list = live.get("active_consumers") or []
+        for c in active_list:
+            ckey = self._consumer_key(c)
+            w = max(0.0, float(c.get("watts") or 0.0))
+            entry = self._consumer_energy.get(ckey)
+            if entry is None:
+                entry = {
+                    "key": ckey,
+                    "name": str(c.get("name") or ""),
+                    "area": str(c.get("area") or "Unassigned"),
+                    "area_slug": str(c.get("area_slug") or ""),
+                    "kind": str(c.get("kind") or "modeled"),
+                    "entity_id": str(c.get("entity_id") or ""),
+                    "dark_load_id": str(c.get("dark_load_id") or ""),
+                    "group_details": str(c.get("group_details") or ""),
+                    "kwh": 0.0,
+                }
+                self._consumer_energy[ckey] = entry
+            else:
+                entry["name"] = str(c.get("name") or entry["name"])
+                entry["area"] = str(c.get("area") or entry["area"])
+                entry["area_slug"] = str(c.get("area_slug") or entry["area_slug"])
+                entry["kind"] = str(c.get("kind") or entry["kind"])
+                if c.get("entity_id"):
+                    entry["entity_id"] = str(c["entity_id"])
+                if c.get("dark_load_id"):
+                    entry["dark_load_id"] = str(c["dark_load_id"])
+                if c.get("group_details"):
+                    entry["group_details"] = str(c["group_details"])
+            c["kwh"] = round(float(entry["kwh"]), 2)
+            if w > 0.0:
+                next_last_watts[ckey] = w
+        self._consumer_last_watts = next_last_watts
+
+        by_kwh: list[dict[str, Any]] = []
+        for ckey, entry in self._consumer_energy.items():
+            kwh_val = float(entry.get("kwh") or 0.0)
+            live_w = float(next_last_watts.get(ckey, 0.0))
+            if kwh_val < 0.01 and live_w < 5.0:
+                continue
+            item: dict[str, Any] = {
+                "name": entry["name"],
+                "area": entry["area"],
+                "area_slug": entry["area_slug"],
+                "kind": entry["kind"],
+                "watts": round(live_w, 1),
+                "kwh": round(kwh_val, 2),
+            }
+            if entry.get("entity_id"):
+                item["entity_id"] = entry["entity_id"]
+            if entry.get("dark_load_id"):
+                item["dark_load_id"] = entry["dark_load_id"]
+            if entry.get("group_details"):
+                item["group_details"] = entry["group_details"]
+            by_kwh.append(item)
+        by_kwh.sort(key=lambda x: (-float(x["kwh"]), -float(x["watts"]), str(x["name"])))
+        live["top_consumers_by_kwh"] = by_kwh[:12]
+
+        # Periodically persist accumulated per-consumer kWh into existing `.storage` model (every 10 min)
+        if (
+            self._consumer_energy_dirty
+            and not self._shutdown
+            and isinstance(self.model, dict)
+            and (float(now_ts) - self._consumer_last_saved_ts) >= 600.0
+        ):
+            self.model["_consumer_energy"] = self._export_consumer_energy()
+            self._consumer_last_saved_ts = float(now_ts)
+            self._consumer_energy_dirty = False
+            can_spawn = callable(getattr(self.entry, "async_create_background_task", None)) or hasattr(
+                self.hass, "async_create_task"
+            )
+            if can_spawn:
+                self.create_background_task(self.async_save_model(), f"{DOMAIN}_save_consumer_energy")
+
     @callback
     def async_reset_cumulative_energy(self) -> None:
-        """Reset all native Wattology cumulative kWh sensors to 0.0."""
+        """Reset all native Wattology cumulative kWh sensors and per-consumer totals to 0.0."""
+        self._consumer_energy.clear()
+        self._consumer_last_watts.clear()
+        self._consumer_last_ts = None
+        self._consumer_energy_dirty = False
+        if isinstance(self.model, dict):
+            self.model["_consumer_energy"] = {}
+            can_spawn = callable(getattr(self.entry, "async_create_background_task", None)) or hasattr(
+                self.hass, "async_create_task"
+            )
+            if can_spawn:
+                self.create_background_task(self.async_save_model(), f"{DOMAIN}_reset_consumer_energy")
+        self._live_rooms_cache = None
         for listener in list(self._energy_reset_listeners):
             listener()
+        if not self._shutdown and self._live_listeners:
+            self._dispatch_live_update()
 
     @callback
     def async_shutdown_listeners(self) -> None:
@@ -1609,5 +1780,6 @@ class WattologyCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             device_on_history=list(self._device_on_history),
             device_names=dev_names,
         )
+        self._integrate_consumer_energy(live, cur_ts)
         self._live_rooms_cache = live
         return self._live_rooms_cache

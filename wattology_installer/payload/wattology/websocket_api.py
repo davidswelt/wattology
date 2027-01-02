@@ -970,6 +970,18 @@ def async_register_websocket_commands(hass: Any) -> None:
         payload["already_present_names"] = res["already_present"]
         connection.send_result(msg["id"], payload)
 
+    @websocket_api.websocket_command({vol.Required("type"): "wattology/reset_energy"})
+    @websocket_api.require_admin
+    @websocket_api.async_response
+    async def ws_reset_energy(hass: Any, connection: Any, msg: dict[str, Any]) -> None:
+        """Reset all Wattology cumulative room & baseline kWh sensors to 0.0 kWh."""
+        _entry, coord = _find_entry_and_coordinator(hass)
+        if coord is None:
+            connection.send_error(msg["id"], "not_found", "Wattology coordinator not found")
+            return
+        coord.async_reset_cumulative_energy()
+        connection.send_result(msg["id"], {"ok": True})
+
     websocket_api.async_register_command(hass, ws_get_config)
     websocket_api.async_register_command(hass, ws_save_overrides)
     websocket_api.async_register_command(hass, ws_save_topology)
@@ -982,4 +994,5 @@ def async_register_websocket_commands(hass: Any) -> None:
     websocket_api.async_register_command(hass, ws_capture_dark_load)
     websocket_api.async_register_command(hass, ws_export_replay_bundle)
     websocket_api.async_register_command(hass, ws_export_energy_dashboard)
+    websocket_api.async_register_command(hass, ws_reset_energy)
     hass.data[f"{DOMAIN}_ws_registered"] = True

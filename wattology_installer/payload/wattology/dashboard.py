@@ -168,44 +168,24 @@ def build_wattology_dashboard_config(
             }
         ]
 
-    wh_cards: list[dict[str, Any]] = [wh_heading]
-    if total_sensor:
-        wh_cards.append({
-            "type": "tile",
-            "entity": total_sensor,
-            "name": "Actual Total",
-            "icon": "mdi:meter-electric",
-            "grid_options": {"columns": 6},
-        })
-    wh_cards.extend([
+    wh_cards: list[dict[str, Any]] = [
+        wh_heading,
         {
-            "type": "tile",
-            "entity": est_total,
-            "name": "Estimated Total",
-            "icon": "mdi:sigma",
-            "grid_options": {"columns": 6},
+            "type": "custom:wattology-house-card",
+            "total_sensor": total_sensor,
+            "estimated_total": est_total,
+            "baseline_power": base_power,
+            "unaccounted": unaccounted,
+            "status_entity": status_id,
+            "grid_options": {"columns": "full"},
         },
         {
-            "type": "tile",
-            "entity": base_power,
-            "name": "Baseline",
-            "icon": "mdi:home-lightning-bolt",
-            "grid_options": {"columns": 6},
+            "type": "energy-date-selection",
+            "collection_key": "energy_wattology",
+            "disable_compare": True,
+            "grid_options": {"columns": "full"},
         },
-        {
-            "type": "tile",
-            "entity": unaccounted,
-            "name": "Unexplained",
-            "icon": "mdi:delta",
-            "grid_options": {"columns": 6},
-        },
-    ])
-    wh_cards.append({
-        "type": "energy-date-selection",
-        "collection_key": "energy_wattology",
-        "disable_compare": True,
-        "grid_options": {"columns": "full"},
-    })
+    ]
     graph_entities: list[dict[str, str]] = []
     if total_sensor:
         graph_entities.append({"entity": total_sensor, "name": "Actual Total"})
@@ -326,7 +306,7 @@ def build_wattology_dashboard_config(
         })
 
     # ------------------------------------------------------------------
-    # 3. Rooms (custom table card matching Top Consumers styling)
+    # 3. Rooms (custom table card with proportional power bars & click-to-inspect)
     # ------------------------------------------------------------------
     sections.append({
         "type": "grid",
@@ -338,17 +318,7 @@ def build_wattology_dashboard_config(
                 "badges": [
                     {
                         "type": "button",
-                        "text": "Learn Loads",
-                        "icon": "mdi:auto-fix",
-                        "tap_action": {
-                            "action": "perform-action",
-                            "perform_action": "button.press",
-                            "target": {"entity_id": refit_btn},
-                        },
-                    },
-                    {
-                        "type": "button",
-                        "text": "Reset All",
+                        "text": "Reset Totals",
                         "icon": "mdi:restart",
                         "tap_action": {
                             "action": "perform-action",
@@ -367,6 +337,7 @@ def build_wattology_dashboard_config(
                 "baseline_energy": base_energy,
                 "estimated_total": est_total,
                 "status_entity": status_id,
+                "refit_button": refit_btn,
                 "grid_options": {"columns": "full"},
             },
         ],
@@ -392,20 +363,8 @@ def build_wattology_dashboard_config(
     })
 
     # ------------------------------------------------------------------
-    # 5. Long-Term Energy & Outside Temperature Analysis
+    # 5. Long-Term Energy & Outside Temperature Analysis (theme-native SVG card)
     # ------------------------------------------------------------------
-    lt_summary_md = (
-        f"{{% set img = states['{lt_image}'] -%}}\n"
-        "{% if img is not none and img.attributes.get('total_kwh') is not none -%}\n"
-        "{% set pk = img.attributes.get('peak_month') -%}\n"
-        "{% set lo = img.attributes.get('low_month') -%}\n"
-        "**Total:** {{ '{:,.0f}'.format(img.attributes.get('total_kwh') | float(0)) }} kWh"
-        "{% if pk %} · **Peak:** {{ pk.label if pk is mapping else pk }}{% if pk is mapping and pk.kwh is defined %} ({{ '{:,.0f}'.format(pk.kwh | float(0)) }} kWh){% endif %}{% endif %}"
-        "{% if lo %} · **Low:** {{ lo.label if lo is mapping else lo }}{% if lo is mapping and lo.kwh is defined %} ({{ '{:,.0f}'.format(lo.kwh | float(0)) }} kWh){% endif %}{% endif %}\n"
-        "{% else -%}\n"
-        "_Waiting for long-term statistics from Home Assistant recorder..._\n"
-        "{% endif -%}"
-    )
     sections.append({
         "type": "grid",
         "cards": [
@@ -415,16 +374,8 @@ def build_wattology_dashboard_config(
                 "heading_style": "title",
             },
             {
-                "type": "picture-entity",
+                "type": "custom:wattology-long-term-card",
                 "entity": lt_image,
-                "show_name": False,
-                "show_state": False,
-                "camera_view": "auto",
-                "grid_options": {"columns": "full"},
-            },
-            {
-                "type": "markdown",
-                "content": lt_summary_md,
                 "grid_options": {"columns": "full"},
             },
         ],

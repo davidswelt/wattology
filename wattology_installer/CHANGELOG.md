@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.20
+
+- **Redesigned Overview dashboard cards**:
+  - **Whole House hero card (`wattology-house-card`)**: Prominent live total wattage, live hourly cost readout, `% explained` indicator, segmented breakdown bar (`Rooms` · `Baseline` · `Unexplained`), and clickable stat chips.
+  - **Rooms & Top Consumers polish**: Added proportional power bars, domain icons, dimmed `0 W` rows, hover-revealed `👎` reject buttons, and replaced `↗` links with direct click-to-inspect Home Assistant **More Info** dialogs. Moved **✨ Learn Loads** inline next to the model info in the Rooms footer while keeping **Reset Totals** on the far right of Rooms (and added `↺ Reset Energy` in Settings).
+  - **Theme-native Long-Term Analysis (`wattology-long-term-card`)**: Replaced the double-bordered SVG image + duplicate summary card with a single theme-native SVG card using Home Assistant's live CSS theme variables and an integrated `Total` / `Peak` / `Low` KPI strip.
+- **Cumulative `kWh` in Top Consumers (zero extra entities / zero Recorder bloat)**:
+  - Integrates per-consumer `kWh` in memory inside the coordinator, persists it in Wattology's `.storage` file across restarts/refits, resets it together with **Reset Totals**, and adds a **Total** (`kWh`) column with clickable **Now ▾ / Total ▾** sorting in **Top Consumers**.
+
 ## 0.1.19
 
 - **Thermostat (`climate.*`) `hvac_action` tracking**:
