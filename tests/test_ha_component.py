@@ -321,7 +321,19 @@ class TestHAComponent(unittest.TestCase):
 
         strings = json.loads((COMP_DIR / "strings.json").read_text(encoding="utf-8"))
         en = json.loads((COMP_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
-        self.assertEqual(strings, en)
+
+        def _resolve_refs(obj: Any, root: dict[str, Any]) -> Any:
+            if isinstance(obj, dict):
+                return {k: _resolve_refs(v, root) for k, v in obj.items()}
+            if isinstance(obj, str) and obj.startswith("[%key:component::wattology::") and obj.endswith("%]"):
+                cur: Any = root
+                for part in obj[len("[%key:component::wattology::") : -2].split("::"):
+                    cur = cur[part]
+                return cur
+            return obj
+
+        self.assertEqual(_resolve_refs(strings, strings), en)
+        self.assertNotIn("[%key:", (COMP_DIR / "translations" / "en.json").read_text(encoding="utf-8"))
         self.assertIn("user", strings["config"]["step"])
         self.assertIn("init", strings["options"]["step"])
 
