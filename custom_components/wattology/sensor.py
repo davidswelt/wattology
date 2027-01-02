@@ -330,7 +330,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
     """Live aggregate sensor for House Baseline, Estimated Total, or Unaccounted Power."""
 
     _unrecorded_attributes = frozenset(
-        {"top_consumers", "hypothesized_dark_loads", "wattology_role"}
+        {"top_consumers", "top_consumers_by_kwh", "hypothesized_dark_loads", "wattology_role"}
     )
 
     def __init__(
@@ -365,15 +365,28 @@ class AggregatePowerSensor(_LivePowerSensorBase):
         if not live:
             return None
         top = tuple(
-            (str(c.get("name") or ""), round(float(c.get("watts") or 0.0) / 2.0), str(c.get("kind") or ""))
+            (
+                str(c.get("name") or ""),
+                round(float(c.get("watts") or 0.0) / 2.0),
+                round(float(c.get("kwh") or 0.0), 2),
+                str(c.get("kind") or ""),
+            )
             for c in (live.get("active_consumers") or [])
             if float(c.get("watts") or 0.0) >= 5.0
+        )[:12]
+        top_kwh = tuple(
+            (
+                str(c.get("name") or ""),
+                round(float(c.get("kwh") or 0.0), 2),
+                round(float(c.get("watts") or 0.0) / 2.0),
+            )
+            for c in (live.get("top_consumers_by_kwh") or [])
         )[:12]
         hyps = tuple(
             (str(h.get("sig") or ""), bool(h.get("active_now")), round(float(h.get("watts_total") or 0.0) / 25.0))
             for h in (live.get("hypothesized_dark_loads") or [])
         )
-        return (top, hyps)
+        return (top, top_kwh, hyps)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -384,6 +397,7 @@ class AggregatePowerSensor(_LivePowerSensorBase):
                 attrs["top_consumers"] = [
                     c for c in (live.get("active_consumers") or []) if float(c.get("watts") or 0.0) >= 5.0
                 ][:12]
+                attrs["top_consumers_by_kwh"] = list(live.get("top_consumers_by_kwh") or [])[:12]
                 attrs["hypothesized_dark_loads"] = list(live.get("hypothesized_dark_loads") or [])
         return attrs
 
@@ -530,7 +544,9 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_translation_key = "status"
-    _unrecorded_attributes = frozenset({"audit_ai_report", "audit_top_findings", "wattology_role"})
+    _unrecorded_attributes = frozenset(
+        {"audit_ai_report", "audit_top_findings", "wattology_role", "kwh_rate", "currency_symbol"}
+    )
 
     def __init__(self, coordinator: WattologyCoordinator, entry_id: str) -> None:
         super().__init__(coordinator)
@@ -579,6 +595,20 @@ class WattologyStatusSensor(CoordinatorEntity[WattologyCoordinator], SensorEntit
         attrs["audit_running"] = bool(self.coordinator.audit_running)
         attrs["audit_updated_at"] = self.coordinator.audit_updated_at
         attrs["ai_task_available"] = self.coordinator.get_ai_task_entity_id() is not None
+        # Expose current electricity tariff + currency symbol for live cost/hr in Whole House hero card
+        try:
+            from .config_flow import _current_assumed_rate
+            from .core.audit import _CURRENCY_SYMBOLS
+
+            entry = getattr(self.coordinator, "entry", None)
+            opts = dict(getattr(entry, "options", None) or {}) if entry is not None else {}
+            rate_val = _current_assumed_rate(self.hass, self.coordinator, opts)
+            if rate_val and rate_val > 0:
+                attrs["kwh_rate"] = round(float(rate_val), 4)
+            cur_code = str(getattr(getattr(self.hass, "config", None), "currency", "USD") or "USD").upper()
+            attrs["currency_symbol"] = _CURRENCY_SYMBOLS.get(cur_code, f"{cur_code} ")
+        except Exception:
+            pass
         if self.coordinator.last_audit:
             findings = self.coordinator.last_audit.get("findings") or []
             loc = self.coordinator.last_audit.get("location") or {}

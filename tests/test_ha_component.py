@@ -530,8 +530,10 @@ class TestHAComponent(unittest.TestCase):
                 headings,
                 ["Whole House", "Mains", "Rooms", "Top Consumers", "Long-Term Analysis", "AI Energy Audit"],
             )
+            wh_cards = sections[0]["cards"]
+            self.assertEqual(wh_cards[1]["type"], "custom:wattology-house-card")
             lt_cards = sections[-2]["cards"]
-            self.assertEqual(lt_cards[1]["type"], "picture-entity")
+            self.assertEqual(lt_cards[1]["type"], "custom:wattology-long-term-card")
             self.assertEqual(lt_cards[1]["entity"], "image.wattology_long_term_energy")
 
             # 8b. Gear icon (OptionsFlow) opens multi-device overrides directly
@@ -3790,6 +3792,73 @@ class TestHAComponent(unittest.TestCase):
         # Rejecting Coffee Machine clears its trigger boost so Kettle/unidentified takes over cleanly
         coord.reject_dark_load("coffee_machine", now_ts=now_ts + 5.0)
         self.assertNotIn("coffee_machine", coord._dark_trigger_fired_ts)
+
+    def test_per_consumer_cumulative_kwh_integration_persist_and_reset(self) -> None:
+        """Top Consumers tracks per-consumer cumulative kWh in memory, persists in model._consumer_energy,
+        keeps top_consumers_by_kwh unrecorded, and resets cleanly with async_reset_cumulative_energy()."""
+        from custom_components.wattology import sensor as sensor_mod
+        from custom_components.wattology.const import DOMAIN
+        from custom_components.wattology.coordinator import WattologyCoordinator
+
+        self.assertIn("top_consumers_by_kwh", sensor_mod.AggregatePowerSensor._unrecorded_attributes)
+
+        states = [
+            {"entity_id": "sensor.tot", "state": "1200", "attributes": {"device_class": "power", "unit_of_measurement": "W"}},
+            {"entity_id": "light.kitchen_main", "state": "on", "attributes": {"friendly_name": "Kitchen Main"}},
+            {"entity_id": "light.living_lamp", "state": "on", "attributes": {"friendly_name": "Living Lamp"}},
+        ]
+        hass = _FakeHass(states)
+        entry = types.SimpleNamespace(entry_id="ckwh_1", data={}, options={}, async_on_unload=lambda _cb: None)
+        coord = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord.model = {
+            "total_sensor": "sensor.tot",
+            "phase_sensors": [],
+            "baseline_total": 200.0,
+            "baseline_by_phase": {},
+            "features": [
+                {"name": "light.kitchen_main", "members": ["light.kitchen_main"], "area": "Kitchen", "watts_total": 800.0, "watts_by_phase": {}},
+                {"name": "light.living_lamp", "members": ["light.living_lamp"], "area": "Living", "watts_total": 200.0, "watts_by_phase": {}},
+            ],
+            "metered_consumers": [],
+        }
+        hass.data[DOMAIN] = {entry.entry_id: coord}
+
+        # t=1000: seed initial watts (0 kWh yet)
+        live0 = coord.compute_live_rooms(force=True, now_ts=1000.0)
+        by_name0 = {c["name"]: c for c in live0["active_consumers"]}
+        self.assertEqual(by_name0["Kitchen Main"]["kwh"], 0.0)
+
+        # t=4600 (+1h): Kitchen Main drew 800 W -> 0.80 kWh; Living Lamp drew 200 W -> 0.20 kWh
+        # Now turn Kitchen Main OFF at t=4600 so it's idle, while Living Lamp stays ON
+        states[1]["state"] = "off"
+        live1 = coord.compute_live_rooms(force=True, now_ts=4600.0)
+        by_name1 = {c["name"]: c for c in live1["active_consumers"]}
+        self.assertNotIn("Kitchen Main", by_name1)
+        self.assertAlmostEqual(by_name1["Living Lamp"]["kwh"], 0.20, delta=0.01)
+
+        # top_consumers_by_kwh still ranks idle Kitchen Main #1 (0.80 kWh, 0 W now)!
+        kwh_list = live1["top_consumers_by_kwh"]
+        self.assertEqual(kwh_list[0]["name"], "Kitchen Main")
+        self.assertAlmostEqual(kwh_list[0]["kwh"], 0.80, delta=0.01)
+        self.assertEqual(kwh_list[0]["watts"], 0.0)
+        self.assertEqual(kwh_list[1]["name"], "Living Lamp")
+        self.assertAlmostEqual(kwh_list[1]["kwh"], 0.20, delta=0.01)
+
+        # AggregatePowerSensor exposes top_consumers_by_kwh
+        agg = sensor_mod.AggregatePowerSensor(coord, entry.entry_id, "estimated_total_w", "Estimated Total Power", "estimated_total_power")
+        self.assertEqual(agg.extra_state_attributes["top_consumers_by_kwh"][0]["name"], "Kitchen Main")
+
+        # Export + reload preserves accumulated kWh across restarts
+        exported = coord._export_consumer_energy()
+        coord2 = WattologyCoordinator(hass, entry, store=_FakeStore())
+        coord2._load_consumer_energy(exported)
+        self.assertAlmostEqual(coord2._consumer_energy["ent:light.kitchen_main"]["kwh"], 0.80, delta=0.01)
+
+        # Reset Totals clears per-consumer kWh cleanly
+        coord.async_reset_cumulative_energy()
+        self.assertEqual(coord._consumer_energy, {})
+        live_after = coord.compute_live_rooms(force=True, now_ts=4610.0)
+        self.assertEqual(live_after["top_consumers_by_kwh"][0]["kwh"], 0.0)
 
 
 if __name__ == "__main__":
